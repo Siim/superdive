@@ -113,6 +113,7 @@ Simple commands skip the Brain and finish in about one Jev round trip:
 | "turn on voice replies", "turn off voice replies", "be quiet", "lülita häälvastused sisse" | Toggles ElevenLabs v4 spoken replies or silences current speech (English or Estonian) |
 | "what's on my calendar tomorrow?", "am I free on Friday at three?", "remind me to call mum tomorrow at nine", "add dentist on Friday at 10 to my calendar" | Reads or adds to your calendar and reminders without opening an app (English or Estonian; see [Calendar and reminders](#calendar-and-reminders)) |
 | "list t3 threads", "tell t3 code …", "new t3 thread: …", "open t3 thread …", "stop t3 thread …", "what did t3 say?" | Controls a paired T3 Code server's threads directly (English or Estonian) |
+| "every Friday at four, do my weekly report", "tell me when the export finishes" | Does it later, or watches for it (see [Later](#later)) |
 
 Anything else goes to the Brain, which plans the steps: "reply to Anna that I'm running late", "open Calculator and compute 12 times 7". The Brain writes all the text Superdive types. Questions it can answer ("what does this error mean?") get an answer in the HUD with a **Copy** button (spoken too when spoken replies are on).
 
@@ -191,6 +192,38 @@ There is no quick command for the screen's brightness or for dark mode. Ask for 
 An app you name that isn't running is opened first. Your pointer doesn't move. When an app doesn't let its window get that small, or won't be moved, Superdive says so. A window in macOS full screen stays where it is. "Move this to the left" alone may be about a picture on the page, so for the window say "this window", or "the left half". "Put them back" means the windows only right after you arranged them; "put the windows back" always does. Superdive forgets the old places when it quits.
 
 Both kinds of command also work while a task is running: the task goes on undisturbed, and doesn't take them as a correction. The window the task works in stays where it is until the task is done.
+
+### Later
+
+Superdive can do something at a time you say, or when something happens on screen. It works the same in English and Estonian.
+
+**At a time.** Say when and what to do:
+
+- "every Friday at four, do my weekly report", "every weekday at 9 open Calendar"
+- "tomorrow at 8 open Mail and reply to Anna", "in 20 minutes check the build"
+- "igal reedel kell neli tee nädala aruanne", "homme kell 8 ava Mail"
+
+Superdive says back what it understood, with the next time. "At four" means 16:00 and "at nine" means 9:00; say "4 am" or "9 in the evening" for the other one. A day without an hour means 9:00. Every 5 minutes is the most often. Only something to *do* becomes a schedule: "add a meeting every Friday" and "remind me to call mum" don't.
+
+When the time comes, the HUD counts down: "Weekly report starts in 10 s". Press **Start now** or **Skip**, or Escape to skip. The countdown waits while you type or talk and while another task runs. Several at the same time run one after another. Anything that sends, deletes, pays or posts waits for your OK, also with **Count down, then go ahead** or **Never ask**.
+
+Schedules run while Superdive is open and the Mac is awake and unlocked. If it is asleep, locked or busy at that moment, Superdive starts as soon as it can within an hour; after that it skips that time and tells you. Nothing runs twice for the same time, also after a restart or a change of clock or time zone. With your first schedule, Superdive offers to **open at login** (off until you turn it on, in the HUD or in Settings › Later).
+
+- "what's scheduled" lists everything
+- "cancel the Friday report" deletes one; if several fit, Superdive asks which
+- "stop all schedules" turns them all off, "start all schedules" on again
+
+**When something happens.** Say what to wait for, and what to do then if you like:
+
+- "tell me when the export finishes", "let me know when Anna replies"
+- "when the build is done, open the log", "open the log when the build is done"
+- "anna teada, kui eksport on valmis", "kui ehitus on valmis, ava logi"
+
+Superdive watches the main window of the app in front, or of the app you name ("the export in Final Cut"). You can go on working: the window may be behind others, but not minimized. In a browser, leave that tab showing. While the screen is locked or off it doesn't look, and looks again as soon as it is back. It looks twice before it tells you, and says so if it is already true. What you asked for next then counts down like a schedule. "Tell me when the download finishes" in a browser watches your Downloads folder instead of the screen; macOS asks you once to allow that.
+
+Superdive watches three things at most, each for up to 2 hours (Settings › Later: 1 to 8). It also tells you when the time is up, when the window closed or is minimized, and when an error or a question seems to be in the way. While it watches, the menu bar shows "Watching Final Cut Pro, 12 min" with **Stop Watching**; "stop watching" does the same. It never watches a [sensitive app](safety.md#sensitive-apps), so not a build in Terminal.
+
+Superdive uses macOS notifications to tell you when you are away or in another app. If you don't allow them, the HUD says it, and the last result is in the menu bar and in Settings › Later. During a task, "when it's done, …" is a correction of that task, not a watch.
 
 ### Teach mode
 
@@ -336,6 +369,7 @@ Open **Settings…** from the menu bar. Changes are saved as you make them.
 | Custom instructions | How you like things done: preferences the Brain uses when it plans |
 | Memory | Opt-in cross-session memory (off by default): remember facts you explicitly ask Superdive to save, inspect or delete individual facts, and **Reset memory** |
 | Repeated tasks | **Reuse steps for repeated tasks** (on by default) and **Forget saved steps** |
+| Later | Your schedules, each with a switch and a delete button; what is being watched now, with **Stop**; how long a watch lasts at most (2 hours by default); **Open at login** (off by default); how the last ones went |
 | Brain | Claude Code, Codex or Antigravity; the model; the effort (not used by Antigravity); **Speed tier** (`Standard`, `Fast` or `Ultrafast` for Codex; `Standard` or `Fast` for Claude Code — uses a higher speed/priority tier when available on your account; not used by Antigravity) |
 | T3 Code | Direct T3 Code server pairing via pairing URL, authorization code or **Scan QR on Screen** (token kept in Keychain), plus default project and thread selection |
 | CarPlay & iPhone Remote | Off by default (no port open). Turn on to pair [Superdive Car](../SuperdiveCar/README.md) with a single-use QR code that expires after 10 minutes; paired device tokens are kept in the Keychain; **Revoke Paired Devices** removes them |
@@ -367,7 +401,7 @@ Every update must carry two signatures, Superdive's own update key and Apple's D
 
 ## What Superdive is sensing
 
-The menu-bar mark shows a dot while the microphone is live or the screen is being watched, and a ring while computer audio is on. The menu spells it out: "Microphone is live", "Screen is being observed", "Computer audio is on". The screen is only watched while a task runs, or while Superdive plans ahead for words you are still saying.
+The menu-bar mark shows a dot while the microphone is live or the screen is being watched, and a ring while computer audio is on. The menu spells it out: "Microphone is live", "Screen is being observed", "Computer audio is on". The screen is only watched while a task runs, while Superdive plans ahead for words you are still saying, and, one window of it, while you have asked to be told when something happens there ("Watching Xcode, 12 min" in the menu).
 
 ## Troubleshooting
 
@@ -387,6 +421,8 @@ The menu-bar mark shows a dot while the microphone is live or the screen is bein
 | "Couldn't find …" | Describe the control as it looks on screen, for example "the blue Send button". |
 | "Superdive isn't allowed to use your calendar." (or reminders) | Turn Superdive on in System Settings › Privacy & Security › Calendars (or Reminders), then ask again. |
 | "Superdive may only add to your calendar, not read it." | Choose **Full Access** for Superdive in System Settings › Privacy & Security › Calendars. |
+| "… is minimized, so Superdive can't see it." | macOS gives no picture of a minimized window. Open it; it may stay behind other windows. |
+| "Skipped. It was due …" | The Mac was asleep, locked or busy, or Superdive wasn't open, for more than an hour. Turn on **Open at login** in Settings › Later. |
 | "Stopped after 100 steps." or "Took longer than the time limit." | Split the task, or raise the step budget or time limit in Advanced thresholds. Time spent paused or on a review card doesn't count. |
 | "Download the local vision model first, or add a Jev key in Setup." | The engine is Built-in Local (MLX) and its model isn't downloaded. Download it in **Settings… › Vision & Reflexes**, or switch the engine to Jev. |
 | "Add your Groq API key in Settings → Vision & Reflexes first." | Paste a Groq key there, or switch the engine back to Jev. |

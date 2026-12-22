@@ -21,6 +21,12 @@ enum SpokenRun: Equatable {
     /// The task that just ended on its own, carried on with the follow-up words cleanly (relying on the warm Brain
     /// session or recent-task recap rather than re-running the original request verbatim).
     case continueLast(String)
+
+    var words: String {
+        switch self {
+        case .newTask(let words), .correct(let words), .correctPaused(let words), .continueLast(let words): words
+        }
+    }
 }
 
 /// What `SpokenRouter` needs from the session: the task's state, and the things it can do to the task, the mic and the

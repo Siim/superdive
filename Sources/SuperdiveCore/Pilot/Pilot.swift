@@ -7388,7 +7388,8 @@ public actor Pilot {
     /// the screen chose, one beyond what was asked for) need an explicit OK. A risky step first seen in a re-plan, or in
     /// a task that knows of recent ones, counts down like any other: that is deliberate. Approvals never carry over.
     private func confirmMode(sensitive: Bool, explicitOnly: Bool) -> ConfirmMode {
-        if explicitOnly || sensitive || venue != .foreground { return .explicit }
+        // Nobody may be watching a countdown for a schedule's or an agent's task.
+        if explicitOnly || sensitive || venue != .foreground || runOrigin.alwaysAsks { return .explicit }
         switch settings.approval {
         case .explicit: return .explicit
         case .countdown(let seconds): return .countdown(.seconds(seconds))

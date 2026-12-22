@@ -56,6 +56,11 @@ struct SessionPanel: View {
                 ReminderBanner(message: reminder) { model.dismissReminder() }
                     .transition(.opacity)
             }
+            if let later = model.later, let banner = later.banner {
+                Rectangle().fill(HUDColor.rule).frame(height: 1).padding(.horizontal, HUDMetrics.padding)
+                LaterBannerView(later: later, banner: banner)
+                    .transition(.opacity)
+            }
             if let card = model.card {
                 Rectangle().fill(HUDColor.rule).frame(height: 1).padding(.horizontal, HUDMetrics.padding)
                 HUDCardView(model: model, card: card)

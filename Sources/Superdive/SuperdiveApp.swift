@@ -11,7 +11,7 @@ struct SuperdiveApp: App {
         MenuBarExtra {
             MenuContent(app: AppModel.shared)
         } label: {
-            MenuBarLabel(session: AppModel.shared.session)
+            MenuBarLabel(session: AppModel.shared.session, later: AppModel.shared.later)
         }
         .menuBarExtraStyle(.menu)
     }
@@ -44,9 +44,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 /// computer audio is on.
 struct MenuBarLabel: View {
     let session: any SessionController
+    var later: LaterCenter?
 
     var body: some View {
-        let sensing = session.micLive || session.screenObserved
+        let sensing = session.micLive || session.screenObserved || later?.looksAtScreen == true
         Image(nsImage: BrandMark.menuBarImage(sensing: sensing, computerAudio: session.computerAudioOn))
             .accessibilityLabel(BrandMark.menuBarDescription(sensing: sensing, computerAudio: session.computerAudioOn))
     }
@@ -85,6 +86,7 @@ struct MenuContent: View {
             if app.session.screenObserved { Text("Screen is being observed") }
             if app.session.computerAudioOn { Text("Computer audio is on") }
         }
+        if let later = app.later { LaterMenuSection(later: later) { app.showSettings() } }
         Divider()
         Toggle("Speak Answers", isOn: speakAnswers)
         Toggle("Floating Subtitles", isOn: floatingSubtitles)

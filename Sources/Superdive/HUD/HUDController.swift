@@ -169,7 +169,7 @@ final class HUDController {
         }
         if phase == .hidden { hide() } else { show() }
         if enteredNeedsYou { panel.orderFrontRegardless() }
-        if phase == .needsYou { installEscapeMonitors() } else { removeEscapeMonitors() }
+        if model.hearsEscape { installEscapeMonitors() } else { removeEscapeMonitors() }
         if orb != showedOrb {
             showedOrb = orb
             if visible { crossFade() }
@@ -468,19 +468,19 @@ final class HUDController {
         }
     }
 
-    /// Escape cancels the review at once, wherever the keyboard is. Return is never bound.
+    /// Escape cancels the review (or skips what counts down) at once, wherever the keyboard is. Return is never bound.
     private func installEscapeMonitors() {
         guard escapeMonitors.isEmpty else { return }
         let escape: UInt16 = 53
         if let global = NSEvent.addGlobalMonitorForEvents(matching: .keyDown, handler: { [weak self] event in
             guard event.keyCode == escape else { return }
-            MainActor.assumeIsolated { self?.model.answer(false) }
+            MainActor.assumeIsolated { self?.model.escaped() }
         }) {
             escapeMonitors.append(global)
         }
         if let local = NSEvent.addLocalMonitorForEvents(matching: .keyDown, handler: { [weak self] event in
             guard event.keyCode == escape else { return event }
-            MainActor.assumeIsolated { self?.model.answer(false) }
+            MainActor.assumeIsolated { self?.model.escaped() }
             return nil
         }) {
             escapeMonitors.append(local)

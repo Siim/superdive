@@ -280,6 +280,8 @@ public enum RequestOrigin: String, Sendable, Equatable {
     /// combined text may hold overheard audio and stays untrusted.
     public func combined(with other: RequestOrigin) -> RequestOrigin {
         if self == .agent || other == .agent { return .agent }
+        // What was overheard joins a schedule's task: untrusted, and still asking first, as an agent's words are.
+        if self == .later || other == .later { return isTrusted && other.isTrusted ? .later : .agent }
         return isTrusted && other.isTrusted ? self : .openMic
     }
 }

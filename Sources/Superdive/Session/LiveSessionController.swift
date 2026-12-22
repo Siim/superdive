@@ -32,6 +32,7 @@ import enum SuperdiveCore.DiagnosticPauseCause
 import enum SuperdiveCore.DiagnosticVoiceGateResult
 import protocol SuperdiveCore.HarnessBrain
 import enum SuperdiveCore.KeepFocusMode
+import enum SuperdiveCore.LaterGrammar
 import enum SuperdiveCore.MacCommand
 import enum SuperdiveCore.MemoryCommand
 import protocol SuperdiveCore.MemoryStoring
@@ -43,6 +44,7 @@ import struct SuperdiveCore.Plan
 import class SuperdiveCore.RecipeStore
 import enum SuperdiveCore.PilotEvent
 import struct SuperdiveCore.PilotSettings
+import protocol SuperdiveCore.Reflexes
 import enum SuperdiveCore.PilotState
 import enum SuperdiveCore.RequestOrigin
 import enum SuperdiveCore.SafetyRules
@@ -185,6 +187,8 @@ final class LiveSessionController: SessionController {
         didSet { syncHUDVoiceReplyState() }
     }
 
+    /// Schedules and watches, attached by `AppModel`: requests about later go there.
+    @ObservationIgnored weak var later: LaterCenter?
     /// Opens Setup when a task can't run for want of a permission or key.
     @ObservationIgnored var onNeedsSetup: () -> Void = {}
     /// Opens the on-device Vision Model download assistant when Local MLX is active but models aren't downloaded yet.
@@ -698,6 +702,7 @@ final class LiveSessionController: SessionController {
             handleVoiceReplyCommand(voiceCommand, utterance: text)
             return
         }
+        if takeLater(text, origin: origin) { return carryOn() }
         if let t3Command = T3CodeVoiceCommand.parse(text) {
             if runner == nil || stopping {
                 handleT3CodeCommand(t3Command, requested: text, origin: origin)
@@ -776,6 +781,7 @@ final class LiveSessionController: SessionController {
             }
             if runT3CodeAlongside(t3Command) { return }
         }
+        if takeLater(command, origin: .openMic) { return }
         if runner != nil, !stopping, !reviewWaiting, runMacAlongside(command) { return }
         guard runner == nil, !reviewWaiting, !voice.checking else { return }
         startTask(command, corrections: [], origin: .openMic, replacing: nil, sessionKind: .appVoice)
@@ -2483,6 +2489,8 @@ final class LiveSessionController: SessionController {
               Grammar.memoryCommand(partial) == nil,
               VoiceReplyCommand.parse(partial) == nil,
               T3CodeVoiceCommand.parse(partial) == nil,
+              // "Every Friday at four, open …" isn't something to do now.
+              !LaterGrammar.mayBecome(partial), LaterGrammar.parse(partial) == nil,
               SpeculationPrefix.isEligiblePartial(partial) else { return }
         // macOS does it by itself: no plan to make, and nothing to look at.
         if case .mac? = Grammar.parse(partial, apps: InstalledApps.shared.namesSoFar) { return }
@@ -3163,6 +3171,57 @@ final class LiveSessionController: SessionController {
         return !tokens.isDisjoint(with: estonianCues)
     }
 
+    // MARK: Later
+
+    /// Hands a request about later ("every Friday at four, …", "tell me when …", "what's scheduled") to `LaterCenter`,
+    /// and shows and says its reply. A running task goes on: the reply is a notice then. False for any other request.
+    private func takeLater(_ text: String, origin: RequestOrigin) -> Bool {
+        guard let later, let answer = later.take(text, origin: origin, taskRunning: taskRunning) else { return false }
+        dropUnusedPlanAhead()
+        stopSpeaking()
+        clearListeningSubtitle()
+        Task {
+            let reply = await answer()
+            guard !reply.isEmpty else { return }
+            guard runner == nil else {
+                show(reply)
+                return presentReply(reply)
+            }
+            request = text
+            corrections = []
+            tasksStarted += 1
+            // "And open Notes" said next is a request of its own, not the rest of this one.
+            voice.taskEnded(.stopped(""), stopping: true)
+            continuation.yield(.state(.routing))
+            continuation.yield(.reply(reply))
+            continuation.yield(.state(.done))
+            continuation.yield(.outcome(.done(reply)))
+            presentReply(reply)
+        }
+        return true
+    }
+
+    /// The app a watch means by "it": the one in front, or the user's last one when Superdive is.
+    var frontAppInfo: AppInfo? {
+        frontmostUserApp().flatMap { app in app.localizedName.map { AppInfo(name: $0, bundleID: app.bundleIdentifier, pid: app.processIdentifier) } }
+    }
+
+    /// Whether the vision engine the user chose, or Jev, can be asked now.
+    var canSee: Bool { isVisionReady(jevKey: keys.key(.jev), groqKey: keys.key(.groq)) }
+
+    /// The vision engine for a watch. During a task it is that task's: a new engine would take the place of its own.
+    func watchReflexes() -> (any Reflexes)? {
+        guard canSee else { return nil }
+        if runner != nil { return engine?.services.reflexes }
+        return currentEngine(jevKey: keys.key(.jev), groqKey: keys.key(.groq)).services.reflexes
+    }
+
+    /// Says something when spoken replies are on, without a task and without an answer card.
+    func sayAside(_ text: String) {
+        guard shouldSpeakReplies, runner == nil, !isSpeakingReply else { return }
+        presentReply(text)
+    }
+
     // MARK: Direct T3 Code Voice Control
 
     /// What a T3 Code server command comes to: a reply to show and say, or a thread to show in T3 Code itself.
@@ -3691,6 +3750,11 @@ extension LiveSessionController: SpokenRouterHost {
     func runSpoken(_ run: SpokenRun, origin: RequestOrigin) {
         let plannedAhead = planningAhead
         planningAhead = false
+        // A new task's words go through `submit`, which asks the same.
+        if case .newTask = run {} else if takeLater(run.words, origin: origin) {
+            if plannedAhead, runner == nil { abandonPlanAhead() }
+            return
+        }
         switch run {
         case .newTask(let words):
             submit(words, origin: origin, sessionKind: .appVoice)

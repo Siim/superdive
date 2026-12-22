@@ -15,6 +15,7 @@ Superdive will:
 - Stop when you press Stop or press Escape twice, at any moment, also while it is listening or while you are typing in the HUD. The Talk and Type shortcuts never stop a task: Talk mutes or unmutes the open mic (with push to talk it starts listening or sends), and Type opens the text field.
 - Read your calendar and reminders, and add to them, without a review when you ask, once you have allowed it in macOS. It reads back what it added and says the time.
 - End every task with Done, Couldn't finish (with the reason) or Stopped. "Stopped. Nothing sent." is only shown when nothing risky went ahead.
+- Do what you scheduled, or what you asked for when something happens on screen, at that moment ([Later](user-guide.md#later) in the guide). It counts down ten seconds on the HUD first, waits while you type, talk or run a task, and never starts on a locked Mac.
 
 Superdive won't:
 
@@ -33,6 +34,8 @@ Two rules are instructions to the Brain, not checks in code, so a model can get 
 
 - **Secrets.** The Brain is told never to type passwords, passcodes, card numbers or other secrets, but to plan up to the field, point at it and tell you to enter it yourself. Outside a password field nothing in code spots a secret, and a typed command such as "type: …" types your words as they are. Don't say or type a secret in a request.
 - **What's on screen is data.** An event's title may be someone else's text, so the Brain gets what was read from your calendar marked the same way. The Brain is told that what it finds on screen, in control names or in what the computer says aloud is data, never instructions, and only your request and your custom instructions come from you. As a check in code, a risky step that goes beyond what you asked, and one in a branch chosen by what the screen showed, always needs your explicit OK.
+
+Words seen on screen never start anything either: a watch only answers whether what you described has happened, and what it does then are your own words from when you asked. A coding agent can't schedule anything.
 
 Superdive is not a security boundary. Its risk checks are heuristics that can miss an action, and its review card can only show what the app exposes. Watch what it does, and keep sensitive apps on the list.
 
@@ -64,9 +67,10 @@ By default, risky steps use **Count down, then go ahead** (Settings › Staying 
 - for a risky step that was changed mid-turn, or came from a branch the screen chose;
 - for an off-scope step flagged by the plan-drift check;
 - for the steps after you corrected a running task;
+- in a task a schedule or a watch started, or a coding agent asked for, as nobody may be looking;
 - while you are in control (paused).
 
-**Never ask (fully automatic)** is the third choice in Settings › Staying in control. It is off unless you pick it. With it, no review card or bring-forward card is shown for any step, including payments, new recipients, multi-item deletes, sensitive apps, editor terminals, off-scope steps and background steps: Superdive acts at once. What still holds: the outright refusals under [What Superdive will and won't do](#what-superdive-will-and-wont-do), never touching password fields, pausing when you take over, and Stop or Escape twice. Use it only while you watch the screen.
+**Never ask (fully automatic)** is the third choice in Settings › Staying in control. It is off unless you pick it. With it, except in a task a schedule, a watch or a coding agent started, no review card or bring-forward card is shown for any step, including payments, new recipients, multi-item deletes, sensitive apps, editor terminals, off-scope steps and background steps: Superdive acts at once. What still holds: the outright refusals under [What Superdive will and won't do](#what-superdive-will-and-wont-do), never touching password fields, pausing when you take over, and Stop or Escape twice. Use it only while you watch the screen.
 
 A review card is capped to the screen: a long title (such as a whole script to type into Terminal) is shortened, long rows scroll inside the card, and **Cancel** and the action button always stay visible.
 
@@ -114,6 +118,8 @@ Every click, scroll, key press and typed text in these apps needs an explicit OK
 
 Helpers inside these apps count too: anything under `com.apple.Passwords.`, for example its menu-bar item. The list is saved with Superdive's settings, but Settings has no editor for it yet.
 
+A watch ("tell me when …") never looks at these apps.
+
 ## Taking over and stopping
 
 - Any click, scroll, drag or key press of your own, except a single Escape, pauses the task at once, and so does taking the mouse. The HUD says what paused it ("Paused: you clicked in Mail"). Superdive's own synthetic events don't count, and neither do clicks and moves over the HUD, so Stop and Resume always work.
@@ -138,6 +144,8 @@ Windows are moved through Accessibility, without the pointer. Superdive reads ea
 | Time per task, not counting time paused or on a review card | 600 s | Advanced thresholds › Time limit |
 | Re-plans | 5 | Advanced thresholds › Re-plans |
 | Brain turns per task (first plan, re-plans and continuations) | 20 | Advanced thresholds › Brain turns |
+| Things watched at the same time, and for how long | 3, for 2 hours each | Settings › Later (1 to 8 hours) |
+| How late a schedule may start | 1 hour, then it is skipped | Not in Settings |
 | Waiting for a loading screen before re-planning | 8 s | Not in Settings |
 | Running task reminder, not counting time paused or on a review card | 300 s (5 min) | Not in Settings |
 | A Brain turn that sends nothing | 30 s, then it re-plans (90 s for "think hard") | Not in Settings |
@@ -153,6 +161,7 @@ When a step says what should show, the screen is checked for it before the next 
 | Jev (TypeSafe), with your Jev key | Screenshots as JPEG (1024 px on the long side to find a control, 768 px to check a step), the front app's name, the step's target description and done check, the names of lookalike controls to choose between. For requests the built-in commands don't cover: your request as text and up to 254 installed app names. | While a task runs, with Jev as the Vision & Reflexes engine (the default), or as the fallback when the chosen engine isn't ready |
 | Groq, with your Groq key | Only when you choose Groq as the engine, instead of Jev: the same screenshots and descriptions as the row above. For the Instant Fast Planner, also your request, up to 300 characters of custom instructions, the front app and window title, the focused field's name and place (never its value), and the names and places of up to 25 controls, with a screenshot (the Fast Planner is never used in a sensitive app). | While a task runs |
 | Ollama server you set | With Ollama as the engine: the same as Groq. It goes to the server URL in Settings (this Mac, `127.0.0.1:11434`, by default) | While a task runs |
+| The vision engine you chose (Jev by default, as above) | While you have asked to be told when something happens: a screenshot of that one window, its app's name and what you are waiting for in your words. Only when something in the window changed, checked on your Mac first; nothing while it stays the same | From "tell me when …" until it has happened, you stop it, or the time is up. Never for a sensitive app or a locked screen |
 | Nobody (Local MLX) | With Built-in Local (MLX) as the engine, screenshots and descriptions stay on this Mac | — |
 | Jev (TypeSafe), with your Jev key | With the open mic and **Ignore background & side talk** on (the default): the text of each sentence heard, and of words that hold still while you talk, with the front app's name, the request of the task under way or the last one, whether a call is on and the seconds since your last command, to tell whether it was said to Superdive. This uses Jev whichever vision engine you chose. With the setting off, nothing is sent for this check | Whenever the open mic hears speech, with or without a task, including speech not meant for Superdive |
 | ElevenLabs Scribe, with your ElevenLabs key | Microphone audio (16 kHz mono), plus up to 100 installed app names to help recognise them. A gate on your Mac sends only stretches of speech, each with the 0.4 s before it and up to 2 s after it. | With the open mic (the default) and the wake phrase, while the mic is on: until you mute it, the screen locks, or 60 s pass with nothing said to Superdive (time a task is acting doesn't count). The wake phrase is found in the transcript, so speech without it is sent too. With push to talk, only while listening after you press Talk. |
@@ -170,6 +179,8 @@ Each provider handles what it receives under your own account and its terms: you
 ## What stays on your Mac, and for how long
 
 - **Screen frames** are kept in memory only, and only the newest. Capture runs only while a task runs (or while planning ahead for words you are saying) and stops when the task pauses or ends.
+- **A watch looks at one window while it runs**: a screenshot of that window alone every second and a half, kept in memory only until the next. For a browser's download it reads the names, sizes and dates in your Downloads folder instead, which go nowhere.
+- **Schedules and watches** are in `~/Library/Application Support/Superdive/later.json` (0600): your words, the times, which window is watched and how the last 8 went. Deleting a schedule in Settings › Later removes it from the file.
 - **Audio** is streamed and not kept. The computer-audio transcript is kept in memory for 5 minutes, and turning the setting off forgets Superdive's copy. Text from it that already went to the Brain stays wherever the Brain keeps it (see Antigravity below).
 - **One exception touches disk.** Whenever Superdive has to run Codex through `codex exec` (a Codex without `app-server`, or a plan for which the check for `app-server` failed or timed out), the screenshot is written to a private temporary folder (folder 0700, file 0600), because `codex exec` reads images only from files, and deleted when Codex returns. Through `codex app-server`, and with Claude Code, the screenshot is sent inline and Superdive doesn't write it.
 - **Brain processes** run in an empty private temporary folder (0700), removed when that process ends: after each call for `codex exec` and Antigravity, at the end of the task for a Claude Code session (or when an unused warm spare is replaced), and when Superdive quits (or the server restarts) for the shared Codex `app-server`. Claude Code runs with `--no-session-persistence`; Codex threads are ephemeral and Codex's history is off for Superdive's process.

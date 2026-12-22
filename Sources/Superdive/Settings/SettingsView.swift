@@ -32,6 +32,8 @@ struct SettingsView: View {
     var speechState = LocalSpeechUIState()
     /// Automatic updates. Nil in the demo and outside an app bundle.
     var updater: Updater? = nil
+    /// Schedules and watches. Nil in the demo.
+    var later: LaterCenter? = nil
     @Environment(\.colorSchemeContrast) private var contrast
     @State private var advanced = false
     @State private var newRuleSound: SoundKind = .fingerSnap
@@ -48,6 +50,7 @@ struct SettingsView: View {
             instructionsSection
             memorySection
             repeatedTasksSection
+            if let later { LaterSettingsSection(later: later) }
             brainSection
             t3CodeSection
             remoteRelaySection
