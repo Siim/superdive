@@ -525,7 +525,7 @@ import Testing
         #expect(hud.talk() == .finish)
         #expect(session.calls == ["pause", "startListening", "stopListening"])
         #expect(hud.isTaskActive && !hud.minimized)
-        #expect(guide.contains("click its **X**: it shrinks to a small orb. Neither shortcut minimizes it."))
+        #expect(guide.contains("click its **X**: it shrinks to a small orb. No shortcut minimizes it."))
         hud.minimize()
         #expect(hud.minimized)
     }
