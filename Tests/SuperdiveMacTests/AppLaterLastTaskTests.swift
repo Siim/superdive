@@ -198,6 +198,61 @@ private struct Unlocked: SuiteTrait, TestTrait, TestScoping {
         #expect(rig.requests.last == "open the Documents folder" && rig.mac.done == 0)
     }
 
+    /// "Do it again" right after Stop is the task that is still being stopped, and not the one before it.
+    @Test func stoppedAndDoneAgainAtOnceItIsThatOne() async throws {
+        let rig = try await LastTaskRig()
+        defer { rig.end() }
+        await rig.does("louder")
+        rig.mac.holds = true
+        rig.session.submit(folder)
+        #expect(await rig.until { rig.mac.begun == 2 })
+        rig.session.stop()
+        #expect(!rig.session.noTask, "it is still on its way out")
+        rig.session.submit("do it again")
+        rig.session.submit(everyMorning)
+        #expect(await rig.until { rig.hud.reply?.isEmpty == false && !rig.requests.isEmpty || rig.session.noTask })
+        #expect(rig.requests == [folder])
+    }
+
+    /// What corrects "do it again" is about the task done again. Its words go in where "it" stood.
+    @Test func whatCorrectsDoingItAgainGoesWithTheTask() async throws {
+        let rig = try await LastTaskRig()
+        defer { rig.end() }
+        await rig.does(folder)
+        for again in ["do it again", "do the same thing"] {
+            rig.session.submit(again)
+            rig.session.submit("but in a new window")
+            #expect(await rig.until { rig.session.noTask })
+            rig.session.submit(everyMorning)
+            #expect(await rig.until { rig.requests.count == 1 }, "\(again): \(rig.hud.reply ?? "")")
+            #expect(rig.requests == [folder + " (then: but in a new window)"], "\(again)")
+            for schedule in rig.center.book.schedules { rig.center.remove(schedule) }
+            await rig.does(folder)
+        }
+    }
+
+    /// "Only the unread ones" carried on another task and means nothing without it, also once it was tried again.
+    @Test func theRestOfATaskIsStillThatWhenDoneAgain() async throws {
+        let rig = try await LastTaskRig()
+        defer { rig.end() }
+        let refusal = LaterCopy().sayItInFull
+        for again in ["", "Try again", "do it again"] {
+            await rig.does(folder)
+            rig.session.runSpoken(.continueLast("only the unread ones"), origin: .openMic)
+            #expect(await rig.until { rig.session.noTask })
+            switch again {
+            case "": break
+            case "Try again": rig.session.retry()
+            default: rig.session.submit(again)
+            }
+            #expect(await rig.until { rig.session.noTask })
+            let started = rig.session.tasksStarted
+            rig.session.submit(everyMorning)
+            #expect(await rig.until { rig.session.tasksStarted == started + 1 && rig.hud.reply == refusal || !rig.requests.isEmpty }, "\(again): \(rig.hud.reply ?? "")")
+            #expect(rig.requests.isEmpty, "\(again)")
+        }
+    }
+
     /// Nothing done yet, what read the calendar or had a private app in front, what was forgotten, and what is nothing to do again.
     @Test func whatItCannotTellItSays() async throws {
         let rig = try await LastTaskRig()

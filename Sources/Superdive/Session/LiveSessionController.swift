@@ -1820,6 +1820,8 @@ final class LiveSessionController: SessionController {
     private func startTask(_ original: String, corrections: [String], origin: RequestOrigin,
                            replacing previous: Task<Void, Never>?, done: [String] = [],
                            sessionKind: DiagnosticSessionKind = .appTyped, preset: Plan? = nil, agent: AgentJob? = nil) {
+        // One that is still being stopped never gets to `finish` once another has taken its place.
+        if let ownTask { lastOwnTask = ownTask }
         request = original
         agentJob = agent
         asker = agent?.client
@@ -4083,11 +4085,16 @@ final class LiveSessionController: SessionController {
     /// The user's task that runs, or is still being stopped.
     private var ownTask: OwnTask? {
         guard drivesPilot, asker == nil, let request else { return nil }
+        let task = hasRun ? tasksStarted : nil
+        guard Grammar.memoryCommand(request) == nil else { return OwnTask(words: "", task: task) }
+        // "Do it again" is the one before, with what was said since.
+        let before = LaterGrammar.pointsBack(request) ? lastOwnTask : nil
+        guard before?.words.isEmpty != true else { return OwnTask(words: "", task: task) }
         // A nudge is Superdive's own words.
-        let asked = Correction.asked(original: request, corrections: corrections.filter { $0 != VoiceRouting.nudgeCorrection })
-        // "Do it again" is the one before.
-        let words = Grammar.memoryCommand(request) != nil ? "" : LaterGrammar.pointsBack(asked) ? lastOwnTask?.words ?? asked : asked
-        return OwnTask(words: words, isContinuation: isContinuing, task: hasRun ? tasksStarted : nil)
+        let words = Correction.asked(original: before?.words ?? request, corrections: corrections.filter { $0 != VoiceRouting.nudgeCorrection })
+        // Tried again or done again, the rest of a task is still that.
+        let isRest = isContinuing || lastOwnTask.map { $0.isContinuation && (before != nil || $0.words == words) } == true
+        return OwnTask(words: words, isContinuation: isRest, task: task)
     }
 
     /// What "this" is in "do this every morning at nine": the user's own task that runs, or ran last. Never a coding agent's.
