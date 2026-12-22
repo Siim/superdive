@@ -265,6 +265,12 @@ import enum SuperdiveCore.Venue
         #expect(section.contains("$settings.pilot.backgroundModeEnabled"))
         #expect(section.contains("$settings.pilot.allowPrivateBackgroundClicks"))
         #expect(section.contains("$settings.pilot.alwaysInFrontApps"))
+        // Private clicks: the switch only where their self-test has its fixture, else the reason.
+        let shown = try #require(section.range(of: "if Self.canTestPrivateClicks {"))
+        let toggle = try #require(section.range(of: "$settings.pilot.allowPrivateBackgroundClicks"))
+        let reason = try #require(section.range(of: "Text(Self.privateClicksUnavailable)"))
+        #expect(shown.lowerBound < toggle.lowerBound && toggle.lowerBound < reason.lowerBound)
+        #expect(settingsSource.text.contains("canTestPrivateClicks = FixtureSelfTestRunner().hasFixture"))
 
         let setupSource = try AppSource("Sources/Superdive/Setup/SetupView.swift")
         #expect(setupSource.text.contains("SetupCopy.backgroundNote"))

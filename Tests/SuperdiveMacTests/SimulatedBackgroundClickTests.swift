@@ -918,6 +918,37 @@ private final class Box<Value: Sendable>: Sendable {
     }
 }
 
+/// Settings offers private clicks only where their self-test finds its fixture (audit item 94).
+@Suite struct FixturePresenceTests {
+    @Test func theFixtureIsFoundWhereTheSelfTestLooksForIt() throws {
+        let manager = FileManager.default
+        let root = manager.temporaryDirectory.appendingPathComponent("sd-fixture-\(UUID().uuidString)")
+        defer { try? manager.removeItem(at: root) }
+        /// A layout with the running binary in `bin/` and the app at `Apps/Superdive.app`, holding `files`.
+        func found(_ files: [String], executable: Bool = false, fixturePath: String? = nil) throws -> Bool {
+            let layout = root.appendingPathComponent(UUID().uuidString)
+            for file in files {
+                let url = layout.appendingPathComponent(file)
+                try manager.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                #expect(manager.createFile(atPath: url.path, contents: Data(),
+                                           attributes: [.posixPermissions: executable ? 0o755 : 0o644]))
+            }
+            return FixtureSelfTestRunner(fixturePath: fixturePath, executable: layout.appendingPathComponent("bin/Superdive"),
+                                         mainBundle: layout.appendingPathComponent("Apps/Superdive.app")).hasFixture
+        }
+        #expect(try !found([]), "a downloaded app")
+        #expect(try found(["bin/BackgroundFixture"], executable: true), "built with SwiftPM")
+        #expect(try !found(["bin/BackgroundFixture"]), "not something to run")
+        for app in ["bin/BackgroundFixture.app", "bin/dist/BackgroundFixture.app", "Apps/BackgroundFixture.app",
+                    "Apps/Superdive.app/Contents/Helpers/BackgroundFixture.app",
+                    "Apps/Superdive.app/Contents/Resources/BackgroundFixture.app"] {
+            #expect(try found(["\(app)/Contents/Info.plist"]), "\(app)")
+        }
+        #expect(try !found(["elsewhere/BackgroundFixture.app/Contents/Info.plist"]))
+        #expect(try !found([], fixturePath: root.appendingPathComponent("none.app").path))
+    }
+}
+
 private enum RecordedWindowLocations {
     static let points = Mutex<[CGPoint]>([])
     static func reset() { points.withLock { $0.removeAll() } }
