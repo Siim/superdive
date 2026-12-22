@@ -26,6 +26,20 @@ private final class QuietMac: MacControl {
     }
 }
 
+/// Which app is in front, whatever the person at this Mac has there: with their own terminal, a task would stay in itself.
+private final class FrontApp: Accessibility {
+    private let app = Mutex(AppInfo(name: "Notes", bundleID: "com.apple.Notes", pid: 0))
+    func bring(_ name: String, _ bundleID: String) { app.withLock { $0 = AppInfo(name: name, bundleID: bundleID, pid: 0) } }
+
+    func frontmostApp() async -> AppInfo? { app.withLock { $0 } }
+    func actionableElement(at point: CGPoint) async -> UIElement? { nil }
+    func lookalikes(of element: UIElement) async -> [UIElement] { [] }
+    func focusedElement() async -> UIElement? { nil }
+    func focusedValue() async -> String? { nil }
+    func summary(limit: Int) async -> [UIElement] { [] }
+    func isSecureInputActive() -> Bool { false }
+}
+
 private struct NoSecrets: SecretStore {
     func read(account: String) throws -> String? { nil }
     func write(_ secret: String, account: String) throws {}
@@ -53,6 +67,7 @@ private final class LastTaskRig {
     let hud: HUDModel
     let center: LaterCenter
     let mac = QuietMac()
+    let front = FrontApp()
     let overlay = OverlayModel()
     private final class Heard {
         var posted: [String] = []
@@ -80,7 +95,7 @@ private final class LastTaskRig {
         // With neither a key nor a model, no other task gets as far as the screen.
         let models = MLXModelManager(modelsRootURL: FileManager.default.temporaryDirectory.appending(path: "none-\(UUID())"))
         session = LiveSessionController(settings: settings, keys: KeyStore(secrets: NoSecrets(), environment: [:], devFiles: []), brain: .off, mlxManager: models, warmUpServices: { _ in },
-                                        diagnostics: nil, t3CodeTokens: .inMemory(), hiddenApps: HiddenApps(), forgetSavedSteps: { _ in }, screenIsLocked: { false }, makeMac: { [mac] _ in mac },
+                                        diagnostics: nil, t3CodeTokens: .inMemory(), hiddenApps: HiddenApps(), forgetSavedSteps: { _ in }, screenIsLocked: { false }, accessibility: front, makeMac: { [mac] _ in mac },
                                         activate: { _ in }, signals: .quiet)
         var ports = LaterPorts(eyes: { _ in NothingToSee() }, ask: { _, _ in (0, 0) }, downloads: NoDownloads())
         ports.twelveHours = false
@@ -183,7 +198,7 @@ private struct Unlocked: SuiteTrait, TestTrait, TestScoping {
         #expect(rig.requests.last == "open the Documents folder" && rig.mac.done == 0)
     }
 
-    /// Nothing done yet, what read the calendar, what was forgotten, and what is nothing to do again.
+    /// Nothing done yet, what read the calendar or had a private app in front, what was forgotten, and what is nothing to do again.
     @Test func whatItCannotTellItSays() async throws {
         let rig = try await LastTaskRig()
         defer { rig.end() }
@@ -191,9 +206,11 @@ private struct Unlocked: SuiteTrait, TestTrait, TestScoping {
         rig.session.submit(everyMorning)
         #expect(await rig.until { rig.hud.reply == refusal }, "nothing was done yet")
 
-        for name in ["the calendar", "forgotten", "hiding an app", "what it remembers"] {
+        for name in ["the calendar", "a private app", "forgotten", "hiding an app", "what it remembers"] {
+            if name == "a private app" { rig.front.bring("Terminal", "com.apple.Terminal") }
             await rig.does(name == "the calendar" ? "what's on my calendar tomorrow" : folder)
             switch name {
+            case "a private app": rig.front.bring("Notes", "com.apple.Notes")
             case "forgotten": rig.session.forgetRecentTasks(confirm: false)
             case "hiding an app": rig.session.submit("Hide Calculator from Superdive")
             case "what it remembers":

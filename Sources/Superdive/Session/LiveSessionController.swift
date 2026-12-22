@@ -5,6 +5,7 @@ import QuartzCore
 import SuperdiveMac
 import Synchronization
 // Selective: SuperdiveCore's `Observation` struct would shadow the module @Observable expands into.
+import protocol SuperdiveCore.Accessibility
 import enum SuperdiveCore.Action
 import protocol SuperdiveCore.ActionGuard
 import enum SuperdiveCore.ActionSpeed
@@ -239,9 +240,10 @@ final class LiveSessionController: SessionController {
     @ObservationIgnored private let hiddenApps: HiddenApps
     @ObservationIgnored private(set) var taskShownHiddenApp: Int?
     @ObservationIgnored private let forgetSavedSteps: @Sendable ([HiddenApp]) async -> Void
-    /// What captures the screen instead of the real capture, and what does a `mac` command (beside the task in the app with
-    /// this pid, when there is one): the tests put in ones that do nothing here.
+    /// What captures the screen instead of the real capture, what tells the Pilot which app is in front, and what does a
+    /// `mac` command (beside the task in the app with this pid, when there is one): the tests put in ones that do nothing here.
     @ObservationIgnored private let capture: (any CapturingEyes)?
+    @ObservationIgnored private let accessibility: (any Accessibility)?
     @ObservationIgnored private let makeMac: @Sendable (Int32?) -> any MacControl
     /// Brings an app to the front.
     @ObservationIgnored private let activate: (NSRunningApplication) -> Void
@@ -575,6 +577,7 @@ final class LiveSessionController: SessionController {
          forgetSavedSteps: @escaping @Sendable ([HiddenApp]) async -> Void = { await RecipeStore.shared.remove(about: $0) },
          screenIsLocked: @escaping () -> Bool = { ScreenLock.isLocked() },
          capture: (any CapturingEyes)? = nil,
+         accessibility: (any Accessibility)? = nil,
          makeMac: @escaping @Sendable (Int32?) -> any MacControl = { MacController(besideTaskIn: $0) },
          activate: @escaping (NSRunningApplication) -> Void = {
              // Cooperative activation: Superdive hands over its own activation (when it has it) to the app first.
@@ -593,6 +596,7 @@ final class LiveSessionController: SessionController {
         self.hiddenApps = hiddenApps
         self.forgetSavedSteps = forgetSavedSteps
         self.capture = capture
+        self.accessibility = accessibility
         self.makeMac = makeMac
         self.activate = activate
         self.pilotSettingsBox = PilotSettingsBox(settings.pilot)
@@ -3264,7 +3268,7 @@ final class LiveSessionController: SessionController {
              makeBrain: (ServiceSettings?) -> any Brain, jevTransport: any HTTPTransport,
              mlxManager: MLXModelManager,
              diagnostics: (any DiagnosticSink)?, memory: any MemoryStoring, hiddenApps: HiddenApps,
-             capture: (any CapturingEyes)?, mac: any MacControl,
+             capture: (any CapturingEyes)?, accessibility: (any Accessibility)?, mac: any MacControl,
              readPilotSettings: @escaping @Sendable () -> PilotSettings,
              isHUDFocused: @escaping @Sendable () -> Bool,
              onSyntheticPointer: (@Sendable (CGPoint) -> Void)?,
@@ -3287,7 +3291,7 @@ final class LiveSessionController: SessionController {
                 : services.wrapFastPlanner(around: rawBrain, sensitiveApps: { readPilotSettings().sensitiveApps })
             let stage = services.stage(settings: readPilotSettings, eyes: eyes, hands: hands, onFocusStolen: onFocusStolen)
             pilot = services.pilot(brain: brain, guardian: guardian, settings: settings, overhearing: overhearing,
-                                   memory: memory, eyes: eyes, hands: hands, diagnostics: diagnostics, stage: stage,
+                                   memory: memory, eyes: eyes, accessibility: accessibility, hands: hands, diagnostics: diagnostics, stage: stage,
                                    recipes: RecipeStore.shared, mac: mac, hiddenApps: hiddenApps,
                                    canMovePointerSpeculatively: canMovePointerSpeculatively)
         }
@@ -3336,7 +3340,7 @@ final class LiveSessionController: SessionController {
         let fresh = Engine(id: engineID, config: config, guardian: gate, settings: settings.pilot, overhearing: listener.ears,
                            makeBrain: makeBrain, jevTransport: jevTransport, mlxManager: mlxManager,
                            diagnostics: diagnostics, memory: settings.memoryStore, hiddenApps: hiddenApps,
-                           capture: capture, mac: TaskMac(makeMac(nil)) { [weak self] in await self?.giveKeyboardBack() },
+                           capture: capture, accessibility: accessibility, mac: TaskMac(makeMac(nil)) { [weak self] in await self?.giveKeyboardBack() },
                            readPilotSettings: { [pilotSettingsBox] in pilotSettingsBox.value },
                            isHUDFocused: { [hudFocusBox] in hudFocusBox.value },
                            onSyntheticPointer: { [weak monitor] point in monitor?.noteSyntheticPointer(at: point) },
