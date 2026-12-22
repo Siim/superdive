@@ -34,6 +34,7 @@ struct WebSitesSettingsSection: View {
             }
             TextField("Name", text: $name, prompt: Text("wiki"))
                 .onSubmit(add)
+                .unsaved(name, address)
             TextField("Address", text: $address, prompt: Text("https://wiki.example.com/search?q={}"))
                 .autocorrectionDisabled()
                 .onSubmit(add)

@@ -15,6 +15,8 @@ final class Updater: NSObject {
     private(set) var available: String?
     /// The last downloaded version that was refused because it isn't this copy's developer's.
     private(set) var refused: String?
+    /// Why the update the user asked for hasn't started yet.
+    private(set) var waiting: UpdateHold?
 
     /// Whether Superdive looks for new versions by itself.
     var checksAutomatically: Bool {
@@ -32,7 +34,7 @@ final class Updater: NSObject {
     @ObservationIgnored private let events = UpdaterEvents()
     @ObservationIgnored private let quiet: Double
     @ObservationIgnored private let moment: @MainActor () -> UpdateMoment
-    /// Called just before Superdive closes for the update.
+    /// Called just before Superdive closes for the update. Settings and Setup close here.
     @ObservationIgnored private let willRelaunch: @MainActor (_ version: String) -> Void
     @ObservationIgnored private var install: (() -> Void)?
     @ObservationIgnored private var asked = false
@@ -91,7 +93,12 @@ final class Updater: NSObject {
     @ObservationIgnored private var clock = UpdateClock(now: .distantPast)
 
     private func installIfQuiet() {
-        guard let install, let ready, clock.mayInstall(moment(), now: .now, asked: asked) else { return }
+        guard let install, let ready else { return }
+        let moment = moment()
+        let goes = clock.mayInstall(moment, now: .now, asked: asked)
+        let hold = asked ? moment.hold : nil
+        if waiting != hold { waiting = hold }
+        guard goes else { return }
         willRelaunch(ready)
         // May be called again, should something cancel the quit.
         install()
@@ -122,6 +129,8 @@ final class Updater: NSObject {
     }
 
     fileprivate var isBusy: Bool { moment().isBusy }
+    /// Whether an update the user asked for has to wait.
+    fileprivate var holdsAsked: Bool { moment().hold != nil }
     fileprivate func relaunching(to version: String) { willRelaunch(version) }
 
     /// Sparkle's own window has a "do this automatically from now on" box, which changes the setting behind ours.
@@ -163,7 +172,7 @@ private final class UpdaterEvents: NSObject, SPUUpdaterDelegate, @preconcurrency
     func updater(_ updater: SPUUpdater, shouldPostponeRelaunchForUpdate item: SUAppcastItem,
                  untilInvokingBlock installHandler: @escaping () -> Void) -> Bool {
         guard let owner else { return false }
-        guard owner.isBusy else {
+        guard owner.holdsAsked else {
             owner.relaunching(to: item.displayVersionString)
             return false
         }

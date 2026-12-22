@@ -354,6 +354,7 @@ struct KeyRow: View {
                             .textFieldStyle(.roundedBorder)
                             .onSubmit(saveTyped)
                             .accessibilityLabel("New \(kind.title) key")
+                            .unsaved(typed)
                         Button("Save", action: saveTyped)
                             .buttonStyle(.glassProminent)
                             .controlSize(.small)

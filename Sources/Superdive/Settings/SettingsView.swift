@@ -83,6 +83,7 @@ struct SettingsView: View {
         .formStyle(.grouped)
         .frame(width: 520)
         .frame(maxHeight: .infinity)
+        .unsaved(newRuleCommand, newRuleApp)
         .onAppear {
             t3Paired = T3CodeTokenStore().hasToken
             speechState.refresh()
@@ -1023,6 +1024,9 @@ struct UpdatesSection: View {
             Toggle("Install them automatically", isOn: $updater.installsAutomatically)
                 .disabled(!updater.checksAutomatically)
             Button(UpdateCopy.menuTitle(ready: updater.ready, available: updater.available)) { updater.checkOrInstall() }
+            if let hold = updater.waiting {
+                Text(UpdateCopy.waiting(hold)).font(.callout).foregroundStyle(.secondary)
+            }
             if let refused = updater.refused {
                 Text(UpdateCopy.refused(refused)).font(.callout).foregroundStyle(.red)
             }
@@ -1366,6 +1370,7 @@ struct AlwaysInFrontEditor: View {
                 }
             }
             .help("Bundle IDs or app names that always run in front, even with background mode enabled.")
+            .unsaved(draft)
             if !apps.isEmpty {
                 GlassEffectContainer(spacing: 6) {
                     VStack(alignment: .leading, spacing: 6) {

@@ -107,7 +107,7 @@ struct MenuContent: View {
         Button("Setup…") { app.showSetup() }
         Button(AppMenuItem.sendFeedback.title) { app.sendFeedback() }
         if let updater = app.updater {
-            Button(UpdateCopy.menuTitle(ready: updater.ready, available: updater.available)) { updater.checkOrInstall() }
+            Button(UpdateCopy.menuTitle(ready: updater.ready, available: updater.available)) { app.checkForUpdates() }
         }
         Divider()
         Button(AppMenuItem.quit.title) { NSApplication.shared.terminate(nil) }

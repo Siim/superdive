@@ -132,6 +132,7 @@ struct T3CodeSettingsSection: View {
                 .autocorrectionDisabled()
                 .accessibilityLabel("T3 Code pairing link or authorization code")
                 .onSubmit { pairFromInput() }
+                .unsaved(pairingInput)
             }
 
             pairingActionsRow

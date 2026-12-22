@@ -574,7 +574,7 @@ Open **Settings…** from the menu bar. Changes are saved as you make them.
 
 Once a day, Superdive asks GitHub whether there is a new version. A new one downloads in the background and waits for a quiet moment: no task, nothing being said, typed, read aloud or downloaded, Settings and Setup closed, and nothing touched for five minutes. Then Superdive closes, installs it and opens again as you left it, with the HUD and the open mic as they were. A downloaded update also installs when you quit Superdive.
 
-- **Don't want to wait?** Choose **Update to … and Reopen** in the menu bar. It then waits only until Superdive isn't busy, and until Settings and Setup are closed.
+- **Don't want to wait?** Choose **Update to … and Reopen** in the menu bar. It then waits only until Superdive isn't busy. Settings and Setup close for it, unless you typed something there that isn't saved yet: then Superdive says so and waits.
 - **Prefer to be asked?** Turn off **Install them automatically** in **Settings › Updates**. The menu bar then says when a new version is available, and nothing is downloaded until you choose it.
 - **Prefer to do it yourself?** Turn off **Look for new versions**. **Check for Updates…** in the menu bar still works.
 
