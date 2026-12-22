@@ -18,8 +18,9 @@ public enum BrainPrompt {
     static let maxHistoryLineCharacters = 300
     static let maxTaskCharacters = 4000
     static let maxReasonCharacters = 500
-    /// Custom instructions are capped in Settings at the same length.
-    public static let maxInstructionsCharacters = 1000
+    /// Custom instructions are capped in Settings at 1000; the rest is room for the user's names and terms after them
+    /// (`Vocabulary.spellingNote`).
+    public static let maxInstructionsCharacters = 1600
     /// Cross-session memory prompt caps (`MemoryStore`).
     public static let maxMemoryEntries = MemoryStore.maxPromptEntries
     public static let maxMemoryCharacters = MemoryStore.maxPromptCharacters
