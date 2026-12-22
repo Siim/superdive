@@ -139,7 +139,7 @@ import Testing
     }
 
     /// The texts promise "password managers", not a few of them.
-    @Test func everyPasswordManagerSuperdiveKnowsIsPrivate() {
+    @MainActor @Test func everyPasswordManagerSuperdiveKnowsIsPrivate() {
         #expect(HiddenAppsList.passwordManagers == PilotSettings.passwordManagers)
         for bundleID in HiddenAppsList.passwordManagers {
             #expect(AgentAccess.refusal(for: AppInfo(name: "X", bundleID: bundleID), sensitiveApps: [])?.contains("password managers") == true, "\(bundleID)")

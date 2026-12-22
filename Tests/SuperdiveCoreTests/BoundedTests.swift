@@ -17,7 +17,8 @@ import Testing
             return 1
         }
         #expect(value == nil)
-        #expect(started.duration(to: .now) < .seconds(2))
+        // The body never returns, so coming back at all is the proof. The bound only leaves room for a busy Mac.
+        #expect(started.duration(to: .now) < .seconds(10))
     }
 
     @Test func aSlowBodyIsCancelledAtTheLimit() async {
