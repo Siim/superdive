@@ -48,9 +48,13 @@ extension LaterGrammar {
 
     /// The day or the part of one that `keys` name after `index`: "not | on the weekend", "ainult | pühapäeviti".
     private static func day(in keys: [String], after index: Int) -> Int? {
-        var next = index + 1
-        while next < keys.count, linking.contains(keys[next]) { next += 1 }
-        return next < keys.count && names(keys[next]) ? next : nil
+        var next = index + 1, isPeriod = false
+        while next < keys.count, linking.contains(keys[next]) || periods.contains(keys[next]) {
+            isPeriod = isPeriod || periods.contains(keys[next])
+            next += 1
+        }
+        // "But not | next week"
+        return next < keys.count && (names(keys[next]) || isPeriod && (SpokenTime.isDays(keys, at: next) || ["nädalal", "kuul", "aastal"].contains(keys[next]))) ? next : nil
     }
 
     /// "Friday" is all of it, and not the start of "the Friday report".
@@ -182,6 +186,7 @@ extension LaterGrammar {
     private static let untils: Set<String> = ["until", "till", "til", "'til", "kuni"]
     private static let away: Set<String> = ["in", "on", "at", "away", "abroad", "out", "gone", "off", "travelling", "traveling"]
     private static let linking: Set<String> = ["on", "at", "in", "the", "during", "not", "only", "just", "every", "any", "bank", "public", "mitte", "ainult", "igal"]
+    private static let periods: Set<String> = ["next", "this", "järgmisel", "järgmine", "järgmise", "ülejärgmisel", "sel", "see"]
     private static let shortDays: Set<String> = ["mon", "tue", "tues", "wed", "thu", "thur", "thurs", "fri", "sat", "sun", "e", "t", "k", "n", "r", "l", "p"]
     private static let pressing: Set<String> = [
         "press", "click", "tap", "hit", "play", "ring", "refresh", "reload", "repeat", "scroll", "type", "say", "vajuta", "klõpsa", "kliki", "mängi", "värskenda", "helista", "keri", "ütle",

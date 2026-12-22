@@ -354,6 +354,9 @@ import Testing
     every weekday at nine open Slack except on holidays => brain
     every weekday at nine open Slack but not in July => brain
     every weekday at nine open Slack except when I'm on holiday => brain
+    every Friday at four do my weekly report but not next week => brain
+    every Friday at four do my weekly report skip next week => brain
+    create a schedule to open Mail every day at nine => brain
     every day at nine open Slack weekdays only => brain
     every day at nine open Slack, Friday off => brain
     every day at nine open Slack from Monday to Friday => brain
@@ -564,6 +567,7 @@ import Testing
     remind me to call mum 5 to 6 => brain
     remind me to read chapters ten to twelve => reminder - | Read chapters ten to twelve
     remind me to pay rent on the twenty-fifth => brain
+    remind me to call mum 2027-01-05 => brain
     remind me to pay the tax in early March => brain
     remind me to call mum next time I'm there => brain
     remind me to return the book to Randal => reminder - | Return the book to Randal
@@ -636,6 +640,7 @@ import Testing
     prindi pulmakutsed homme kell üheksa => at 23.12 09:00 | prindi pulmakutsed
     avalda postitus Facebookis homme kell üheksa => at 23.12 09:00 | avalda postitus Facebookis
     saada aruanne Karinile ülevaatamiseks homme kell üheksa => at 23.12 09:00 | saada aruanne Karinile ülevaatamiseks
+    ava 5. jaanuaril kell üheksa eelarve => at 5.1 09:00 | ava eelarve
     ava homme kell üheksa Mail => at 23.12 09:00 | ava Mail
     ava homme Mail kell üheksa => at 23.12 09:00 | ava Mail
     ava kell viis Mail => at 22.12 17:00 | ava Mail
@@ -645,6 +650,7 @@ import Testing
     pane kell kümme arvuti magama => at 23.12 10:00 | pane arvuti magama
     mängi homme hommikul kell seitse raadiot => at 23.12 07:00 | mängi raadiot
     lülita tuled kell kümme välja => at 23.12 10:00 | lülita tuled välja
+    saada see kiri kell neli ära => at 22.12 16:00 | saada see kiri ära
     pane arvuti tunni pärast magama => in 60 min | pane arvuti magama
     saada aruanne homme kell neli Karinile => at 23.12 16:00 | saada aruanne Karinile
     ava reede aruanne kell üheksa => at 23.12 09:00 | ava reede aruanne
@@ -857,6 +863,7 @@ import Testing
     igal tööpäeval kell üheksa ava Slack aga mitte homme => brain
     igal tööpäeval kell üheksa ava Slack aga mitte juulis => brain
     igal tööpäeval kell üheksa ava Slack välja arvatud pühad => brain
+    igal reedel kell neli tee nädala aruanne aga mitte järgmisel nädalal => brain
     iga päev kell üheksa ava Slack nädalavahetusel mitte => brain
     iga päev kell üheksa ava Slack E-R => brain
     iga päev kell üheksa ava Slack kuni 24.12 => brain
@@ -875,6 +882,8 @@ import Testing
     ava Mail esmaspäevast reedeni kell üheksa => brain
     ava igal tööpäeval kell üheksa Slack aga mitte reedel => brain
     lõpeta igal hommikul Slacki avamine => brain
+    ava eelarve 5. jaanuarist kell üheksa => brain
+    ava 5. jaanuari eelarve kell üheksa => brain
     ava Mail tuleval reedel kell üheksa => brain
     ava eelarve jaanuari keskel kell üheksa => brain
     homme ava Mail viie paiku => brain
@@ -1051,6 +1060,8 @@ import Testing
     tuleta mulle meelde igal neljapäeval kell neli päevakava saata esmaspäeval => brain
     tuleta mulle meelde igal õhtul kell üheksa aknad sulgeda => reminder 22.12 21:00 again | Aknad sulgeda
     tuleta mulle meelde arve maksta tuleval reedel kell üheksa => brain
+    tuleta mulle meelde 5. jaanuari arve maksta => brain
+    tuleta mulle meelde 5. jaanuari hommikul emale helistada => reminder 5.1 09:00 | Emale helistada
     tuleta mulle meelde kuu keskel arve maksta => brain
     tuleta mulle meelde varakevadel rehvid vahetada => brain
     lisa kalendrisse trenn igal esmaspäeval kell kuus => event 28.12 18:00 again | Trenn

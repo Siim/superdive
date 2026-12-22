@@ -310,6 +310,8 @@ public enum SpokenTime {
         if Days.named[word] != nil { return next == nil || next == "to" || openers.contains(before(1)) || next.map { PartOfDay.named[$0] != nil } == true }
         // "In Mail" is the app: Estonian says "5. mail".
         if months.contains(word) { return isDayNumber(before(1)) || next.map(isDayNumber) == true || word != "mail" && openers.contains(before(1)) || ["early", "mid", "late"].contains(before(1)) }
+        // "5. jaanuarist": from then on, or that day's
+        if word.hasSuffix("st"), months.contains(String(word.dropLast(2))), isDayNumber(before(1)) { return true }
         if word.hasPrefix("mid-"), months.contains(String(word.dropFirst(4))) { return true }
         // "Jaanuari keskel", "nädala keskel", and not "ekraani keskel"
         if word == "keskel" { return Units.days[before(1)] != nil || months.contains(before(1)) || seasons.contains(before(1)) }
@@ -332,8 +334,9 @@ public enum SpokenTime {
         // "In spring", "next summer", "in the fall"
         if ["spring", "summer", "autumn", "fall", "winter"].contains(word) { return openers.contains(before(1)) || before(1) == "the" && openers.contains(before(2)) }
         if isNearAnHour(words, at: index) || isDayOfTheMonth(words, at: index) { return true }
-        // "On the 5th", "24/12", "on 24.12"
+        // "On the 5th", "24/12", "on 24.12", "2027-01-05"
         if word.first?.isNumber == true {
+            if word.wholeMatch(of: /[0-9]{4}-[0-9]{1,2}-[0-9]{1,2}/) != nil { return true }
             if word.contains("/") || word.contains(".") && word.last?.isNumber == true && openers.contains(before(1)) { return true }
             return word.last?.isNumber == false && isDayNumber(word) && (openers.contains(before(1)) || before(1) == "the" && openers.contains(before(2)))
         }
@@ -779,7 +782,9 @@ public enum SpokenTime {
             if let word = rest.first, let day = day(word) {
                 rest = rest.dropFirst()
                 if rest.first == "of" { rest = rest.dropFirst() }
-                guard let month = rest.first.flatMap({ english[$0] ?? estonian[$0] }) else { return nil }
+                guard let name = rest.first, let month = english[name] ?? estonian[name] else { return nil }
+                // "5. jaanuari hommikul" says when. "5. jaanuari | arve" is that day's.
+                if genitives.contains(name), rest.count == 1 { return nil }
                 said = Said(day: day, month: month)
             } else if let month = rest.first.flatMap({ english[$0] }) {
                 rest = rest.dropFirst()
@@ -805,6 +810,7 @@ public enum SpokenTime {
             for (index, name) in names.enumerated() { months[name] = index + 1; months[String(name.prefix(3))] = index + 1 }
             return months
         }()
+        private static let genitives: Set<String> = ["jaanuari", "veebruari", "märtsi", "aprilli", "augusti", "septembri", "oktoobri", "novembri", "detsembri"]
         private static let estonian: [String: Int] = {
             let names = ["jaanuar", "veebruar", "märts", "aprill", "mai", "juuni", "juuli", "august", "september", "oktoober", "november", "detsember"]
             let stems = ["jaanuari", "veebruari", "märtsi", "aprilli", "mai", "juuni", "juuli", "augusti", "septembri", "oktoobri", "novembri", "detsembri"]

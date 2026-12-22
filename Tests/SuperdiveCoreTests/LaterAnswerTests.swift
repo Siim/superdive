@@ -25,7 +25,7 @@ import Testing
         "Later.", "maybe later", "not now, later", "do it later", "start it later", "leave it for later", "skip it for now", "put it off", "snooze", "not at the moment", "not now, I'm in a meeting", "Not now I'm on a call",
         "sorry, not now", "I don't want it now", "later today", "not right now, sorry",
         "oota", "oota hetk", "Superdive, oota", "ei praegu", "Mitte praegu", "praegu ei", "praegu mitte", "ära praegu tee", "ära tee praegu", "ära veel alusta", "mitte veel", "Hiljem.", "tee hiljem", "tee seda hiljem",
-        "not now, I'll do it myself", "stop, not now", "I'm busy", "I can't right now", "not a good time", "hold off", "wait a bit", "wait a little longer", "give me a moment",
+        "not now, I'll do it myself", "stop, not now", "wait a few minutes", "oota paar minutit", "I'm busy", "I can't right now", "not a good time", "hold off", "wait a bit", "wait a little longer", "give me a moment",
         "oota natuke", "oota veel natuke", "anna mulle natuke aega", "oota, mitte praegu", "jäta praegu vahele", "praegu ei saa", "ma ei saa praegu", "praegu ei sobi", "mul pole aega", "praegu pole aega", "teeme hiljem",
         "veidi hiljem", "ei, hiljem", "mitte praegu, mul on koosolek", "lükka edasi", "lükka see edasi", "ma ei taha praegu", "võib-olla hiljem", "mitte nüüd", "ei, mitte praegu", "jäta hiljemaks",
     ])
@@ -40,6 +40,7 @@ import Testing
         ("ten more minutes", 600), ("another ten minutes", 600), ("postpone it by an hour", 3600), ("snooze for ten minutes", 600), ("push it back an hour", 3600), ("ask me again in an hour", 3600),
         ("not now, remind me in an hour", 3600), ("maybe tomorrow", 86400), ("make it tomorrow", 86400), ("veel kümme minutit", 600), ("lükka kümme minutit edasi", 600), ("lükka see tunni võrra edasi", 3600),
         ("lükka homseks", 86400), ("oota homseni", 86400), ("teeme homme", 86400), ("pigem homme", 86400), ("oota kella viieni", 10780), ("oota viieni", 10780), ("lükka viieks", 10780),
+        ("not now, tonight", 17980), ("mitte praegu, õhtul", 17980), ("no, wait ten minutes", 600), ("wait a couple of hours", 7200), ("oota paar tundi", 7200), ("oota tund aega", 3600),
         ("wait until five", 10780), ("start it at five", 10780), ("alusta kell viis", 10780), ("no, tomorrow at nine", 68380),
     ])
     func putsOffUntil(text: String, seconds: Double) {
@@ -47,7 +48,7 @@ import Testing
     }
 
     /// "Don't skip it" is the opposite of "skip it".
-    @Test(arguments: ["start now", "Do it now.", "go", "Superdive, start now", "alusta kohe", "tee kohe",
+    @Test(arguments: ["start now", "Do it now.", "go", "Superdive, start now", "alusta kohe", "tee kohe", "start it", "run it now", "käivita kohe",
                       "don't skip it", "Don't stop.", "no, don't cancel it", "never skip", "don't wait", "ära jäta vahele", "ära tühista", "ära peata seda", "ära oota"])
     func starts(text: String) { #expect(answer(text) == .start, "\(text)") }
 

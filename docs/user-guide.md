@@ -252,7 +252,7 @@ Only something to *do* becomes a schedule: "add a meeting every Friday" and "rem
 
 When the time comes, the HUD counts down: "Weekly report starts in 10 s". Press **Start now** or **Skip**, or say or type "start now" or "skip". Escape skips it too, and so do "stop", "cancel", "no" and "don't do that" ("peata", "tühista", "ei", "ära tee", "jäta vahele"). A schedule that repeats comes up again at its next time. A one-time one is gone, and Superdive says so: "Skipped. It won't run."
 
-"Wait", "not now" and "later" ("oota", "mitte praegu", "hiljem") put a one-time schedule off by 10 minutes: "Put off until 14:20." One that repeats skips this time. You can also say when: "not now, in an hour". While loudspeakers play, use "stop" or "wait", or start with "Superdive", as a "no" may have come from them.
+"Wait", "not now" and "later" ("oota", "mitte praegu", "hiljem") put a one-time schedule off by 10 minutes: "Put off until 14:20." One that repeats skips this time. You can also say when: "not now, in an hour". One that repeats then runs once at that time, unless its next time comes first. While loudspeakers play, use "stop" or "wait", or start with "Superdive", as a "no" may have come from them.
 
 The countdown waits while you type or talk and while another task runs. Several at the same time run one after another. Anything that sends, deletes, pays or posts then waits for your click, whatever you chose in **Settings › Staying in control**. Only a message to [T3 Code](#t3-code) goes at once. If you are away, you get one notification for each card, and meanwhile the display may turn off and the Mac lock.
 

@@ -317,7 +317,7 @@ public enum LaterGrammar {
             case .once:
                 guard !taskRunning, timedVerbs.contains(verb) || delayedVerbs.contains(verb) || timedAfterADay.contains(verb) else { return nil }
                 // "Ava reede | aruanne kell viis"
-                guard !["reede", "päeva", "päev"].contains(where: words.keys[end - 1].hasSuffix), let front = SpokenTime.said(said, now: now, calendar: calendar) else { return nil }
+                guard !["reede", "päeva", "päev", "juuni", "juuli", "mai"].contains(where: words.keys[end - 1].hasSuffix), let front = SpokenTime.said(said, now: now, calendar: calendar) else { return nil }
                 let rest = LaterWords(words.text(from: end))
                 let hasItsHour = lastTime(rest, now: now, calendar: calendar).flatMap { SpokenTime.said($0.said, now: now, calendar: calendar) }?.hour == true
                 guard front.hour || front.partOfDay || front.isLength || hasItsHour else { return nil }
@@ -332,7 +332,7 @@ public enum LaterGrammar {
     /// "Lülita tuled | kell kümme | välja", "saada aruanne | homme kell neli | Karinile": with that word after it, the time can't
     /// be a part of anything.
     private static func withItsTimeInFront(ofItsLastWord words: LaterWords, taskRunning: Bool, now: Date, calendar: Calendar) -> LaterWords? {
-        guard words.count > 3, let verb = words.keys.first, let last = words.keys.last, verb == "saada" ? last.count > 3 && last.hasSuffix("le") : lastWords.contains(last),
+        guard words.count > 3, let verb = words.keys.first, let last = words.keys.last, lastWords.contains(last) || verb == "saada" && last.count > 3 && last.hasSuffix("le"),
               let timed = lastTime(LaterWords(words.text(0..<words.count - 1)), now: now, calendar: calendar), timed.rest.count > 1, !SpokenTime.saysMore(timed.rest.keys), !belongs(to: timed.rest) else { return nil }
         if case .once(_, let hasAnHour)? = timed.when { guard hasAnHour, !taskRunning, timedVerbs.contains(verb) else { return nil } }
         let request = LaterWords(timed.rest.text(from: 0) + " " + words.text(from: words.count - 1))
@@ -431,6 +431,8 @@ public enum LaterGrammar {
         guard let verb = request.keys.first, planners.contains(verb), isLeading || verb != "start" else { return false }
         if makers.contains(verb) ? names(request, calendarWords.contains) : request.keys.contains(where: calendarWords.contains) { return true }
         if CalendarCommand.isAddition(request.text(from: 0)) { return true }
+        // "Create a schedule to open Mail | every day at nine"
+        if makers.contains(verb), names(request, ["schedule", "ajastus", "ajastuse"].contains) { return true }
         // "Add dentist to my work calendar". "Put Calendar on the left" is about its window.
         guard let place = request.keys.lastIndex(where: { ["calendar", "agenda", "diary"].contains($0) }) else { return false }
         return request.keys[..<place].suffix(3).contains { ["to", "in", "into", "on", "onto", "from"].contains($0) }

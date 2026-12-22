@@ -40,7 +40,15 @@ public enum LaterAnswer: Sendable, Equatable {
         // "I don't want it now", "ma ei taha"
         let isMine = words.count > 1 && ["i", "we", "ma", "me"].contains(words.first) && words.dropFirst().first.map { donts.contains($0) || $0 == "ei" } == true
         let words = withoutItsReason(isMine ? words.dropFirst() : words)
+        // "Not now, tonight" says when. "Not tonight" doesn't.
+        if let last = words.last, ["tonight", "õhtul"].contains(last), case .later(nil)? = refusal(words.dropLast()), let date = date(words.suffix(1), now: now, calendar: calendar) ?? date(["sel", "õhtul"], now: now, calendar: calendar) {
+            return .later(until: date)
+        }
         if let answer = refusal(words) { return answer }
+        // "Wait a few minutes", "oota paar tundi"
+        if let few = words.firstIndex(where: ["few", "couple", "paar", "mõni", "mõned"].contains), let unit = words.last.flatMap({ SpokenTime.minutes(in: $0) }), putsOff(words[..<few].filter { $0 != "a" }[...]) {
+            return .later(until: unit == 60 ? now + 7200 : nil)
+        }
         // "Ten more minutes"
         if words.count == 3, words[words.startIndex + 1] == "more", let date = date([words[words.startIndex], words[words.startIndex + 2]], now: now, calendar: calendar) { return .later(until: date) }
         // "Not now, in an hour", "wait ten minutes", "tee seda homme kell üheksa"
@@ -104,7 +112,7 @@ public enum LaterAnswer: Sendable, Equatable {
         let isUntil = words.first.map(["until", "till", "kuni"].contains) == true
         var words = isUntil || words.first == "for" ? words.dropFirst() : words
         // "Lükka kümme minutit | edasi", "tunni | võrra edasi"
-        while words.count > 1, ["edasi", "võrra"].contains(words.last) { words = words.dropLast() }
+        while words.count > 1, ["edasi", "võrra", "aega"].contains(words.last) { words = words.dropLast() }
         // "Homseni", "homseks", "viieni", "viieks"
         if let last = words.last {
             let stem = String(last.dropLast(2))
@@ -128,6 +136,8 @@ public enum LaterAnswer: Sendable, Equatable {
     /// Whether what stands before a time asks to do it then: "not now | in an hour", "do it | tomorrow", "wait | ten minutes".
     private static func putsOff(_ words: ArraySlice<String>) -> Bool {
         guard !words.isEmpty else { return false }
+        // "No, wait | ten minutes"
+        if let first = words.first, noes.contains(first), words.count > 1, putsOff(words.dropFirst()) { return true }
         if words.allSatisfy(waits.contains) && !words.allSatisfy(["on", "off", "to", "it", "me", "for", "by", "back", "see", "seda", "mulle"].contains) || words.allSatisfy(noes.contains) || words.allSatisfy(rather.contains) { return true }
         // "Ask me again | in an hour", "not now, remind me | in an hour"
         for phrase in again where words.count >= phrase.count && Array(words.suffix(phrase.count)) == phrase {
@@ -143,7 +153,9 @@ public enum LaterAnswer: Sendable, Equatable {
 
     // MARK: Words
 
-    private static let starts: Set<String> = ["start now", "start it now", "do it now", "start", "go", "alusta", "alusta kohe", "tee kohe"]
+    private static let starts: Set<String> = [
+        "start now", "start it now", "do it now", "start", "start it", "run it", "run it now", "go", "alusta", "alusta kohe", "alusta seda", "alusta nüüd", "käivita", "käivita kohe", "käivita see", "tee kohe",
+    ]
     private static let noes: Set<String> = ["no", "nope", "nah", "ei"]
     private static let nots: Set<String> = ["not", "mitte", "don't", "dont", "can't", "cannot", "cant", "never", "ära", "ärge", "pole"]
     private static let donts: Set<String> = ["don't", "dont", "never", "ära", "ärge"]
