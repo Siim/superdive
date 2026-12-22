@@ -35,7 +35,7 @@ public enum SessionEnd: String, Codable, Sendable, Equatable, CaseIterable {
     public static func of(label: String?, target: String?, onPage: Bool = false) -> SessionEnd? {
         guard !onPage else { return nil }
         // The control's own name decides, unless it says nothing of it: no name to read, or one in another language.
-        if let label, RiskWords.names(label, anyOf: ["restart", "reboot", "shut down", "log out"]) { return named(in: label) }
+        if let label, RiskWords.names(label, anyOf: ["restart", "reboot", "taaskäivita", "shut down", "log out"]) { return named(in: label) }
         return target.flatMap { named(in: Grounding.head(of: MenuPath.command(in: $0))) }
     }
 
@@ -53,18 +53,19 @@ public enum SessionEnd: String, Codable, Sendable, Equatable, CaseIterable {
         func has(_ first: String, _ second: String) -> Bool { zip(words, words.dropFirst()).contains { $0 == first && $1 == second } }
         // "Log Out Jane Appleseed…"
         if has("log", "out") { return .logOut }
-        let end: SessionEnd? = has("shut", "down") ? .shutDown : words.contains { ["restart", "reboot"].contains($0) } ? .restart : nil
+        let end: SessionEnd? = has("shut", "down") ? .shutDown : words.contains { ["restart", "reboot", "taaskäivita"].contains($0) } ? .restart : nil
         // "Restart Kernel" and "Shut Down Virtual Machine" are about something in an app.
         guard let end, words.allSatisfy({ about.contains($0) || $0.allSatisfy(\.isNumber) }) else { return nil }
         return end
     }
 
-    private static func putsOff(_ words: [String]) -> Bool { Grounding.negated(words) || words.contains { ["later", "cancel", "without", "tonight"].contains($0) } }
+    private static func putsOff(_ words: [String]) -> Bool { Grounding.negated(words) || words.contains { ["later", "cancel", "without", "tonight", "hiljem", "ära"].contains($0) } }
 
     /// The words that may stand around it and still mean this Mac.
     private static let about: Set<String> = [
         "restart", "reboot", "shut", "down", "now", "the", "a", "my", "your", "this", "mac", "computer", "system", "macos", "and", "to", "in", "from", "of", "install", "installing",
         "installation", "installer", "finish", "complete", "update", "updates", "updating", "required", "button", "item", "command", "option", "menu", "apple", "dialog", "window",
+        "taaskäivita", "nüüd", "kohe", "arvuti", "ja", "installi", "paigalda", "uuenda", "nupp",
     ]
 }
 

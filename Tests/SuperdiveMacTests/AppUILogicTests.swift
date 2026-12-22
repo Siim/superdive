@@ -308,10 +308,10 @@ import Testing
             step.sessionEnd = end
             let summary = ReviewSummary.make(step: step, plan: nil, index: nil, app: "Finder")
             #expect(summary.approve == approve && summary.title == "\(approve)?")
-            #expect(summary.rows.first == .init(label: "Warning", value: "Unsaved work may be lost.", emphasized: true))
+            #expect(summary.rows.first == .init(label: "Careful", value: "Unsaved work may be lost.", emphasized: true))
         }
         let other = ReviewSummary.make(step: Step(kind: .click, target: "the Delete button", risky: true), plan: nil, index: nil, app: nil)
-        #expect(!other.rows.contains { $0.label == "Warning" })
+        #expect(!other.rows.contains { $0.emphasized })
     }
 
     @Test func showsTheTotalPrice() {

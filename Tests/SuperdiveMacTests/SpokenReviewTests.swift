@@ -328,6 +328,13 @@ private func hearing(_ mode: VoiceMode = .openMic, began: Duration? = .seconds(2
             #expect(made(Step(kind: .click, target: target), app: "Contacts").hand == .call, "\(target)")
         }
         #expect(made(Step(kind: .click, target: "the Send button")).hand == nil)
+        // A restart says what it may cost. That is no "You didn't ask for this step".
+        for step in [Step(kind: .click, target: "the Restart button"), Step(kind: .key, keys: "cmd+shift+q")] {
+            var step = step
+            step.sessionEnd = step.kind == .key ? .logOut : .restart
+            #expect(made(step, app: "Finder").hand == nil)
+            #expect(made(step, app: "Finder", warning: "Not something you asked for").hand == .offScope)
+        }
         #expect(made(Step(kind: .type, text: "Call me", risky: true), app: "Notes").hand == nil)
         #expect(made(Step(kind: .click, target: "the Send button"), hand: .askedForYou).hand == .askedForYou)
     }

@@ -145,7 +145,8 @@ struct ReviewSummary: Equatable, Sendable {
             rows.insert(Row(label: "Warning", value: warning), at: 0)
         }
         if step.sessionEnd != nil {
-            rows.insert(Row(label: "Warning", value: SessionEnd.warning, emphasized: true), at: 0)
+            // Not "Warning": that is for what nobody asked for, and takes a click (`SpokenReview`).
+            rows.insert(Row(label: "Careful", value: SessionEnd.warning, emphasized: true), at: 0)
         }
 
         let conciseGenericTitle = Self.preview(displayStep.summary, limit: Self.genericTitleLimit)

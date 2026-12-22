@@ -170,6 +170,7 @@ private func click(_ target: String) -> Step { Step(kind: .click, target: target
         ("Restart", nil, SessionEnd.restart), ("Restart…", "Restart… in the Apple menu", .restart), ("Shut Down…", nil, .shutDown), ("Log Out Jane Appleseed…", nil, .logOut), ("Restart Now", nil, .restart),
         ("Install and Restart", nil, .restart), ("Restart Your Computer", nil, .restart), ("Reboot", nil, .restart), (nil, "Apple > Restart…", .restart), (nil, "the Shut Down button in the dialog", .shutDown),
         ("Neustart…", "Restart… in the Apple menu", .restart), ("Update and Restart", "the Install button", .restart),
+        ("Taaskäivita", nil, .restart), ("Installi ja taaskäivita", nil, .restart), ("Taaskäivita hiljem", nil, nil), ("Taaskäivita mäng", nil, nil),
         ("Restart Later", "the Restart button", nil), ("Don't Restart", nil, nil), ("Restart Kernel", "Kernel > Restart Kernel", nil), ("Continue", "the Continue button to restart", nil),
         ("Scroll Down", nil, nil), ("Log In", nil, nil), ("Shut Down Virtual Machine", nil, nil), ("Zoom Out", nil, nil), ("Delete", "the Delete button", nil), (nil, nil, nil), ("Restarted 5 minutes ago", nil, nil),
     ] as [(String?, String?, SessionEnd?)])

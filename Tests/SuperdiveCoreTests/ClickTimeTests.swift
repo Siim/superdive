@@ -93,4 +93,35 @@ import Testing
             #expect(rig.brain.requests.get().count == 1)
         }
     }
+
+    /// While the words are still coming, the pointer doesn't set out for the button either.
+    @Test(arguments: ["click compose next Friday at nine", "tap export tomorrow", "kliki seaded homme kell üheksa"]) func thePointerStaysToo(partial: String) {
+        #expect(SpeculationPrefix.leadingClickTarget(in: partial) == nil)
+    }
+
+    /// A small model on this Mac clicks it now, as the Grammar did: such a request goes to the Brain.
+    @Test func theFastPlannerLeavesItToTheBrain() {
+        var settings = LocalVisionSettings()
+        settings.fastPlannerEnabled = true
+        settings.backend = .ollama
+        func isEligible(_ task: String) -> Bool {
+            let frame = Frame(sequence: 1, capturedAt: .now, image: Data([0xFF, 0xD8]), format: .jpeg, pixelSize: CGSize(width: 1000, height: 1000), displayFrame: testDisplay)
+            return LocalFastPlannerPolicy.isEligible(request: BrainRequest(task: task, observation: Observation(frame: frame, app: testApp)), settings: settings)
+        }
+        for task in ["click publish next Friday at nine", "Please tap send on Monday.", "vajuta avalda järgmisel reedel kell üheksa"] {
+            #expect(Grammar.clicksLater(task) && !isEligible(task), "\(task)")
+        }
+        for task in ["click the Friday tab", "vajuta homme nuppu", "publish it", "reply to Anna on Monday", "click"] {
+            #expect(!Grammar.clicksLater(task), "\(task)")
+        }
+        #expect(isEligible("click the Friday tab"))
+    }
+
+    /// Asked on every partial: no more than a few looks at the words.
+    @Test func costsNextToNothing() {
+        let texts = Self.later.map { "click \($0)" } + ["click the Friday tab", "click Save", "press next week"]
+        let clock = ContinuousClock()
+        let best = (0..<20).map { _ in clock.measure { for text in texts { _ = Grammar.parse(text, apps: Self.apps) } } }.min() ?? .zero
+        #expect(best / texts.count < .milliseconds(2), "\(best / texts.count) each, in a debug build")
+    }
 }
