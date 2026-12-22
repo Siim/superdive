@@ -31,6 +31,7 @@ import protocol SuperdiveCore.DiagnosticSink
 import enum SuperdiveCore.DiagnosticVoiceGateResult
 import protocol SuperdiveCore.HarnessBrain
 import enum SuperdiveCore.KeepFocusMode
+import enum SuperdiveCore.MacCommand
 import enum SuperdiveCore.MemoryCommand
 import protocol SuperdiveCore.MemoryStoring
 import struct SuperdiveCore.OnScreenTextStyle
@@ -71,6 +72,7 @@ import enum SuperdiveCore.VoiceReplyCodec
 import enum SuperdiveCore.VoiceReplyCommand
 import struct SuperdiveCore.VoiceReplySettings
 import enum SuperdiveCore.WakePhrase
+import enum SuperdiveCore.WindowMemory
 
 /// Runs real tasks: bridges the HUD to the Pilot over the real adapters (`Services`), as the CLI's `run` does.
 ///
@@ -341,6 +343,10 @@ final class LiveSessionController: SessionController {
     /// The user said "wait": only they end the pause. Not for one the HUD makes to take a correction, which may be
     /// cancelled.
     @ObservationIgnored private var pausedOnRequest = false
+    /// The task under way acts on the screen: not a T3 Code command or one macOS carries out itself.
+    @ObservationIgnored private var usesScreen = false
+    /// Paused only while the user says or types what should change (`pauseToCorrect`).
+    @ObservationIgnored private var pausedToCorrect = false
     /// What committed sentences do to the task (`SpokenRouter`): the addressee checks, typing carried into voice (G16),
     /// the last Stop and the last task's end.
     @ObservationIgnored private let voice = SpokenRouter()
@@ -673,8 +679,9 @@ final class LiveSessionController: SessionController {
                 handleT3CodeCommand(t3Command, requested: text, origin: origin)
                 return
             }
-            if runT3CodeAlongside(t3Command) { return }
+            if runT3CodeAlongside(t3Command) { return carryOn() }
         }
+        if runner != nil, !stopping, runMacAlongside(text) { return carryOn() }
         if runner == nil, let ruleCommand = Grammar.parseStandingRule(text) {
             handleStandingRule(ruleCommand, requested: text)
             return
@@ -745,6 +752,7 @@ final class LiveSessionController: SessionController {
             }
             if runT3CodeAlongside(t3Command) { return }
         }
+        if runner != nil, !stopping, !reviewWaiting, runMacAlongside(command) { return }
         guard runner == nil, !reviewWaiting, !voice.checking else { return }
         startTask(command, corrections: [], origin: .openMic, replacing: nil, sessionKind: .appVoice)
     }
@@ -802,6 +810,7 @@ final class LiveSessionController: SessionController {
         correcting = false
         pausedByLock = false
         pausedOnRequest = false
+        pausedToCorrect = false
         clearNotice()
         updateMonitor()
         // The HUD moves on to the corrected run now (its card, Paused and Resume go), as the replaced run's last
@@ -920,6 +929,11 @@ final class LiveSessionController: SessionController {
         pauseSoon()
     }
 
+    func pauseToCorrect() {
+        pausedToCorrect = runner != nil && !stopping && !watch.paused && !pausePending
+        pause()
+    }
+
     func setComposing(_ composing: Bool) {
         guard self.composing != composing else { return }
         self.composing = composing
@@ -976,6 +990,7 @@ final class LiveSessionController: SessionController {
         resetAutoResume()
         pausedByLock = false
         pausedOnRequest = false
+        pausedToCorrect = false
         correcting = false
         clearNotice()
         // Clicked on the HUD, the pointer's trip back isn't a takeover. Not after a countdown: nothing was clicked, and
@@ -1403,9 +1418,12 @@ final class LiveSessionController: SessionController {
         } else {
             localOnly = await Self.isMacCommand(text)
         }
+        if id == runnerID { usesScreen = !localOnly }
+        // "Put them back" is about the windows only while nothing else has been done.
+        if !localOnly { WindowMemory.forget() }
         let eyeFree: Bool
         if !correcting, !staysPaused, preset == nil, !localOnly {
-            eyeFree = await Self.isEyeFreeGrammarCommand(text)
+            if await Self.isEyeFreeGrammarCommand(text) { eyeFree = true } else { eyeFree = await engine?.pilot.scrollAgain(text) != nil }
         } else {
             eyeFree = false
         }
@@ -1442,7 +1460,6 @@ final class LiveSessionController: SessionController {
     /// True for a command macOS carries out itself (`MacCommand`): no screen, no permissions, no key and no app in front.
     /// Read with the installed apps' names, as an app wins over a website of the same name.
     static func isMacCommand(_ text: String, apps: [String]? = nil) async -> Bool {
-        guard case .mac? = Grammar.parse(text, apps: []) else { return false }
         let catalog: [String] = if let apps { apps } else { await InstalledApps.shared.appNames() }
         if case .mac? = Grammar.parse(text, apps: catalog) { return true }
         return false
@@ -1680,6 +1697,8 @@ final class LiveSessionController: SessionController {
         correcting = false
         pausedByLock = false
         pausedOnRequest = false
+        pausedToCorrect = false
+        usesScreen = false
         hudFocusGeneration += 1
         hudFocusHeld = false
         pendingSteerTask = nil
@@ -2377,6 +2396,8 @@ final class LiveSessionController: SessionController {
               VoiceReplyCommand.parse(partial) == nil,
               T3CodeVoiceCommand.parse(partial) == nil,
               SpeculationPrefix.isEligiblePartial(partial) else { return }
+        // macOS does it by itself: no plan to make, and nothing to look at.
+        if case .mac? = Grammar.parse(partial, apps: InstalledApps.shared.namesSoFar) { return }
         // Release any brake left over from a previous paused task so a side-effect-free leading `open_app` isn't held.
         engine.services.brake.runStarted()
         planningAhead = true
@@ -3126,6 +3147,40 @@ final class LiveSessionController: SessionController {
         return true
     }
 
+    /// Does what macOS carries out itself ("louder", "Safari left, Notes right") while a task works, leaving the task
+    /// alone. What it came to shows as a notice, and is said when there is something to say. False for anything else,
+    /// which goes to the task as before.
+    private func runMacAlongside(_ text: String) -> Bool {
+        guard let command = MacCommand.besideTask(text, apps: InstalledApps.shared.namesSoFar,
+                                                  taskInFront: usesScreen && watch.venue == .foreground) else { return false }
+        clearListeningSubtitle()
+        guard !ScreenLock.isLocked() else {
+            show(ScreenLock.lockedMessage)
+            return true
+        }
+        let control = MacController(besideTaskIn: usesScreen ? (taskApp ?? frontmostUserApp())?.processIdentifier : nil)
+        Task { [weak self] in
+            let said: String?
+            do {
+                said = try await control.perform(command).said
+            } catch is CancellationError {
+                return
+            } catch {
+                said = (error as? SuperdiveError)?.description ?? "That didn't work."
+            }
+            guard let self else { return }
+            self.show(said ?? "\(command.summary).", for: said == nil ? Self.confirmationDuration : Self.noticeDuration)
+            if let said { self.presentReply(said) }
+        }
+        return true
+    }
+
+    /// Goes on with a task paused only for the user to say or type something that turned out not to be about it.
+    private func carryOn() {
+        guard pausedToCorrect else { return }
+        resume()
+    }
+
     /// Shows `thread` in T3 Code: brings the app forward and clicks the thread in its sidebar, as a task with those two
     /// steps ready-made (no Router or Brain). A thread the click can't find goes to the Brain, which knows its title.
     private func showT3CodeThread(_ thread: T3CodeThread, origin: RequestOrigin) {
@@ -3490,7 +3545,9 @@ extension LiveSessionController: SpokenRouterHost {
             if let voiceCommand = VoiceReplyCommand.parse(trimmed) {
                 handleVoiceReplyCommand(voiceCommand, utterance: trimmed)
             } else if let t3Command = T3CodeVoiceCommand.parse(trimmed), runT3CodeAlongside(t3Command) {
-                break
+                carryOn()
+            } else if runMacAlongside(trimmed) {
+                carryOn()
             } else if !trimmed.isEmpty, !handleRepeatIfCurrent(trimmed, origin: origin) {
                 if !watch.paused, !pausePending, review == nil, countdownReview == nil {
                     steer(trimmed, origin: origin)
@@ -3503,6 +3560,9 @@ extension LiveSessionController: SpokenRouterHost {
             if let voiceCommand = VoiceReplyCommand.parse(trimmed) {
                 handleVoiceReplyCommand(voiceCommand, utterance: trimmed)
             } else if let t3Command = T3CodeVoiceCommand.parse(trimmed), runT3CodeAlongside(t3Command) {
+                break
+            } else if runMacAlongside(trimmed) {
+                // The user has the Mac: the task stays paused.
                 break
             } else if !trimmed.isEmpty, !handleRepeatIfCurrent(trimmed, origin: origin) {
                 let staysPaused = VoiceRouting.shouldStayPausedOnCorrection(

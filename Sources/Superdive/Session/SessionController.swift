@@ -76,6 +76,9 @@ protocol SessionController: AnyObject {
     func setComposing(_ composing: Bool)
     /// Freezes the running task while the user corrects it. Never resumes by itself.
     func pause()
+    /// `pause()` for the time the user types or says what should change. When what they say isn't about the task
+    /// ("louder"), it goes on by itself.
+    func pauseToCorrect()
     /// Stops the task (or listening) now.
     func stop()
     /// Looks at the screen again, then continues a paused task.
@@ -137,6 +140,7 @@ extension SessionController {
     var isSpeakingReply: Bool { false }
 
     func submit(_ request: String, origin: RequestOrigin) { submit(request) }
+    func pauseToCorrect() { pause() }
 
     func startDictation() {}
     func stopDictation() {}
