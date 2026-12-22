@@ -122,6 +122,15 @@ Every click, scroll, key press and typed text in these apps needs an explicit OK
 | 1Password | `com.1password.1password`, `com.agilebits.onepassword7` |
 | Bitwarden | `com.bitwarden.desktop` |
 | Keychain Access | `com.apple.keychainaccess` |
+| Dashlane | `com.dashlane.dashlanephonefinal` |
+| LastPass | `com.lastpass.LastPass`, `com.lastpass.lastpassmacdesktop` |
+| Proton Pass | `me.proton.pass.electron`, `me.proton.pass.catalyst` |
+| KeePassXC | `org.keepassxc.keepassxc` |
+| Enpass | `in.sinew.Enpass-Desktop`, `in.sinew.Enpass-Desktop.App` |
+| Keeper | `com.callpod.keepermac.lite`, `com.keepersecurity.passwordmanager` |
+| NordPass | `com.nordpass.macos`, `com.nordpass.macos.NordPass` |
+| Strongbox | `com.markmcguill.strongbox.mac`, `com.markmcguill.strongbox.mac.pro` |
+| RoboForm | `com.roboform.roboform-mac` |
 | Disk Utility | `com.apple.DiskUtility` |
 | kitty | `net.kovidgoyal.kitty` |
 | Alacritty | `org.alacritty` |

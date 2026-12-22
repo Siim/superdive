@@ -14,14 +14,7 @@ enum HiddenAppsList {
     }
 
     /// The password managers Superdive offers to hide when they are on this Mac.
-    static let passwordManagers = [
-        "com.apple.Passwords", "com.apple.keychainaccess", "com.1password.1password", "com.agilebits.onepassword7",
-        "com.bitwarden.desktop", "com.dashlane.dashlanephonefinal", "com.lastpass.LastPass", "com.lastpass.lastpassmacdesktop",
-        "me.proton.pass.electron", "me.proton.pass.catalyst", "org.keepassxc.keepassxc", "in.sinew.Enpass-Desktop",
-        "in.sinew.Enpass-Desktop.App", "com.callpod.keepermac.lite", "com.keepersecurity.passwordmanager",
-        "com.nordpass.macos.NordPass", "com.nordpass.macos", "com.markmcguill.strongbox.mac",
-        "com.markmcguill.strongbox.mac.pro", "com.roboform.roboform-mac",
-    ]
+    static let passwordManagers = PilotSettings.passwordManagers
 
     /// What the list shows, by name: every app with a switch on, those that are always asked about when they are on this
     /// Mac, and `added`, apps whose switches were all turned off since Settings opened (a row doesn't vanish under the
@@ -57,7 +50,7 @@ enum HiddenAppsList {
 
     /// The bundle IDs whose names the section needs.
     static func toLookUp(sensitive: [String]) -> [String] {
-        sensitive + PilotSettings.builtInSensitiveApps + passwordManagers
+        sensitive + PilotSettings.builtInSensitiveApps
     }
 
     static func hiding(_ app: HiddenApp, _ on: Bool, in hidden: [HiddenApp]) -> [HiddenApp] {
@@ -77,7 +70,8 @@ enum HiddenAppsList {
     static let footer = """
         Never show: Superdive doesn't see the app's windows, text or name, and never clicks or types in it. A task that \
         needs it asks you first. You can also say "Hide Signal from Superdive".
-        Always ask: every click, key press and scroll there waits for your OK.
+        Always ask: every click, scroll, key press and typed text there waits for your OK. With Never ask (fully \
+        automatic), your own tasks don't wait.
         A website can't be hidden, only the whole browser. A hidden app's notifications, and its icons in the Dock and the \
         menu bar, may still show.
         """

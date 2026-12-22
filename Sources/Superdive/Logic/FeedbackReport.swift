@@ -92,6 +92,8 @@ struct FeedbackReport: Equatable {
         let visionSummary = "\(localVision.backend.rawValue)"
             + (localVision.backend == .localMLX ? " (\(localVision.mlxProfile.rawValue))" : "")
             + ", ocr \(onOff(localVision.visionOCREnabled)), fast planner \(onOff(localVision.fastPlannerEnabled))"
+        // The built-in ones count whatever was saved.
+        let builtIn = Set(PilotSettings.builtInSensitiveApps), sensitive = builtIn.union(pilot.sensitiveApps)
         var lines = [
             "brain: \(service.brain.rawValue), model \(model), effort \(effort)",
             "jev: \(suggested(service.jevModel, [ServiceSettings().jevModel])), \(service.framesPerSecond) fps",
@@ -111,7 +113,7 @@ struct FeedbackReport: Equatable {
             "memory: \(onOff(pilot.memoryEnabled))"
                 + (memoryCount.map { $0 == 1 ? " (1 fact)" : " (\($0) facts)" } ?? ""),
             "reuse steps: \(onOff(pilot.reuseSteps))",
-            "sensitive apps: \(pilot.sensitiveApps.count)\(pilot.sensitiveApps == defaults.sensitiveApps ? " (default)" : "")",
+            "sensitive apps: \(sensitive.count)\(sensitive == builtIn ? " (default)" : "")",
             "background mode: \(onOff(pilot.backgroundModeEnabled)), private clicks \(onOff(pilot.allowPrivateBackgroundClicks)), always in front \(pilot.alwaysInFrontApps.count)",
             "limits: \(pilot.maxSteps) steps, \(pilot.timeLimit.components.seconds) s, \(pilot.maxReplans) re-plans, "
                 + "\(pilot.maxTurns) turns",

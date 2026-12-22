@@ -80,7 +80,7 @@ private let onePassword = HiddenApp(bundleID: "com.1password.1password", name: "
     @Test func oneListWithBothSwitches() throws {
         let rows = HiddenAppsList.rows(hidden: [signal, onePassword], sensitive: ["com.example.bank"], added: [whatsApp],
                                        installed: installed)
-        #expect(rows.map(\.app.name) == ["1Password", "com.example.bank", "Passwords", "Signal", "Terminal", "WhatsApp"])
+        #expect(rows.map(\.app.name) == ["1Password", "com.example.bank", "Dashlane", "Passwords", "Signal", "Terminal", "WhatsApp"])
         func row(_ name: String) throws -> HiddenAppsList.Row { try #require(rows.first { $0.app.name == name }) }
         let manager = try row("1Password"), hiddenOnly = try row("Signal"), terminal = try row("Terminal")
         let bank = try row("com.example.bank"), neither = try row("WhatsApp")
