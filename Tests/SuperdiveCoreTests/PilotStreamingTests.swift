@@ -463,6 +463,7 @@ private let request = "select everything and then bold it"
         rig.hands.onPerform.set { action in
             guard action == pressed("cmd+a") else { return }
             Task {
+                await rig.finished(step: 0)
                 await pilot.pause()
                 more.open()
             }

@@ -1115,6 +1115,7 @@ import Testing
                 // 120 s active, then 400 s paused (wall = 520 s > 300 s, active still 120 s).
                 advance(.seconds(120))
                 Task {
+                    await rig.finished(step: 0)
                     await pilot.pause()
                     advance(.seconds(400))
                     await pilot.resume()
@@ -1208,6 +1209,7 @@ import Testing
         rig.hands.onPerform.set { action in
             guard action == pressed("cmd+a") else { return }
             Task {
+                await rig.finished(step: 0)
                 await pilot.pause()
                 advance(.milliseconds(250))
                 try? await Task.sleep(for: .milliseconds(150))

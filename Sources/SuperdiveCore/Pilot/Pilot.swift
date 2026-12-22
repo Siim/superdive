@@ -3847,8 +3847,9 @@ public actor Pilot {
             ?? ""
         let locateKey = Self.squash(targetKey)
         let stepsOnly = agentScope?.stepsOnly == true
+        // Not when the turn has died meanwhile: that is why the Brain is asked again, and it says so (`TurnDied`).
         if case .blocked(let reason, missing: true) = result, !userDirected, !stepsOnly, locateAsks < Self.maxLocateAsks,
-           turns < settings.maxTurns, askedToLocate.insert(locateKey).inserted {
+           feed?.failure == nil, turns < settings.maxTurns, askedToLocate.insert(locateKey).inserted {
             locateAsk = true
             return .replan(reason, look: true)
         }

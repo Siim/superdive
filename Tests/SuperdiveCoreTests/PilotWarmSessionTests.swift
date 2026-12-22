@@ -400,7 +400,7 @@ private func notes(_ rig: PilotRig) -> [String] {
     }
 
     @Test func carriedSessionDyingBeforeRiskyStepTrailerFallsBackWithoutAskingGuard() async {
-        let trailer = Gate(), located = Gate()
+        let trailer = Gate(), holdCard = Gate()
         let send = Step(kind: .click, target: "the Send button", risky: true)
         let brain = StreamingBrain([
             [.end(reply: "Draft ready.")],
@@ -408,17 +408,16 @@ private func notes(_ rig: PilotRig) -> [String] {
             [.end(reply: "Recovered safely.")],
         ])
         let rig = PilotRig(reflexes: ScriptedReflexes { ask, obs, _ in
-            if ask.target != nil { located.open() }
             return ask.target != nil ? .found(obs, x: 0.5, y: 0.5) : .done(obs)
         }, brain: brain) { $0.maxReplans = 0 }
 
         #expect(await rig.run("write an email to Anna and check it") == .done("Draft ready."))
         #expect(await rig.pilot.hasWarmSession)
 
-        Task {
-            await located.wait()
-            trailer.open()
-        }
+        // The turn dies while its card is up, and nobody answers the card.
+        rig.guardian.onConfirm.set { _ in trailer.open() }
+        rig.guardian.waitBeforeConfirm.set { _ in await holdCard.wait() }
+        defer { holdCard.open() }
         #expect(await rig.run("go ahead and send it now") == .done("Recovered safely."))
         // With fast streamed review cards (G11), the review card opens immediately and is withdrawn
         // as soon as the carried turn dies before its trailer; the risky action never fires and the fallback recovers.

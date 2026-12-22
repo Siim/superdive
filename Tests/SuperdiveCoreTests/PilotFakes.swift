@@ -399,6 +399,13 @@ struct PilotRig {
         return outcome
     }
 
+    /// Waits until step `index` is finished, for what comes between two steps: a pause while the step still acts is
+    /// something else (its result was never seen, so the Pilot looks and plans again).
+    func finished(step index: Int) async {
+        let events = self.events
+        _ = await Starved.eventually { events.get().contains(.stepFinished(index: index)) }
+    }
+
     /// Every `.plan` the Pilot emitted, in order.
     var plans: [Plan] {
         events.get().compactMap { if case .plan(let plan) = $0 { plan } else { nil } }
