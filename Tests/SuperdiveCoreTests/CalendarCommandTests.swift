@@ -143,6 +143,107 @@ private typealias F = CalendarFixture
         #expect(ask(text) == CalendarCommand(.reminder(ReminderDraft(title: title, due: due)), language: .estonian))
     }
 
+    /// Days, weeks and months from now, and the parts of a day, are read like any other time.
+    @Test(arguments: [
+        ("remind me to call the doctor in 3 days", "Call the doctor", Moment.on(CalendarDay(year: 2026, month: 12, day: 25)), CalendarCommand.Language.english),
+        ("remind me to renew my passport in two weeks", "Renew my passport", .on(CalendarDay(year: 2027, month: 1, day: 5)), .english),
+        ("remind me to cancel the trial in a month", "Cancel the trial", .on(CalendarDay(year: 2027, month: 1, day: 22)), .english),
+        ("remind me in a week to water the plants", "Water the plants", .on(CalendarDay(year: 2026, month: 12, day: 29)), .english),
+        ("remind me to call mum in two days at nine", "Call mum", .at(F.date(12, 24, 9)), .english),
+        ("remind me to take my pills at ten at night", "Take my pills", .at(F.date(12, 22, 22)), .english),
+        ("remind me this evening to call mum", "Call mum", .at(F.date(12, 22, 19)), .english),
+        ("remind me to lock the door tonight at twelve", "Lock the door", .at(F.date(12, 23)), .english),
+        ("remind me in an hour and a half to check the oven", "Check the oven", .at(F.date(12, 22, 15, 30)), .english),
+        ("remind me to print pages 5 to 10 tomorrow at nine", "Print pages 5 to 10", .at(F.date(12, 23, 9)), .english),
+        ("tuleta mulle meelde arstile helistada kolme päeva pärast", "Arstile helistada", .on(CalendarDay(year: 2026, month: 12, day: 25)), .estonian),
+        ("tuleta mulle kahe nädala pärast meelde pass uuendada", "Pass uuendada", .on(CalendarDay(year: 2027, month: 1, day: 5)), .estonian),
+        ("tuleta mulle kuu aja pärast meelde proov tühistada", "Proov tühistada", .on(CalendarDay(year: 2027, month: 1, day: 22)), .estonian),
+        ("tuleta mulle meelde emale helistada kahe päeva pärast kell üheksa", "Emale helistada", .at(F.date(12, 24, 9)), .estonian),
+        ("tuleta mulle sel õhtul meelde rohtu võtta", "Rohtu võtta", .at(F.date(12, 22, 19)), .estonian),
+        ("tuleta mulle meelde rohtu võtta kell kümme õhtul", "Rohtu võtta", .at(F.date(12, 22, 22)), .estonian),
+        ("tuleta mulle pooleteise tunni pärast meelde ahju vaadata", "Ahju vaadata", .at(F.date(12, 22, 15, 30)), .estonian),
+        ("tuleta mulle järgmisel reedel meelde arve saata", "Arve saata", .on(CalendarDay(year: 2027, month: 1, day: 1)), .estonian),
+        ("tuleta mulle kell kakskümmend kaks meelde uks lukustada", "Uks lukustada", .at(F.date(12, 22, 22)), .estonian),
+        ("tuleta mulle meelde uks lukustada täna õhtul kell kaksteist", "Uks lukustada", .at(F.date(12, 23)), .estonian),
+    ])
+    func remindMeLater(text: String, title: String, due: Moment, language: CalendarCommand.Language) {
+        #expect(ask(text) == CalendarCommand(.reminder(ReminderDraft(title: title, due: due)), language: language))
+    }
+
+    /// A reminder saved without the time the user gave would never come up.
+    @Test(arguments: [
+        "remind me to call mum by nine", "remind me to call mum around nine", "remind me to meet Anna from twelve to one", "remind me to take my pills at night",
+        "remind me to take my pills twice a day", "remind me to stretch in the mornings", "remind me to call mum in January", "remind me to call Anna on her birthday",
+        "remind me to call mum at Christmas", "remind me to call the bank at lunch", "remind me to clean the garage at the weekend", "remind me to call mum the Friday after next",
+        "remind me to call mum a week from Friday", "remind me to call mum next Friday", "remind me to call mum tonight at four", "remind me to pay the rent on the 5th",
+        "remind me to call mum in a few days", "remind me to call mum in a couple of hours", "remind me to call mum every other day", "remind me to water the plants weekly",
+        "tuleta mulle meelde emale helistada kella üheksaks", "tuleta mulle meelde õhtuti rohtu võtta", "tuleta mulle meelde rohtu võtta kaks korda päevas",
+        "tuleta mulle meelde emale helistada paari päeva pärast", "tuleta mulle meelde emale helistada mõne tunni pärast", "tuleta mulle meelde emale helistada jõuludel",
+        "tuleta mulle meelde emale helistada sünnipäeval", "tuleta mulle meelde taimi kasta igal teisel päeval", "tuleta mulle meelde taimi kasta iganädalaselt",
+        "tuleta mulle meelde panka helistada lõuna ajal", "tuleta mulle meelde emale helistada umbes üheksa paiku", "tuleta mulle meelde arve maksta jaanuaris 5",
+    ])
+    func aTimeThatIsNotReadIsNotLeftOut(text: String) {
+        #expect(ask(text) == nil, "\(text): \(ask(text)?.spec ?? "")")
+        #expect(CalendarCommand.isAddition(text))
+    }
+
+    /// The time may be the concert's, or what Anna is to be told.
+    @Test(arguments: [
+        "remind me to buy tickets for the concert on Friday at seven", "remind me to email Anna about dinner on Friday at seven", "remind me to tell Anna dinner is on Friday at seven",
+        "remind me to print the slides for the demo tomorrow at nine",
+        "tuleta mulle meelde osta piletid kontserdile reedel kell seitse", "tuleta mulle meelde Annale öelda, et õhtusöök on reedel kell seitse",
+    ])
+    func aTimeInWhatToBeRemindedOfIsNotWhen(text: String) {
+        #expect(ask(text) == nil, "\(text): \(ask(text)?.spec ?? "")")
+        #expect(CalendarCommand.isAddition(text))
+    }
+
+    /// The same words in a name are no time.
+    @Test(arguments: [("remind me to print pages 5 to 10", "Print pages 5 to 10"), ("remind me to install Python 3.12 on the server", nil),
+                      ("remind me to buy a birthday card", "Buy a birthday card"), ("remind me to rent a car for two people", "Rent a car for two people"),
+                      ("remind me to send the Friday report", "Send the Friday report"), ("remind me to buy night cream", "Buy night cream"),
+                      ("tuleta mulle meelde osta kaks piima", "Osta kaks piima"), ("tuleta mulle meelde nädala aruanne saata", "Nädala aruanne saata")] as [(String, String?)])
+    func namesKeepTheirNumbersAndDays(text: String, title: String?) {
+        guard let title else { return #expect(ask(text) == nil) }
+        guard case .reminder(let draft)? = ask(text)?.ask else { Issue.record("no reminder: \(text)"); return }
+        #expect(draft == ReminderDraft(title: title))
+    }
+
+    /// Now is Friday, 25 December 2026, 10:00.
+    @Test func nextFridayOnAFriday() {
+        let friday = F.date(12, 25, 10)
+        func ask(_ text: String) -> CalendarCommand? { CalendarCommand.phrase(text, now: friday, calendar: F.tallinn) }
+        let start = F.date(1, 1, 11, year: 2027), day = F.date(1, 1, year: 2027)
+        #expect(ask("add dentist next Friday at 11 to my calendar") == CalendarCommand(.event(EventDraft(title: "Dentist", time: .at(start: start, end: start + 3600)))))
+        #expect(ask("lisa kalendrisse hambaarst järgmisel reedel kell 11")
+            == CalendarCommand(.event(EventDraft(title: "Hambaarst", time: .at(start: start, end: start + 3600))), language: .estonian))
+        #expect(ask("what do I have next Friday") == CalendarCommand(.agenda(F.span(day, F.date(1, 2, year: 2027)), details: false)))
+        #expect(ask("mis mul järgmisel reedel on") == CalendarCommand(.agenda(F.span(day, F.date(1, 2, year: 2027)), details: false), language: .estonian))
+        #expect(ask("remind me next Friday to send the invoice") == CalendarCommand(.reminder(ReminderDraft(title: "Send the invoice", due: .on(CalendarDay(year: 2027, month: 1, day: 1))))))
+        #expect(ask("what do I have on Friday") == CalendarCommand(.agenda(F.day(12, 25), details: false)))
+    }
+
+    /// "To my calendar" is where a reminder goes, not what it is about. Another list is the Brain's.
+    @Test func whereAReminderGoesIsNotItsName() {
+        let nine = CalendarCommand(.reminder(ReminderDraft(title: "Call mum", due: .at(F.date(12, 23, 9)))))
+        for text in ["add a reminder to my calendar to call mum tomorrow at nine", "add a reminder in my reminders to call mum tomorrow at nine", "add a reminder for tomorrow at nine to my calendar to call mum",
+                     "set a reminder on my calendar for tomorrow at nine to call mum", "add a reminder to my reminders list to call mum tomorrow at nine"] {
+            #expect(ask(text) == nine, "\(text)")
+        }
+        let emale = CalendarCommand(.reminder(ReminderDraft(title: "Helistada emale", due: .at(F.date(12, 23, 9)))), language: .estonian)
+        for text in ["lisa meeldetuletus kalendrisse helistada emale homme kell 9", "lisa meeldetuletus minu kalendrisse helistada emale homme kell 9"] {
+            #expect(ask(text) == emale, "\(text)")
+        }
+        for text in ["add a reminder to my calendar on Friday at four", "add a reminder to my calendar", "add a reminder to my to-do list", "add a reminder to my shopping list to buy milk",
+                     "set a reminder to call mum to my calendar", "add to my calendar a reminder to call mum tomorrow at nine", "put a reminder in my calendar to call mum tomorrow at nine",
+                     "create a reminder on the work list to call Anna tomorrow",
+                     "lisa meeldetuletus kalendrisse", "lisa meeldetuletus ostude nimekirja osta piima", "lisa meeldetuletus helistada emale kalendrisse homme kell 9",
+                     "lisa kalendrisse meeldetuletus helistada emale homme kell 9", "lisa meeldetuletus minu loendisse osta piima", "lisa meeldetuletus nimekirja"] {
+            #expect(ask(text) == nil, "\(text): \(ask(text)?.spec ?? "")")
+            #expect(CalendarCommand.isAddition(text), "\(text)")
+        }
+    }
+
     @Test func aReminderWithoutATimeHasNone() {
         #expect(ask("remind me to buy milk") == CalendarCommand(.reminder(ReminderDraft(title: "Buy milk"))))
         #expect(ask("tuleta mulle meelde piima osta") == CalendarCommand(.reminder(ReminderDraft(title: "Piima osta")), language: .estonian))
@@ -155,6 +256,10 @@ private typealias F = CalendarFixture
         ("add to my calendar dentist on Friday at 10", "Dentist", F.date(12, 25, 10), .english),
         ("put lunch with Anna in my calendar tomorrow at noon", "Lunch with Anna", F.date(12, 23, 12), .english),
         ("please put the team call on my calendar at 4pm", "Team call", F.date(12, 22, 16), .english),
+        ("add dentist in two weeks at 10 to my calendar", "Dentist", F.date(1, 5, 10, year: 2027), .english),
+        ("add dentist next Monday at 11 to my calendar", "Dentist", F.date(12, 28, 11), .english),
+        ("lisa kalendrisse hambaarst kahe nädala pärast kell 10", "Hambaarst", F.date(1, 5, 10, year: 2027), .estonian),
+        ("lisa kalendrisse hambaarst järgmisel reedel kell 11", "Hambaarst", F.date(1, 1, 11, year: 2027), .estonian),
         ("lisa kalendrisse hambaarst reedel kell 10", "Hambaarst", F.date(12, 25, 10), .estonian),
         ("lisa hambaarst reedel kell 10 kalendrisse", "Hambaarst", F.date(12, 25, 10), .estonian),
         ("pane mulle kalendrisse lõuna Annaga homme kell 12", "Lõuna Annaga", F.date(12, 23, 12), .estonian),
@@ -187,6 +292,9 @@ private typealias F = CalendarFixture
         "add dentist on 5 January at 10 to my calendar", "tuleta mulle meelde emale helistada kui koju jõuan", "tuleta mulle homme meelde",
         "tuleta mulle meelde emale helistada 5. jaanuaril", "lisa kalendrisse hambaarst", "lisa see kalendrisse homme kell 10",
         "pane kalendrisse hambaarst reedeks kell 10", "tuleta mulle meelde reede aruanne",
+        "add lunch with Anna tomorrow 1 to 2 to my calendar", "add lunch with Anna at 1 to 2 tomorrow to my calendar", "add dentist next Friday at 11 to my calendar",
+        "add Berlin trip for two days on Friday to my calendar", "add dentist on Friday at midnight to my calendar",
+        "lisa kalendrisse lõuna Annaga homme 1 kuni 2", "lisa kalendrisse puhkus kolm päeva reedel", "lisa kalendrisse hambaarst paari nädala pärast kell 10",
     ])
     func theBrainReadsTheRest(text: String) {
         #expect(ask(text) == nil)
