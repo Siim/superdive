@@ -19,6 +19,7 @@ struct CLI {
             case "listen": exit(try await ListenCommand.run(Options(rest)))
             case "bgcheck": exit(await BGCheckCommand.run(rest))
             case "eval": exit(try await EvalCommand.run(rest))
+            case "mcp": await MCPCommand.serve()
             case "-h", "--help", "help": usage(status: 0)
             default: usage()
             }
@@ -41,6 +42,7 @@ struct CLI {
                                              The open mic: each committed sentence runs as a task; say "stop" to stop it
           bench [--samples N] [--click off]  Capture fps, then encode and Jev round trip at 768 and 1024 px, hit-test
                                              and click times (clicks only a pad of its own under the pointer)
+          mcp                                The MCP server a coding agent starts; it passes requests to the running app
         \(BGCheckCommand.usage)
         \(EvalCommand.usage)
         \(BenchmarkCommand.usage)
