@@ -131,7 +131,7 @@ struct SettingsView: View {
     private var memorySection: some View {
         Section {
             Toggle("Remember facts across sessions", isOn: $settings.pilot.memoryEnabled)
-                .help("Off by default. When on, facts you explicitly ask Superdive to remember are saved privately on this Mac and shared with the Brain when relevant.")
+                .help("Off by default. When on, facts you ask Superdive to remember are saved on this Mac, and sent to your Brain with the requests they fit.")
             if settings.memories.isEmpty {
                 Text("No memories saved yet. Say or type “remember my work email is …” to save a fact.")
                     .font(.callout)
@@ -176,7 +176,7 @@ struct SettingsView: View {
         } header: {
             Text("Memory")
         } footer: {
-            Text("Saved privately on this Mac only (~/Library/Application Support/Superdive/memory.json). Superdive only saves facts you explicitly ask it to remember, never passwords or screen text.")
+            Text(SettingsCopy.memory)
         }
     }
 
@@ -483,17 +483,6 @@ struct SettingsView: View {
         }, set: { settings.pilot.approval = .countdown(seconds: $0) })
     }
 
-    private var approvalFooterText: String {
-        switch settings.pilot.approval {
-        case .explicit:
-            "Superdive shows what it's about to do and waits for you. Return never approves."
-        case .countdown:
-            "Escape, Cancel or touching the mouse stops the countdown. Payments, new recipients, sensitive data, off-scope actions, deleting several files, Terminal, password managers and System Settings always ask."
-        case .automatic:
-            "Superdive acts immediately with no confirmation dialogs (including Terminal, Gmail, sending, deleting, and bringing background apps forward). Catastrophic shell wipes and macOS password prompts are still blocked."
-        }
-    }
-
     private var controlSection: some View {
         Section {
             Picker("Before sending, deleting, paying or posting", selection: approvalChoice) {
@@ -513,7 +502,7 @@ struct SettingsView: View {
             .pickerStyle(.segmented)
             .help("Automatic: type a correction while a task runs without pausing. Non-typing steps keep going while typing and key steps wait until you send or close the field. Off: opening the correction field pauses the task.")
             Toggle("Go on by itself after I let go of the mouse", isOn: $settings.app.autoResume)
-                .help("Off: after you take over, Superdive waits for Resume. On: once you let go of the mouse and keyboard, the HUD counts down and Superdive looks at the screen again and goes on. Touching the mouse or keyboard during the countdown cancels it, and Superdive waits for Resume.")
+                .help(SettingsCopy.autoResumeHelp)
             if settings.app.autoResume {
                 Stepper(value: $settings.app.autoResumeSeconds, in: AutoResume.secondsRange) {
                     LabeledContent("After", value: "\(settings.app.autoResumeSeconds) s without input")
@@ -522,7 +511,7 @@ struct SettingsView: View {
         } header: {
             Text("Staying in control")
         } footer: {
-            Text(approvalFooterText)
+            Text(SettingsCopy.approval(settings.pilot.approval))
         }
     }
 
@@ -539,7 +528,7 @@ struct SettingsView: View {
         } header: {
             Text("Background mode")
         } footer: {
-            Text("Off by default. Sensitive apps, games and Screen Sharing always stay in front. Steps that need the app in front (right-click, drag, hover, menus, or document shortcuts like Save and Undo) ask before bringing it forward.")
+            Text("Off by default. Sensitive apps, games and Screen Sharing always stay in front. Steps that need the app in front (right-click, drag, hover, menus, or document shortcuts like Save and Undo) ask before bringing it forward. While Superdive works in the background, Escape twice stops it only in the app it works in or in its own panel; Stop always works.")
         }
     }
 
@@ -552,14 +541,14 @@ struct SettingsView: View {
             .help(voiceModeHelp)
             if settings.app.voiceMode == .openMic {
                 Toggle("Ignore background & side talk", isOn: $settings.app.filterSideTalk)
-                    .help("On: checks whether each open-mic sentence was addressed to Superdive before acting (filters room chatter, calls, and TV). Off: treats every spoken sentence as addressed to Superdive for zero ignored questions when working solo.")
+                    .help(SettingsCopy.sideTalkHelp)
             }
             Picker("Language", selection: $settings.app.voiceLanguage) {
                 Text("Same as the Mac (\(VoiceRouting.languageCode(setting: "") ?? "auto"))").tag("")
                 Text("Detect automatically").tag(VoiceRouting.autoLanguage)
                 ForEach(VoiceRouting.languages, id: \.code) { Text($0.name).tag($0.code) }
             }
-            .help("Telling ElevenLabs the language makes the first words come out right and commits sooner.")
+            .help("The language you speak. ElevenLabs is told it, and On-Device speech picks its model by it.")
             let isAutoLanguage = settings.app.voiceLanguage == VoiceRouting.autoLanguage
             Picker("Secondary language", selection: $settings.app.secondaryVoiceLanguage) {
                 Text("None").tag("")
@@ -569,7 +558,7 @@ struct SettingsView: View {
             .help(
                 isAutoLanguage
                     ? "Unavailable while Language is set to Detect automatically — Scribe v3 Live automatically enables multilingual mode across all languages."
-                    : "Optional second language for mid-sentence code-switching. Picking e.g. Primary = Estonian and Secondary = English (or English + Estonian) restricts Scribe v3 Live strictly to those two languages for faster, cleaner code-switching."
+                    : "Optional second language, for switching in the middle of a sentence. ElevenLabs is then told to expect only these two languages."
             )
             Toggle("Listen to computer audio", isOn: $settings.app.listenToComputerAudio)
         } header: {
@@ -580,22 +569,20 @@ struct SettingsView: View {
                     Text(problem).foregroundStyle(.red)
                 }
                 Text(voiceModeHelp)
-                Text("Lets you say “reply to what she just said”. What the computer says is transcribed by ElevenLabs and kept in memory for 5 minutes only. Turning this off forgets it.")
+                Text(SettingsCopy.computerAudio(speechEngineInUse))
             }
         }
     }
 
     private var voiceModeHelp: String {
-        switch settings.app.voiceMode {
-        case .openMic:
-            settings.app.filterSideTalk
-                ? "The mic stays open while you work. Only speech leaves the Mac, Superdive ignores what isn't said to it, and the mic closes after a minute of silence or when the screen locks."
-                : "The mic stays open while you work and responds directly to every spoken sentence without side-talk filtering. The mic closes after a minute of silence or when the screen locks."
-        case .wakePhrase:
-            "The mic stays open, but only sentences that start with “Superdive” are acted on. Good for calls."
-        case .pushToTalk:
-            "Talk opens the mic for one request: press it again to send, or hold it while you speak and let go. Good for noisy rooms."
-        }
+        SettingsCopy.voice(settings.app.voiceMode, filtersSideTalk: settings.app.filterSideTalk, engine: speechEngineInUse,
+                           hasJevKey: keys?.hasRequiredKeys ?? true)
+    }
+
+    /// The engine that hears the user now, which without an ElevenLabs key may not be the one picked.
+    private var speechEngineInUse: SpeechEngine {
+        settings.app.effectiveSpeechEngine(hasElevenLabsKey: keys.map { $0.entry(.elevenLabs).masked != nil } ?? true,
+                                           hasInstalledLocalModel: speechState.hasAnyInstalled)
     }
 
     // MARK: Voice replies & Subtitles
@@ -616,7 +603,7 @@ struct SettingsView: View {
                     Text("Custom (\(settings.app.voiceReply.effectiveModelID))").tag(settings.app.voiceReply.modelID)
                 }
             }
-            .help("Eleven v4 Turbo is the default with 90+ languages including Estonian and low latency.")
+            .help("The ElevenLabs model that speaks. Eleven v4 Turbo is the default.")
 
             let primaryLangCode = VoiceRouting.languageCode(setting: settings.app.voiceLanguage)
             let secondaryLangCode = VoiceRouting.secondaryLanguages(
@@ -695,7 +682,7 @@ struct SettingsView: View {
         } header: {
             Text("Voice replies & Subtitles")
         } footer: {
-            Text("Subtitles follow your On-screen text colors and size. When a secondary language is selected, Superdive automatically picks the matching ElevenLabs voice for each reply. Spoken replies ignore background noise and self-echo while still stopping immediately on “stop”, “wait”, or clear speech.")
+            Text(SettingsCopy.spokenReplies + " Subtitles follow your On-screen text colors and size. When a secondary language is selected, Superdive automatically picks the matching ElevenLabs voice for each reply. Spoken replies ignore background noise and self-echo while still stopping immediately on “stop”, “wait”, or clear speech.")
         }
     }
 
@@ -769,7 +756,7 @@ struct SettingsView: View {
     private var soundTriggersSection: some View {
         Section {
             Toggle("Listen for sound triggers (on-device)", isOn: $settings.soundTriggers.soundTriggersEnabled)
-                .help("Runs Apple's on-device SoundAnalysis classifier on the session mic. Off by default (zero CPU).")
+                .help("Runs Apple's on-device SoundAnalysis classifier on the session mic. Off by default.")
 
             if settings.soundTriggers.standingRules.isEmpty {
                 Text("No standing rules yet. Add one below, or say “when I snap, send the draft”.")
@@ -809,7 +796,7 @@ struct SettingsView: View {
         } header: {
             Text("Sound triggers")
         } footer: {
-            Text("Runs Apple's on-device SoundAnalysis classifier while the session mic is open; uses zero CPU when off or with no enabled rules. Suppressed while you speak, type, or speakers play. Triggered commands always go through Superdive's normal safety guard and review card.")
+            Text(SettingsCopy.soundTriggers)
         }
     }
 
@@ -1015,6 +1002,9 @@ struct UpdatesSection: View {
             Toggle("Install them automatically", isOn: $updater.installsAutomatically)
                 .disabled(!updater.checksAutomatically)
             Button(UpdateCopy.menuTitle(ready: updater.ready, available: updater.available)) { updater.checkOrInstall() }
+            if let refused = updater.refused {
+                Text(UpdateCopy.refused(refused)).font(.callout).foregroundStyle(.red)
+            }
         } header: {
             Text("Updates")
         } footer: {

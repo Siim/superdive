@@ -139,6 +139,61 @@ struct LocalSpeechAndDictationTests {
         #expect(!uiState.isInstalled(kroko.id))
     }
 
+    /// The download server hears from this Mac only when the user chose, opened or downloaded something: looking at what is
+    /// installed, as Settings, Setup and the microphone do, stays local.
+    @Test @MainActor func theModelListIsAskedForOnlyOnRequest() async throws {
+        let root = try makeTempDirectory("speech-list")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let asked = Mutex(0)
+        let old = try #require(LocalSpeechModelDescriptor.builtInCatalog.first)
+        let list = try JSONEncoder().encode(LocalSpeechModelManifest(version: 1, models: [
+            LocalSpeechModelDescriptor(id: old.id, name: "From the server", languages: old.languages, engine: old.engine,
+                                       license: old.license, attribution: old.attribution, files: old.files),
+        ]))
+        let manager = LocalSpeechModelManager(root: root, loadList: {
+            asked.withLock { $0 += 1 }
+            return list
+        })
+        let state = LocalSpeechUIState(manager: manager)
+        state.refresh()
+        _ = manager.installedModel(forLanguage: "en")
+        _ = manager.preferredDescriptor(forLanguage: "et")
+        #expect(asked.withLock { $0 } == 0)
+        #expect(state.catalog.count == LocalSpeechModelDescriptor.builtInCatalog.count, "the built-in list is there without asking")
+        await state.refreshManifest()
+        #expect(asked.withLock { $0 } == 1)
+        #expect(state.catalog.map(\.name) == ["From the server"])
+    }
+
+    /// A download takes the files the server lists now, asked once. The file is here already, so nothing is fetched.
+    @Test func aDownloadUsesTheCurrentList() async throws {
+        let root = try makeTempDirectory("speech-download")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let old = try #require(LocalSpeechModelDescriptor.builtInCatalog.first)
+        let folder = root.appendingPathComponent(old.id, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let files = try old.files.map { file in
+            let content = Data("new \(file.name)".utf8), place = folder.appendingPathComponent(file.name)
+            try content.write(to: place)
+            return LocalSpeechModelDescriptor.File(name: file.name, url: file.url,
+                                                   sha256: try LocalSpeechModelManager.sha256(of: place), bytes: Int64(content.count))
+        }
+        let asked = Mutex(0)
+        let list = try JSONEncoder().encode(LocalSpeechModelManifest(version: 1, models: [
+            LocalSpeechModelDescriptor(id: old.id, name: old.name, languages: old.languages, engine: old.engine,
+                                       license: old.license, attribution: old.attribution, files: files),
+        ]))
+        let manager = LocalSpeechModelManager(root: root, loadList: {
+            asked.withLock { $0 += 1 }
+            return list
+        })
+        manager.download(old)
+        for _ in 0..<500 where manager.isDownloading(old.id) { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(manager.lastErrorSnapshot() == nil)
+        #expect(manager.isInstalled(old.id))
+        #expect(asked.withLock { $0 } == 1)
+    }
+
     // MARK: - LocalStreamingSpeechSession & Ears.live
 
     @Test func int16PCMToFloatNormalizesSamplesIncludingUnalignedSlices() {

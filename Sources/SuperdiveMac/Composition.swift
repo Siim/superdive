@@ -172,13 +172,15 @@ public final class Services: Sendable {
     }
 
     /// Wraps `brain` in Tier 1.5 `HybridLocalFastBrain` when local fast planning is enabled and a local vision backend
-    /// is selected (leaving `NoBrain` untouched).
+    /// is selected (leaving `NoBrain` untouched). High effort chosen in Settings keeps every task with the Brain: a
+    /// request carries only an effort of its own ("think hard"), so the chosen one has to be read here.
     public func wrapFastPlanner(
         around brain: any Brain,
         sensitiveApps: @escaping @Sendable () -> [String] = { PilotSettings.builtInSensitiveApps }
     ) -> any Brain {
         let localVision = service.localVision
-        guard localVision.fastPlannerEnabled, !(brain is NoBrain) else { return brain }
+        guard localVision.fastPlannerEnabled, !(brain is NoBrain),
+              !LocalFastPlannerPolicy.isHighEffort(service.effectiveBrainEffort) else { return brain }
         switch localVision.backend {
         case .localMLX:
             return HybridLocalFastBrain(

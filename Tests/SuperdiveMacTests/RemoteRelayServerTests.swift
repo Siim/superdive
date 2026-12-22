@@ -443,7 +443,7 @@ import Testing
         #expect(forbiddenApprove.statusCode == 403)
         #expect(
             String(decoding: forbiddenApprove.body, as: UTF8.self)
-                == "{\"error\":\"Remote approval is disabled in Mac Settings.\"}"
+                .contains("Approving from the phone is off. Turn it on in Superdive's Settings on your Mac")
         )
         #expect(actions.value == [.pause])
 

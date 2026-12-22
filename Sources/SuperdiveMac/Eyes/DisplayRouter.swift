@@ -227,7 +227,7 @@ internal enum DisplayRouter {
     }
 
     /// Builds an `SCStreamConfiguration` using 420f pixel format, even sizes ≤ 1568 px,
-    /// 24 fps (from `ServiceSettings`), `queueDepth = 4`, and `showsCursor = false`.
+    /// the frame rate in `ServiceSettings`, `queueDepth = 4`, and `showsCursor = false`.
     static func makeStreamConfiguration(
         for display: SCDisplay,
         settings: ServiceSettings

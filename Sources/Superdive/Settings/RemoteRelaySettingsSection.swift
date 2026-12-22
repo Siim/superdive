@@ -99,10 +99,10 @@ struct RemoteRelaySettingsSection: View {
             statusRow
 
             Toggle("Allow CarPlay & iPhone remote control", isOn: $settings.enabled)
-                .help("Opens a local HTTP relay on this Mac so your paired iPhone or CarPlay can check status and send voice commands.")
+                .help("Lets a paired iPhone or CarPlay see what Superdive is doing and send it commands over your network.")
 
-            Toggle("Allow approving review cards from CarPlay", isOn: $settings.allowRemoteApproval)
-                .help("When off, approve requests from CarPlay or iPhone are rejected with HTTP 403 and must be approved directly on this Mac.")
+            Toggle("Allow approving review cards from the phone", isOn: $settings.allowRemoteApproval)
+                .help("Off by default. On: a paired phone can press a waiting card's button, such as Send or Delete, from one line of text. Off: the card waits for you at this Mac; the phone can only decline it.")
 
             portRow
 
@@ -127,7 +127,7 @@ struct RemoteRelaySettingsSection: View {
         } header: {
             Text("CarPlay & iPhone Remote")
         } footer: {
-            Text("Zero ports are open when off. Pairing uses single-use QR codes that expire after 10 minutes and burn on first use. Paired device bearer tokens are stored only in macOS Keychain. Install Tailscale on your Mac and iPhone to command Superdive from the car while away from home Wi-Fi.")
+            Text(SettingsCopy.phoneRemote(port: listeningPort ?? settings.port))
         }
         .onAppear {
             portText = String(settings.port)

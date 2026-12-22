@@ -152,7 +152,7 @@ struct T3CodeSettingsSection: View {
         } header: {
             Text("T3 Code")
         } footer: {
-            Text("Pair directly with a running T3 Code server by pasting a pairing link or authorization code, or scanning a QR code on screen. Your bearer token is stored only in macOS Keychain. Say “list t3 threads”, “tell t3 code …” or “new t3 thread: …”.")
+            Text("Pair directly with a running T3 Code server by pasting a pairing link or authorization code, or scanning a QR code on screen. Your bearer token is stored only in macOS Keychain. Say “list t3 threads”, “tell t3 code …” or “new t3 thread: …”. These go to the server above at once, without a review card.")
         }
         .onChange(of: isPaired) { _, paired in
             if !paired {

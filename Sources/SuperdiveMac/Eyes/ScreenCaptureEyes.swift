@@ -177,7 +177,7 @@ private struct LiveDisplaySystem: DisplaySystem {
 /// ScreenCaptureKit + VideoToolbox implementation of `Eyes`.
 ///
 /// Key architectural choices:
-/// - `420f` bi-planar full-range capture at even dimensions ≤ 1568 px, 24 fps, `queueDepth = 4`, `showsCursor = false`.
+/// - `420f` bi-planar full-range capture at even dimensions ≤ 1568 px, `ServiceSettings.framesPerSecond`, `queueDepth = 4`, `showsCursor = false`.
 /// - Superdive's own windows excluded via `SCContentFilter` on every captured display.
 /// - Follows the display holding the frontmost window automatically, or switches to an explicit per-step target display
 ///   (`observe(after:detail:display:)` / `switchDisplay(to:)`) via `updateContentFilter`.

@@ -24,7 +24,7 @@ public enum SpeechEngine: String, Codable, CaseIterable, Sendable {
         case .elevenLabs:
             "Cloud streaming transcription with multilingual code-switching and keyterm biasing (requires an ElevenLabs API key)."
         case .local:
-            "Runs Zipformer streaming models directly on your Mac with zero API cost, zero cloud audio, and full offline support."
+            "Turns speech into text on your Mac: no audio leaves it and no ElevenLabs key is needed. Dictation works offline. Voice commands still use Jev and your Brain, which get the text."
         }
     }
 }

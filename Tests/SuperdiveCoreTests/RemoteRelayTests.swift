@@ -69,7 +69,7 @@ private func parseJSONObject(_ data: Data?) throws -> [String: Any] {
         #expect(defaults.port == 3842)
         #expect(defaults.serverURL == "")
         #expect(defaults.label == "")
-        #expect(defaults.allowRemoteApproval)
+        #expect(!defaults.allowRemoteApproval)
         #expect(defaults.normalizedServerURL == nil)
 
         // Empty JSON from an older config preserves every default.
@@ -84,7 +84,7 @@ private func parseJSONObject(_ data: Data?) throws -> [String: Any] {
         #expect(decodedPartial.serverURL == "http://100.64.0.9:3842/pair")
         #expect(decodedPartial.normalizedServerURL?.absoluteString == "http://100.64.0.9:3842")
         #expect(decodedPartial.label == "")
-        #expect(decodedPartial.allowRemoteApproval)
+        #expect(!decodedPartial.allowRemoteApproval)
 
         let configured = RemoteRelaySettings(
             enabled: true,
@@ -102,6 +102,21 @@ private func parseJSONObject(_ data: Data?) throws -> [String: Any] {
 
         let roundTripped = try JSONDecoder().decode(RemoteRelaySettings.self, from: encoded)
         #expect(roundTripped == configured)
+    }
+
+    /// Approving used to be on by default, and every save wrote that default. So an old `true` says nothing about what the
+    /// user wants and counts as untouched; an old `false`, and anything chosen since, is theirs.
+    @Test func approvingFromThePhoneIsOnOnlyWhenTheUserTurnedItOn() throws {
+        func decode(_ json: String) throws -> RemoteRelaySettings {
+            try JSONDecoder().decode(RemoteRelaySettings.self, from: Data(json.utf8))
+        }
+        #expect(try !decode(#"{"enabled":true,"port":3842,"allowRemoteApproval":true}"#).allowRemoteApproval)
+        #expect(try !decode(#"{"enabled":true,"port":3842,"allowRemoteApproval":false}"#).allowRemoteApproval)
+        #expect(try decode(#"{"enabled":true,"port":3842,"allowRemoteApproval":true}"#).enabled, "the rest is kept")
+        for choice in [true, false] {
+            let saved = try JSONEncoder().encode(RemoteRelaySettings(enabled: true, allowRemoteApproval: choice))
+            #expect(try JSONDecoder().decode(RemoteRelaySettings.self, from: saved).allowRemoteApproval == choice)
+        }
     }
 
     @Test func parsesDeepLinkPairingFormats() throws {

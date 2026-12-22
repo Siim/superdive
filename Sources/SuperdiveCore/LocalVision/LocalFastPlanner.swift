@@ -45,6 +45,11 @@ public enum LocalFastPlannerPolicy: Sendable {
         "multi-file",
     ]
 
+    /// Whether `effort` asks for careful thinking, which a small local model can't give.
+    public static func isHighEffort(_ effort: String) -> Bool {
+        highEfforts.contains(effort.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+    }
+
     /// Returns `true` when `request` may be attempted on the local VLM fast planner before consulting the Cloud Brain.
     public static func isEligible(
         request: BrainRequest,
@@ -63,8 +68,7 @@ public enum LocalFastPlannerPolicy: Sendable {
         if request.routeContext?.complexity == .complex {
             return false
         }
-        if let effort = request.effort?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-           highEfforts.contains(effort) {
+        if let effort = request.effort, isHighEffort(effort) {
             return false
         }
         let trimmedTask = request.task.trimmingCharacters(in: .whitespacesAndNewlines)
