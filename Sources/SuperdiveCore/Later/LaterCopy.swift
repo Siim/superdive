@@ -168,19 +168,34 @@ public struct LaterCopy: Sendable {
         pick("Superdive closed in the middle of it. It wasn't started again.", "Superdive sulgus poole pealt. Uuesti seda ei alustatud.")
     }
 
+    /// How it went, with its reply, for a user who isn't looking at the HUD.
     public func ended(_ outcome: Outcome?) -> String {
         switch outcome {
-        case .done(let reply?) where !reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty:
-            let reply = SensitiveDataScanner.redact(in: reply)
-            return reply.count > 240 ? reply.prefix(240) + "…" : reply
+        case .done(let reply?) where !reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty: return shortened(reply)
         case .done: return pick("Done.", "Tehtud.")
-        case .failed(let reason): return reason
+        case .failed(let reason): return shortened(reason)
         case .stopped(let text): return text.isEmpty ? pick("Stopped.", "Peatatud.") : text
         case nil: return pick("Ended.", "Lõppes.")
         }
     }
 
-    public func needsOK(_ step: String) -> String { pick("Waits for your OK: \(step)", "Ootab sinu luba: \(step)") }
+    /// How it went, as it is kept (`LaterRecord`): that it was done or why it wasn't. Its reply isn't kept: it may be the
+    /// day's calendar, or a message it read out.
+    public func kept(_ outcome: Outcome?) -> String {
+        if case .done = outcome { return ended(.done(nil)) }
+        return ended(outcome)
+    }
+
+    private func shortened(_ text: String) -> String {
+        let text = SensitiveDataScanner.redact(in: text)
+        return text.count > 240 ? text.prefix(240) + "…" : text
+    }
+
+    /// `step`: what the card is about. Nil for one that isn't about a risky step (an app that has to come to the front, or
+    /// one the user hides, which goes without its name).
+    public func needsOK(_ step: String?) -> String {
+        step.map { pick("Waits for your OK: \($0)", "Ootab sinu luba: \($0)") } ?? pick("Waits for your OK.", "Ootab sinu luba.")
+    }
 
     public func cancelled(_ titles: [String]) -> String { pick("Cancelled: ", "Tühistatud: ") + titles.joined(separator: ", ") + "." }
 
@@ -265,6 +280,8 @@ public struct LaterCopy: Sendable {
         schedule.context.map { $0 + pick(" Now ", " Nüüd ") + schedule.request } ?? schedule.request
     }
 
+    /// `file`: the finished download's name, for the screen only. What is said may go to the voice service, and what is
+    /// kept stays in a file: both go without it.
     public func watchEnded(_ watch: Watch, _ end: WatchEnd, file: String? = nil, now: Date) -> String {
         let place = place(watch.place)
         switch end {
@@ -283,12 +300,18 @@ public struct LaterCopy: Sendable {
                        "macOS ei luba Superdive'il allalaadimiste kausta näha. Luba see: System Settings › Privacy & Security › Files and Folders.")
         case .appHidden:
             return pick("Stopped watching: that app is hidden from Superdive now.", "Jälgimine lõppes: see rakendus on nüüd Superdive'i eest peidetud.")
+        case .appSensitive:
+            return pick("Stopped watching \(place): it is on the list of sensitive apps now.", "Jälgimine lõppes (\(place)): see on nüüd tundlike rakenduste nimekirjas.")
         case .expired:
-            let hours = max(1, Int((watch.until.timeIntervalSince(watch.startedAt) / 3600).rounded()))
-            return pick("Stopped watching \(place) after \(self.hours(hours)). It hasn't happened: \(echoed(watch.condition)).",
-                        "Jälgimine lõppes (\(place), \(self.hours(hours))). Seda ei juhtunud: \(echoed(watch.condition)).")
+            return pick("Stopped watching \(place) after \(lasted(watch)). It hasn't happened: \(echoed(watch.condition)).",
+                        "Jälgimine lõppes (\(place), \(lasted(watch))). Seda ei juhtunud: \(echoed(watch.condition)).")
+        case .unseen:
+            return pick("Stopped watching \(place) after \(lasted(watch)). Superdive couldn't look at the end, so it may have happened: \(echoed(watch.condition)).",
+                        "Jälgimine lõppes (\(place), \(lasted(watch))). Superdive ei saanud lõpus vaadata, seega võis see juhtuda: \(echoed(watch.condition)).")
         }
     }
+
+    private func lasted(_ watch: Watch) -> String { hours(max(1, Int((watch.until.timeIntervalSince(watch.startedAt) / 3600).rounded()))) }
 
     public func watchNews(_ watch: Watch, _ news: WatchNews) -> String {
         let place = place(watch.place)

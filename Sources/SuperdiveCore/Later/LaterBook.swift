@@ -128,15 +128,35 @@ public struct Schedule: Codable, Sendable, Equatable, Identifiable {
         handled = due
         handledClock = WallTime(due, calendar: calendar)
     }
+
+    /// The clock was set back past the time this counts from, so it counts from now: an interval, and what is left of "in
+    /// 20 minutes". Written down once, as `due` alone would put it off again at every look. False: nothing to do.
+    mutating func countFromNow(ifAheadOf now: Date, calendar: Calendar) -> Bool {
+        guard handled ?? createdAt > now else { return false }
+        switch when {
+        case .every(.interval):
+            markHandled(now, calendar: calendar)
+        case .moment(let date):
+            when = .moment(now + max(0, date.timeIntervalSince(createdAt)))
+            createdAt = now
+        case .clock, .every:
+            return false
+        }
+        return true
+    }
 }
 
-/// How something Superdive did later went, for the menu, Settings and a Mac without notifications.
+/// How something Superdive did later went, for the menu, Settings and a Mac without notifications: that it was done or why
+/// it wasn't, never what it read out (`LaterCopy.kept`).
 public struct LaterRecord: Codable, Sendable, Equatable {
+    /// The schedule or watch it is about: deleting that one deletes this too.
+    public var about: UUID
     public var title: String
     public var text: String
     public var at: Date
 
-    public init(title: String, text: String, at: Date) {
+    public init(about: UUID, title: String, text: String, at: Date) {
+        self.about = about
         self.title = title
         self.text = text
         self.at = at
@@ -147,11 +167,13 @@ public struct LaterRecord: Codable, Sendable, Equatable {
 public struct LaterBook: Codable, Sendable, Equatable {
     /// A schedule that was started, until it ended: still here after a launch, Superdive quit in the middle of it.
     public struct Started: Codable, Sendable, Equatable {
+        public var about: Schedule.ID
         public var title: String
         public var at: Date
         public var estonian: Bool
 
-        public init(title: String, at: Date, estonian: Bool) {
+        public init(about: Schedule.ID, title: String, at: Date, estonian: Bool) {
+            self.about = about
             self.title = title
             self.at = at
             self.estonian = estonian
@@ -208,7 +230,12 @@ public struct LaterBook: Codable, Sendable, Equatable {
         return true
     }
 
-    public mutating func remove(_ id: Schedule.ID) { schedules.removeAll { $0.id == id } }
+    /// The user deletes it, and with it what is kept about how it went. While it runs, that isn't kept either (`ended`).
+    public mutating func remove(_ id: Schedule.ID) {
+        schedules.removeAll { $0.id == id }
+        forget(id)
+        if started?.about == id { started = nil }
+    }
 
     /// Turned on again, a schedule goes on with its next time, not with the ones that passed while it was off. A one-off
     /// that passed is gone.
@@ -238,6 +265,26 @@ public struct LaterBook: Codable, Sendable, Equatable {
         if schedules[index].when.repeats { schedules[index].markHandled(due, calendar: calendar) } else { schedules.remove(at: index) }
     }
 
+    /// It didn't start after all: `schedule`, as it was before `handled`, is due again. One the user deleted or turned off
+    /// meanwhile stays so.
+    public mutating func putBack(_ schedule: Schedule) {
+        if let index = schedules.firstIndex(where: { $0.id == schedule.id }) {
+            let isOn = schedules[index].isOn
+            schedules[index] = schedule
+            schedules[index].isOn = isOn
+        } else if !schedule.when.repeats {
+            schedules.append(schedule)
+        }
+    }
+
+    /// The clock was set back: what counts from a time that is ahead now counts from now (`Schedule.countFromNow`). True
+    /// when something changed.
+    public mutating func countFromNow(ifAheadOf now: Date, calendar: Calendar) -> Bool {
+        var changed = false
+        for index in schedules.indices where schedules[index].countFromNow(ifAheadOf: now, calendar: calendar) { changed = true }
+        return changed
+    }
+
     // MARK: Watches
 
     @discardableResult
@@ -247,7 +294,11 @@ public struct LaterBook: Codable, Sendable, Equatable {
         return true
     }
 
-    public mutating func remove(watch id: Watch.ID) { watches.removeAll { $0.id == id } }
+    /// It is over: what it said meanwhile goes, and how it ended is recorded after this, unless the user stopped it.
+    public mutating func remove(watch id: Watch.ID) {
+        watches.removeAll { $0.id == id }
+        forget(id)
+    }
 
     // MARK: Records
 
@@ -255,6 +306,17 @@ public struct LaterBook: Codable, Sendable, Equatable {
         records.insert(record, at: 0)
         if records.count > Self.maxRecords { records.removeLast(records.count - Self.maxRecords) }
     }
+
+    /// What was started is over. How it went is kept, unless its schedule was deleted while it ran.
+    public mutating func ended(_ text: String, at now: Date) {
+        guard let started else { return }
+        self.started = nil
+        record(LaterRecord(about: started.about, title: started.title, text: text, at: now))
+    }
+
+    public mutating func clearRecords() { records = [] }
+
+    private mutating func forget(_ id: UUID) { records.removeAll { $0.about == id } }
 }
 
 /// Keeps the book in a file only the user can read.

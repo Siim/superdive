@@ -208,7 +208,8 @@ public struct WatchPace: Sendable, Equatable {
 
     /// `news`: new words showed up.
     public func mayAsk(now: Date, news: Bool) -> Bool {
-        guard let lastAsk else { return true }
+        // One in the future was before the clock was set back.
+        guard let lastAsk, lastAsk <= now else { return true }
         let gap = news ? min(3 * pow(1.4, Double(newsRefusals)), 30) : min(5 * pow(2, Double(otherRefusals)), 120)
         return now.timeIntervalSince(lastAsk) >= gap
     }

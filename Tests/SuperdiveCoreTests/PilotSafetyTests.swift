@@ -2189,7 +2189,7 @@ private let finder = AppInfo(name: "Finder", bundleID: "com.apple.finder", pid: 
 
     @Test func everythingAskedForByAnAgentOrAScheduleNeedsAClick() async {
         for (origin, hand) in [(RequestOrigin.typed, ReviewHand?.none), (.pushToTalk, nil), (.openMic, nil), (.cli, nil),
-                               (.agent, .askedForYou), (.later, .askedForYou)] {
+                               (.agent, .askedForYou), (.later, .askedForYou), (.laterOverheard, .askedForYou)] {
             let rig = PilotRig(reflexes: readyReflexes(), plans: [Plan(steps: [post])])
             _ = await rig.run("post the update and stop", origin: origin)
             #expect(rig.guardian.reviewHands.get() == [hand], "\(origin)")

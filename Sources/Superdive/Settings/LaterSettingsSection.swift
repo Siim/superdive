@@ -54,6 +54,10 @@ struct LaterSettingsSection: View {
                     }
                 }
             }
+            if !later.book.records.isEmpty {
+                Button("Clear results") { later.forgetResults() }
+                    .help("Deletes what is kept about how the last ones went")
+            }
         } header: {
             Text("Later")
         } footer: {

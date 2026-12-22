@@ -185,6 +185,83 @@ private struct Rig {
         #expect(await Rig().run(minutes: 10) { _ in Scene() } locked: { (60..<3600).contains($0) } answer: { _ in (0.1, 0) }.end == .expired)
     }
 
+    /// The time ran out behind a lid that was closed, and Wi-Fi takes a moment after it opens: it tries again.
+    @Test func theLastLookWaitsForTheNetwork() async {
+        let rig = Rig()
+        #expect(await rig.run(minutes: 10) { time in Scene(cells: time >= 300 ? [1, 2, 3] : []) } locked: { (60..<3600).contains($0) } answer: { time in
+            if (3600..<3615).contains(time) { throw SuperdiveError.timeout("Jev") }
+            return (time >= 300 ? 0.9 : 0.1, 0)
+        }.end == .happened(already: false))
+        #expect(rig.clock.elapsed < 3660)
+        // A picture that fails right after waking is no answer either.
+        #expect(await Rig().run(minutes: 10) { time in
+            if (3600..<3612).contains(time) { throw WatchBlind.failed }
+            return Scene(cells: time >= 300 ? [1, 2, 3] : [])
+        } locked: { (60..<3600).contains($0) } answer: { time in (time >= 300 ? 0.9 : 0.1, 0) }.end == .happened(already: false))
+    }
+
+    /// It never comes back: the watch ends soon, and says that it couldn't look rather than that nothing happened.
+    @Test func aLastLookThatFailsIsNotANo() async {
+        let locked: @Sendable (TimeInterval) -> Bool = { (60..<3600).contains($0) }
+        let offline = Rig()
+        #expect(await offline.run(minutes: 10) { _ in Scene() } locked: { locked($0) } answer: { time in
+            if time >= 3600 { throw SuperdiveError.timeout("Jev") }
+            return (0.1, 0)
+        }.end == .unseen)
+        #expect(offline.clock.elapsed < 3600 + 120)
+        for blind in [WatchBlind.failed, .minimized] {
+            let rig = Rig()
+            #expect(await rig.run(minutes: 10) { time in
+                if time >= 3600 { throw blind }
+                return Scene()
+            } locked: { locked($0) } answer: { _ in (0.1, 0) }.end == .unseen, "\(blind)")
+            #expect(rig.clock.elapsed < 3600 + 60)
+        }
+        // Without a lock too: the service was gone, or the window minimized, as the time ran out.
+        #expect(await Rig().run(minutes: 10) { time in Scene(cells: time >= 60 ? [1, 2, 3] : [], text: time >= 60 ? ["Almost"] : []) } answer: { time in
+            if time >= 30 { throw SuperdiveError.timeout("Jev") }
+            return (0.1, 0)
+        }.end == .unseen)
+        #expect(await Rig().run(minutes: 10) { time in
+            if time >= 300 { throw WatchBlind.minimized }
+            return Scene()
+        } answer: { _ in (0.1, 0) }.end == .unseen)
+    }
+
+    /// Superdive was closed until the time was up: it looks once before it says anything.
+    @Test func aWatchWhoseTimeIsUpAtTheStartLooksOnce() async {
+        let done = Rig()
+        #expect(await done.run(minutes: -5) { _ in Scene() } answer: { _ in (0.9, 0) }.end == .happened(already: true))
+        let not = Rig()
+        #expect(await not.run(minutes: -5) { _ in Scene() } answer: { _ in (0.1, 0) }.end == .expired)
+        #expect(not.asks.get().count == 1)
+    }
+
+    /// A model that can't make up its mind doesn't keep a watch going whose time is up.
+    @Test func theLastLooksEnd() async {
+        let rig = Rig(), count = Locked(0)
+        let run = await rig.run(minutes: -5) { _ in Scene() } answer: { _ in count.mutate { $0 += 1; return $0 % 2 == 0 ? (0.1, 0.9) : (0.9, 0.1) } }
+        #expect(run.end == .unseen && rig.asks.get().count <= WatchLoop.lastLooks)
+    }
+
+    @Test func anAppMadeSensitiveEndsItAndAsksNothingMore() async {
+        let rig = Rig()
+        let run = await rig.run { time in
+            if time > 30 { throw WatchBlind.appSensitive }
+            return Scene(cells: [Int(time) % 40])
+        } answer: { _ in (0.1, 0) }
+        #expect(run.end == .appSensitive)
+        #expect(rig.asks.get().allSatisfy { $0 <= 30 })
+    }
+
+    /// Set back five hours, the clock doesn't keep a change from being asked about for five hours.
+    @Test func aClockSetBackDoesNotHoldQuestionsUp() {
+        var pace = WatchPace()
+        pace.asked(now: LaterFixture.now)
+        #expect(!pace.mayAsk(now: LaterFixture.now + 1, news: true))
+        #expect(pace.mayAsk(now: LaterFixture.now - 5 * 3600, news: true))
+    }
+
     /// No network for ten minutes: it says so once, keeps trying, and doesn't miss what happened.
     @Test func aServiceThatDoesNotAnswerIsToldOnce() async {
         let rig = Rig()
@@ -259,9 +336,11 @@ private final class FakeFolder: DownloadsListing, Sendable {
         DownloadedFile(name: name, size: size, changed: LaterFixture.now - age)
     }
 
-    private func run(all: Bool = false, _ list: @escaping @Sendable (TimeInterval) throws -> [DownloadedFile]) async -> (end: WatchEnd, file: String?)? {
+    /// `ago`: the watch began so many seconds ago, and goes on now after Superdive was closed.
+    private func run(all: Bool = false, since ago: TimeInterval? = nil, _ list: @escaping @Sendable (TimeInterval) throws -> [DownloadedFile]) async -> (end: WatchEnd, file: String?)? {
         let clock = WatchClock()
-        return await DownloadsLoop(until: LaterFixture.now + 7200, folder: FakeFolder(clock, list), waitsForAll: all, now: clock.now, sleep: clock.sleep).run()
+        return await DownloadsLoop(until: LaterFixture.now + 7200 - (ago ?? 0), folder: FakeFolder(clock, list), waitsForAll: all, now: clock.now, sleep: clock.sleep)
+            .run(since: ago.map { LaterFixture.now - $0 })
     }
 
     /// The name each browser gives an unfinished file.
@@ -281,6 +360,30 @@ private final class FakeFolder: DownloadsListing, Sendable {
     @Test func oneThatJustFinishedIsSaidAtOnce() async {
         let end = await run { _ in [Self.file("old.pdf"), Self.file("film.mp4", age: 20)] }
         #expect(end?.end == .happened(already: true) && end?.file == "film.mp4")
+    }
+
+    /// It finished while Superdive was closed, long before it opened again: that is the one the user waits for.
+    @Test func oneThatFinishedWhileSuperdiveWasClosedIsFound() async {
+        let end = await run(since: 600) { _ in [Self.file("old.pdf"), Self.file("film.mp4", age: 540)] }
+        #expect(end?.end == .happened(already: false) && end?.file == "film.mp4")
+        // Another one is still coming in: this one is done all the same, unless all of them are waited for.
+        let both: @Sendable (TimeInterval) -> [DownloadedFile] = { time in
+            [Self.file("film.mp4", age: 540), time < 60 ? Self.file("b.zip.crdownload", age: 0) : Self.file("b.zip", age: -60)]
+        }
+        #expect(await run(since: 600, both)?.file == "film.mp4")
+        #expect(await run(all: true, since: 600, both)?.file == "b.zip")
+        // The time ran out meanwhile: what came after that isn't it, and what came before still is.
+        #expect(await run(since: 90_000) { _ in [Self.file("film.mp4", age: 540)] }?.end == .expired)
+        #expect(await run(since: 90_000) { _ in [Self.file("film.mp4", age: 85_000)] }?.file == "film.mp4")
+        #expect(await run(since: 600) { _ in [Self.file("old.pdf"), Self.file("film.mp4", age: 660)] }?.end == .expired, "there before the user asked")
+    }
+
+    /// macOS took the folder away while it was watched: nobody knows.
+    @Test func aFolderThatCannotBeSeenAtTheEndIsSaid() async {
+        #expect(await run { time in
+            if time > 60 { throw WatchBlind.notAllowed }
+            return [Self.file("film.mp4.crdownload")]
+        }?.end == .unseen)
     }
 
     @Test func aCancelledDownloadIsNotAFinishedOne() async {

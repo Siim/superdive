@@ -298,26 +298,34 @@ public enum RequestOrigin: String, Sendable, Equatable {
     case agent
     /// The user's own words from before, run by a schedule or a watch.
     case later
+    /// Such a task with words of the open mic's in it (a correction, a follow-up): still the user's own, with their apps
+    /// and what came before, but some of its words may be overheard.
+    case laterOverheard
 
     /// True when the user directly initiated and supplied the request words (typed, push-to-talk, or CLI).
     public var isTrusted: Bool {
         switch self {
         case .typed, .pushToTalk, .cli, .later: true
-        case .openMic, .agent: false
+        case .openMic, .agent, .laterOverheard: false
         }
     }
 
+    /// A schedule's or a watch's task, whatever was said to it since.
+    public var isLater: Bool { self == .later || self == .laterOverheard }
+
     /// True when nobody may be watching, or when the words aren't the user's: what sends, deletes, pays or posts waits
     /// for the user even with Settings › Never ask.
-    public var alwaysAsks: Bool { self == .agent || self == .later }
+    public var alwaysAsks: Bool { self == .agent || isLater }
 
     /// Provenance of a task combined with a correction or continuation: if either part came from the open mic, the
     /// combined text may hold overheard audio and stays untrusted.
     public func combined(with other: RequestOrigin) -> RequestOrigin {
         if self == .agent || other == .agent { return .agent }
-        // What was overheard joins a schedule's task: untrusted, and still asking first, as an agent's words are.
-        if self == .later || other == .later { return isTrusted && other.isTrusted ? .later : .agent }
-        return isTrusted && other.isTrusted ? self : .openMic
+        let isTrusted = isTrusted && other.isTrusted
+        // What was overheard joins a schedule's task: untrusted, and still asking first. Never an agent's, which would
+        // take the user's apps, memory and earlier tasks away from it.
+        if isLater || other.isLater { return isTrusted ? .later : .laterOverheard }
+        return isTrusted ? self : .openMic
     }
 }
 

@@ -8,11 +8,14 @@ import struct SuperdiveCore.DownloadedFile
 import protocol SuperdiveCore.DownloadsListing
 import enum SuperdiveCore.DiagnosticVoiceGateResult
 import struct SuperdiveCore.LaterBook
+import class SuperdiveCore.HiddenApps
 import enum SuperdiveCore.LaterHold
 import class SuperdiveCore.LaterStore
 import struct SuperdiveCore.LumaGrid
 import enum SuperdiveCore.Outcome
+import class SuperdiveCore.MemoryStore
 import enum SuperdiveCore.PilotEvent
+import enum SuperdiveCore.PilotState
 import enum SuperdiveCore.RequestOrigin
 import struct SuperdiveCore.Schedule
 import struct SuperdiveCore.Step
@@ -29,8 +32,15 @@ private let calendar: Calendar = {
 }()
 private let start = calendar.date(from: DateComponents(year: 2026, month: 12, day: 22, hour: 14, minute: 0, second: 20))!
 
-private final class NoFolder: DownloadsListing {
-    func files() async throws -> [DownloadedFile] { throw WatchBlind.notAllowed }
+/// The Downloads folder; nil: macOS keeps it closed.
+private final class Folder: DownloadsListing {
+    let list = Mutex<[DownloadedFile]?>(nil)
+    let looks = Mutex(0)
+    func files() async throws -> [DownloadedFile] {
+        looks.withLock { $0 += 1 }
+        guard let files = list.withLock({ $0 }) else { throw WatchBlind.notAllowed }
+        return files
+    }
 }
 
 /// The Mac and the session as the center sees them, with time that moves only when told.
@@ -43,6 +53,13 @@ private final class LaterRig {
     var tasks = 0
     var submitted: [String] = []
     var told: [String] = []
+    /// What went to the voice.
+    var said: [String] = []
+    let isLocked = Mutex(false)
+    let folder = Folder()
+    let blind = Blind()
+
+    final class Blind: Sendable { let value = Mutex<WatchBlind?>(nil) }
     var posted: [(title: String, text: String)] = []
     var takesNotifications = true
     var rings: [Date?] = []
@@ -62,7 +79,7 @@ private final class LaterRig {
     }
 
     func makeCenter() -> LaterCenter {
-        var ports = LaterPorts(eyes: { _ in BusyWindow() }, ask: { [answers = Answers(self)] _, _ in answers.next() }, downloads: NoFolder())
+        var ports = LaterPorts(eyes: { [blind] _ in BusyWindow { blind.value.withLock { $0 } } }, ask: { [answers = Answers(self)] _, _ in answers.next() }, downloads: folder)
         ports.now = { [clock = ClockBox(self)] in clock.now }
         ports.calendar = { calendar }
         ports.twelveHours = false
@@ -76,6 +93,8 @@ private final class LaterRig {
         ports.hasTask = { [self] in hasTask }
         ports.tasksStarted = { [self] in tasks }
         ports.tell = { [self] in told.append($0) }
+        ports.say = { [self] in said.append($0) }
+        ports.isLocked = { [weak self] in self?.isLocked.withLock { $0 } ?? false }
         ports.post = { [self] title, text, _ in
             if takesNotifications { posted.append((title, text)) }
             return takesNotifications
@@ -95,7 +114,7 @@ private final class LaterRig {
         // Nothing moves by itself: the tests tick. A watch's short waits go by at once.
         ports.sleep = { duration in
             try Task.checkCancellation()
-            if [.milliseconds(500), .milliseconds(1500), .milliseconds(1600)].contains(duration) { return try await Task.sleep(for: .milliseconds(2)) }
+            if [.milliseconds(500), .milliseconds(1500), .milliseconds(1600), .seconds(2)].contains(duration) { return try await Task.sleep(for: .milliseconds(2)) }
             try await Task.sleep(for: .seconds(600))
         }
         return LaterCenter(ports: ports, store: LaterStore(fileURL: file))
@@ -161,7 +180,11 @@ private final class LaterRig {
 /// A window that shows something new in another place at every look.
 private final class BusyWindow: WatchEyes {
     private let looks = Mutex(0)
+    /// Why it can't be seen from now on.
+    let blind: @Sendable () -> WatchBlind?
+    init(blind: @escaping @Sendable () -> WatchBlind?) { self.blind = blind }
     func glance() async throws -> LumaGrid {
+        if let blind = blind() { throw blind }
         var grid = LumaGrid(repeating: 40)
         grid.cells[looks.withLock { $0 += 1; return $0 } % grid.cells.count] = 200
         return grid
@@ -194,7 +217,7 @@ private final class BusyWindow: WatchEyes {
         #expect(rig.center.banner == nil && rig.displayOn, "the login offer keeps out of a running task's way")
         rig.finish(.done("Sent to Anna."))
         #expect(!rig.displayOn && rig.posted.isEmpty, "the user is there and sees the HUD")
-        #expect(rig.center.book.records.first?.text == "Sent to Anna.")
+        #expect(rig.center.book.records.first?.text == "Done.")
         #expect(rig.rings.last == calendar.date(from: DateComponents(year: 2027, month: 1, day: 1, hour: 16)))
         await rig.pass(60)
         #expect(rig.submitted.count == 1, "once per due time")
@@ -242,6 +265,242 @@ private final class BusyWindow: WatchEyes {
         rig.center.tick()
         #expect(await rig.ask("skip it") == "")
         #expect(rig.center.banner?.kind != .countdown && rig.submitted.isEmpty)
+    }
+
+    /// Whatever stops a task skips what is about to start, and so does a no. Anything more than that is a request.
+    @Test func whatSkipsAndWhatDoesNot() {
+        for no in ["Stop.", "stop", "Cancel", "Wait!", "wait a second", "Superdive, stop", "Hey Superdive, cancel that", "No.", "no no", "No, stop.", "No, skip it",
+                   "Skip.", "skip this one, please", "Not now", "not now, thanks", "no thank you", "Don’t.", "don't start it", "Superdive, no", "never mind", "pause", "abort",
+                   "Peata", "peata see", "Tühista.", "oota", "oota hetk", "Ei.", "ei aitäh", "ei praegu", "Mitte praegu", "jäta vahele", "jäta see vahele, palun", "ära tee",
+                   "ära alusta", "ei, jäta vahele", "lõpeta", "katkesta", "Superdive, oota", "ei ole vaja"] {
+            #expect(LaterCenter.answer(no) == false, "\(no)")
+        }
+        for yes in ["start now", "Do it now.", "go", "Superdive, start now", "alusta kohe"] { #expect(LaterCenter.answer(yes) == true, "\(yes)") }
+        for other in ["", "no, open Mail", "no problem", "stop the music", "stop watching", "stop all schedules", "cancel the meeting", "cancel the Friday report", "wait for the page to load",
+                      "wait until it's done, then close it", "skip to the next song", "skip the intro", "skip this song", "next", "not that one", "don't forget the milk", "don't send it to Anna",
+                      "now", "praegu", "go to apple.com", "go ahead and open Mail", "continue", "start the timer", "leave it open", "pause the video", "hold the shift key",
+                      "ei tea", "ei, ava Mail", "peata muusika", "oota kuni leht on laetud", "tühista koosolek", "jäta see meelde", "jäta meelde, et mu koer on Pontu",
+                      "ära kustuta seda", "lõpeta jälgimine", "yes", "open Notes", "no one called", "what's scheduled", "not bad"] {
+            #expect(LaterCenter.answer(other) == nil, "\(other)")
+        }
+    }
+
+    /// Said or typed, it is skipped, and it says so: on the HUD, and aloud where replies are.
+    @Test(arguments: ["Stop.", "cancel", "wait", "no", "not now", "skip", "peata", "tühista", "oota", "ei", "mitte praegu", "jäta vahele"])
+    func anAnswerSkipsAndSaysSo(word: String) async {
+        let rig = LaterRig()
+        await rig.launch()
+        _ = await rig.ask("every weekday at 9 open Calendar")
+        rig.set(Self.at(23, 9))
+        rig.center.tick()
+        #expect(rig.center.isAboutToStart)
+        #expect(await rig.ask(word) == "")
+        #expect(rig.told == ["Skipped. Next: tomorrow at 09:00."] && rig.said == rig.told)
+        await rig.pass(30)
+        #expect(rig.submitted.isEmpty && !rig.center.isAboutToStart)
+        #expect(await rig.ask(word) == nil, "nothing is about to start any more")
+    }
+
+    /// While the user types, the countdown waits, and is still what "no" is about.
+    @Test func anAnswerTypedWhileItWaitsSkipsToo() async {
+        let rig = LaterRig()
+        await rig.launch()
+        _ = await rig.ask("every weekday at 9 open Calendar")
+        rig.set(Self.at(23, 9))
+        await rig.pass(4)
+        rig.hold = .typing
+        await rig.pass(2)
+        #expect(rig.center.banner?.kind == .waiting)
+        #expect(await rig.ask("cancel") == "")
+        rig.hold = nil
+        await rig.pass(30)
+        #expect(rig.submitted.isEmpty && rig.told.count == 1)
+    }
+
+    /// The countdown is over and the due time is being written down: "stop" still comes in time.
+    @Test func skippedJustAsItStartsItDoesNotStart() async {
+        let folder = FileManager.default.temporaryDirectory.appending(path: "superdive-later-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let rig = LaterRig(file: folder.appending(path: "later.json"))
+        await rig.launch()
+        _ = await rig.ask("every weekday at 9 open Calendar")
+        rig.set(Self.at(23, 9))
+        rig.center.tick()
+        rig.center.startNow()
+        #expect(rig.center.banner?.kind != .countdown && rig.center.isAboutToStart && rig.center.escapeSkips)
+        let answer = rig.center.take("stop", origin: .openMic, taskRunning: false)
+        #expect(await answer?() == "")
+        #expect(rig.center.skip() == nil, "once")
+        #expect(await rig.until { !rig.center.isAboutToStart })
+        await rig.pass(30)
+        #expect(rig.submitted.isEmpty && !rig.displayOn && rig.told == ["Skipped. Next: tomorrow at 09:00."])
+        // Not "closed in the middle of it" after a restart either.
+        await rig.relaunch()
+        #expect(rig.posted.isEmpty && rig.center.book.records.map(\.text) == rig.told)
+    }
+
+    /// The user's own request came in while the due time was being written down: the schedule waits for it, and never
+    /// becomes a correction of it.
+    @Test(arguments: ["every weekday at 9 open Calendar", "tomorrow at 9 open Calendar"])
+    func aTaskThatCameFirstIsWaitedFor(asked: String) async {
+        let rig = LaterRig()
+        await rig.launch()
+        _ = await rig.ask(asked)
+        rig.set(Self.at(23, 9))
+        rig.center.tick()
+        rig.center.startNow()
+        rig.hasTask = true
+        #expect(await rig.until { !rig.center.isAboutToStart })
+        await rig.pass(60)
+        #expect(rig.submitted.isEmpty && !rig.displayOn && rig.center.book.started == nil)
+        rig.hasTask = false
+        await rig.pass(3)
+        #expect(rig.center.banner?.kind == .countdown, "it counts down again, in sight")
+        await rig.pass(10)
+        #expect(await rig.until { rig.submitted == ["open Calendar"] })
+        rig.finish(.done(nil))
+        await rig.pass(30)
+        #expect(rig.submitted.count == 1)
+    }
+
+    // MARK: Waiting for the user
+
+    /// The display stays on while it works, and goes off, and the Mac locks, while only the user can go on.
+    @Test func waitingForTheUserDoesNotKeepTheDisplayOn() async {
+        let rig = LaterRig()
+        await rig.launch()
+        _ = await rig.ask("in 20 minutes send the report")
+        rig.set(start + 1200)
+        await rig.pass(11)
+        #expect(await rig.until { rig.displayOn })
+        for state in [PilotState.routing, .planning, .acting, .waiting] {
+            rig.center.apply(.state(state))
+            #expect(rig.displayOn, "\(state)")
+        }
+        rig.center.apply(.confirm(Step(kind: .click, target: "Send", risky: true)))
+        rig.center.apply(.state(.confirming))
+        #expect(!rig.displayOn)
+        await rig.pass(600)
+        #expect(!rig.displayOn)
+        rig.center.apply(.state(.acting))
+        #expect(rig.displayOn)
+        rig.center.apply(.state(.paused))
+        #expect(!rig.displayOn, "paused, it waits for the user too")
+        rig.center.apply(.state(.planning))
+        #expect(rig.displayOn)
+        rig.finish(.done(nil))
+        rig.center.apply(.state(.acting))
+        #expect(!rig.displayOn, "a task of the user's own is no reason")
+    }
+
+    /// Any card: a risky step, a hidden app, an app that has to come to the front. Once each, also for a user who left with
+    /// the card already up.
+    @Test func aUserWhoIsAwayIsToldOfEachCardOnce() async {
+        let rig = LaterRig()
+        await rig.launch()
+        _ = await rig.ask("in 20 minutes open Signal")
+        rig.set(start + 1200)
+        await rig.pass(11)
+        #expect(await rig.until { rig.displayOn })
+        rig.isAway = true
+        // No `.confirm` comes with it, and the session says it a second time.
+        rig.center.apply(.note("Signal is hidden from Superdive"))
+        rig.center.apply(.state(.confirming))
+        rig.center.apply(.state(.confirming))
+        await rig.pass(60)
+        #expect(rig.posted.map(\.text) == ["Waits for your OK."], "and not which app, which is hidden")
+        rig.center.apply(.state(.acting))
+        rig.center.apply(.confirm(Step(kind: .click, target: "Send", risky: true)))
+        rig.center.apply(.state(.confirming))
+        await rig.pass(60)
+        #expect(rig.posted.count == 2 && rig.posted.last?.text.hasPrefix("Waits for your OK: ") == true)
+        rig.center.apply(.confirmWithdrawn)
+        rig.center.apply(.state(.acting))
+        // The user is there as the next one comes up, looks elsewhere (the task pauses), and leaves.
+        rig.isAway = false
+        rig.center.apply(.state(.confirming))
+        rig.center.apply(.state(.paused))
+        await rig.pass(5)
+        #expect(rig.posted.count == 2)
+        rig.isAway = true
+        await rig.pass(60)
+        #expect(rig.posted.count == 3)
+        rig.finish(.stopped("Stopped."))
+        await rig.pass(60)
+        #expect(rig.posted.count == 4, "how it ended")
+    }
+
+    // MARK: What is kept
+
+    private func temporary() -> (folder: URL, file: URL) {
+        let folder = FileManager.default.temporaryDirectory.appending(path: "superdive-later-\(UUID().uuidString)")
+        return (folder, folder.appending(path: "later.json"))
+    }
+
+    private func text(of file: URL) -> String { (try? String(contentsOf: file, encoding: .utf8)) ?? "" }
+
+    /// What was on the calendar is told, to a user who is away in a notification, and is never in the file.
+    @Test func whatItReadOutIsNotKept() async {
+        let (folder, file) = temporary()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let rig = LaterRig(file: file)
+        await rig.launch()
+        _ = await rig.ask("every weekday at 9 tell me what's on my calendar today")
+        rig.set(Self.at(23, 9))
+        await rig.pass(11)
+        #expect(await rig.until { rig.submitted.count == 1 })
+        rig.isAway = true
+        rig.finish(.done("One thing today: Oncology at 9:00."))
+        #expect(await rig.until { rig.posted.last?.text == "One thing today: Oncology at 9:00." })
+        #expect(await rig.until { text(of: file).contains("Done.") })
+        #expect(!text(of: file).contains("Oncology"))
+        // Deleted, nothing about it is left.
+        rig.center.remove(rig.center.book.schedules[0])
+        #expect(await rig.until { !text(of: file).contains("calendar") })
+        #expect(rig.center.book.records.isEmpty)
+    }
+
+    @Test func aScheduleDeletedWhileItRunsLeavesNothing() async {
+        let rig = LaterRig()
+        await rig.launch()
+        for delete in [true, false] {
+            _ = await rig.ask("every weekday at 9 open Calendar")
+            rig.set(rig.center.book.nextDue(now: rig.now, calendar: calendar) ?? rig.now)
+            let before = rig.submitted.count
+            await rig.pass(11)
+            #expect(await rig.until { rig.submitted.count == before + 1 })
+            if delete { rig.center.remove(rig.center.book.schedules[0]) } else { #expect(await rig.ask("cancel the calendar schedule") != nil) }
+            rig.finish(.failed("Couldn't open Calendar."))
+            #expect(rig.center.book.records.isEmpty && rig.center.book.schedules.isEmpty)
+        }
+    }
+
+    @Test func resultsCanBeForgotten() async {
+        let rig = LaterRig()
+        await rig.launch()
+        _ = await rig.ask("in 20 minutes check the build")
+        rig.set(start + 1200)
+        await rig.pass(11)
+        #expect(await rig.until { rig.submitted.count == 1 })
+        rig.finish(.failed("Couldn't find the build."))
+        #expect(rig.center.book.records.map(\.text) == ["Couldn't find the build."])
+        rig.center.forgetResults()
+        #expect(rig.center.book.records.isEmpty)
+    }
+
+    /// Set back five hours: the next time isn't put off again at every look.
+    @Test func aClockSetBackDoesNotHoldAnIntervalUp() async {
+        let rig = LaterRig()
+        rig.set(start + 5 * 3600)
+        await rig.launch()
+        _ = await rig.ask("every 30 minutes check the build")
+        rig.set(start)
+        rig.center.tick()
+        #expect(rig.rings.last == start + 1800)
+        rig.set(start + 1800)
+        rig.center.tick()
+        await rig.pass(11)
+        #expect(await rig.until { rig.submitted == ["check the build"] })
     }
 
     @Test func itWaitsForTypingAndForALockedMac() async {
@@ -411,6 +670,80 @@ private final class BusyWindow: WatchEyes {
         #expect(rig.center.book.watches.isEmpty)
     }
 
+    private static func file(_ name: String, at date: Date) -> DownloadedFile { DownloadedFile(name: name, size: 100, changed: date) }
+
+    /// The file's name is shown. What is said may go to the voice service, and what is kept is in a file: neither has it.
+    @Test func theNameOfADownloadIsOnlyShown() async {
+        for estonian in [false, true] {
+            for takesNotifications in [true, false] {
+                let (folder, file) = temporary()
+                defer { try? FileManager.default.removeItem(at: folder) }
+                let rig = LaterRig(file: file)
+                rig.front = AppInfo(name: "Safari", bundleID: "com.apple.Safari", pid: 8)
+                rig.takesNotifications = takesNotifications
+                rig.folder.list.withLock { $0 = [Self.file("Offer Jane Doe.pdf.crdownload", at: start)] }
+                await rig.launch()
+                #expect(await rig.ask(estonian ? "ütle, kui allalaadimine lõppeb" : "tell me when the download finishes") != nil)
+                #expect(await rig.until { rig.folder.looks.withLock { $0 } > 2 }, "seen while it wasn't done")
+                rig.folder.list.withLock { $0 = [Self.file("Offer Jane Doe.pdf", at: start)] }
+                #expect(await rig.until { !rig.said.isEmpty })
+                #expect((rig.posted.map(\.text) + rig.told).contains { $0.contains("Offer Jane Doe.pdf") })
+                #expect(rig.said == [estonian ? "Allalaadimine lõppes." : "The download has finished."])
+                #expect(await rig.until { text(of: file).contains(rig.said[0]) })
+                #expect(!text(of: file).contains("Jane Doe"))
+            }
+        }
+    }
+
+    /// Made sensitive or hidden while it is watched, the app is let go of. A hidden one isn't named, on screen or in the file.
+    @Test func anAppTakenAwayFromAWatchEndsIt() async {
+        for (blind, title, text) in [(WatchBlind.appSensitive, "Xcode", "Stopped watching Xcode: it is on the list of sensitive apps now."),
+                                     (.appHidden, "Superdive", "Stopped watching: that app is hidden from Superdive now.")] {
+            let rig = LaterRig()
+            await rig.launch()
+            _ = await rig.ask("tell me when the export finishes")
+            rig.blind.value.withLock { $0 = blind }
+            #expect(await rig.until { rig.posted.count == 1 })
+            #expect(rig.posted[0] == (title, text) && rig.center.book.watches.isEmpty)
+            #expect(rig.center.book.records.map(\.title) == [title])
+        }
+    }
+
+    /// Nothing is said aloud to a locked Mac: whoever is near it needn't be the user.
+    @Test func aLockedMacIsNotSpokenTo() async {
+        let rig = LaterRig()
+        rig.front = AppInfo(name: "Safari", bundleID: "com.apple.Safari", pid: 8)
+        rig.folder.list.withLock { $0 = [Self.file("film.mp4.crdownload", at: start)] }
+        await rig.launch()
+        _ = await rig.ask("tell me when the download finishes")
+        #expect(await rig.until { rig.folder.looks.withLock { $0 } > 2 })
+        rig.isLocked.withLock { $0 = true }
+        rig.folder.list.withLock { $0 = [Self.file("film.mp4", at: start)] }
+        #expect(await rig.until { rig.posted.count == 1 })
+        try? await Task.sleep(for: .milliseconds(20))
+        #expect(rig.said.isEmpty)
+    }
+
+    /// Superdive was closed as the download finished: opened again, it says so, and does what was to follow.
+    @Test func aDownloadThatFinishedWhileClosedIsTold() async {
+        let (folder, file) = temporary()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let rig = LaterRig(file: file)
+        rig.front = AppInfo(name: "Safari", bundleID: "com.apple.Safari", pid: 8)
+        rig.folder.list.withLock { $0 = [Self.file("old.pdf", at: start - 86400), Self.file("film.mp4.crdownload", at: start)] }
+        await rig.launch()
+        #expect(await rig.ask("when the download finishes, open it")?.hasPrefix("Watching Downloads") == true)
+        #expect(await rig.until { text(of: file).contains("the download finishes") })
+        rig.center.shutdown()
+        rig.folder.list.withLock { $0 = [Self.file("old.pdf", at: start - 86400), Self.file("film.mp4", at: start + 60)] }
+        rig.set(start + 660)
+        await rig.relaunch()
+        #expect(await rig.until { rig.posted.count == 1 })
+        #expect(rig.posted.first?.text == "film.mp4 has finished downloading. Next: open it.")
+        await rig.pass(12)
+        #expect(await rig.until { rig.submitted == ["The download has finished. Now open it"] })
+    }
+
     @Test func aWatchGoesOnAfterARestart() async {
         let folder = FileManager.default.temporaryDirectory.appending(path: "superdive-later-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: folder) }
@@ -458,6 +791,56 @@ private final class BusyWindow: WatchEyes {
         controller.runSpoken(.continueLast("and in 20 minutes check the build"), origin: .openMic)
         #expect(await rig.until { rig.center.book.schedules.count == 2 })
         #expect(!controller.hasTask)
+    }
+
+    /// A schedule counts down in a session with nothing running. `memory`: not the user's own.
+    private func counting() async throws -> (controller: LiveSessionController, settings: SettingsStore, rig: LaterRig, cleanup: () -> Void) {
+        let suite = "superdive.tests.later.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        let memory = FileManager.default.temporaryDirectory.appending(path: "superdive-later-memory-\(UUID().uuidString).json")
+        let settings = SettingsStore(defaults: defaults, memoryStore: MemoryStore(fileURL: memory))
+        let controller = LiveSessionController(settings: settings, keys: KeyStore(secrets: Secrets(), environment: [:], devFiles: []),
+                                               warmUpServices: { _ in }, diagnostics: nil, hiddenApps: HiddenApps(), forgetSavedSteps: { _ in })
+        let rig = LaterRig()
+        await rig.launch()
+        controller.later = rig.center
+        _ = await rig.ask("in 20 minutes check the build")
+        rig.set(start + 1200)
+        rig.center.tick()
+        #expect(controller.scheduleStarts)
+        return (controller, settings, rig, { defaults.removePersistentDomain(forName: suite) })
+    }
+
+    /// Typed, said, by the Stop button, Escape twice or the phone: with nothing running yet, it is for the countdown.
+    @Test func stopInAnyFormSkipsWhatCountsDown() async throws {
+        let ways: [(String, @MainActor (LiveSessionController) -> Void)] = [
+            ("typed", { $0.submit("stop") }), ("said", { $0.skipSchedule() }), ("button", { $0.stop() }),
+            ("a word that only a countdown takes", { $0.submit("not now") }), ("said to push to talk", { $0.runSpoken(.newTask("Cancel."), origin: .pushToTalk) }),
+        ]
+        for (name, stop) in ways {
+            let (controller, _, rig, cleanup) = try await counting()
+            defer { cleanup() }
+            stop(controller)
+            #expect(await rig.until { rig.told == ["Skipped."] }, "\(name)")
+            #expect(!controller.scheduleStarts && !controller.hasTask, "\(name)")
+            await rig.pass(30)
+            #expect(rig.submitted.isEmpty, "\(name)")
+        }
+    }
+
+    /// What is kept about how schedules went goes with everything else that is forgotten.
+    @Test func forgettingTakesTheResultsAlong() async throws {
+        for hides in [false, true] {
+            let (controller, settings, rig, cleanup) = try await counting()
+            defer { cleanup() }
+            controller.stop()
+            #expect(rig.center.book.records.count == 1)
+            if hides { controller.submit("Hide Calculator from Superdive") } else { await settings.resetMemory() }
+            #expect(rig.center.book.records.isEmpty, "hides: \(hides)")
+        }
+        // "Forget everything", said or typed, clears the saved steps in the user's own file: here only read in the source.
+        let session = try AppSource("Sources/Superdive/Session/LiveSessionController.swift")
+        #expect(session.body(of: "if memoryCommand == .reset")?.contains("later?.forgetResults()") == true)
     }
 
     /// The countdown shows with no session open, over the orb too, and one Escape skips it.

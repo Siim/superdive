@@ -655,7 +655,11 @@ public actor Pilot {
     public func steer(_ correction: String, origin: RequestOrigin? = nil) -> Bool {
         let trimmed = correction.trimmingCharacters(in: .whitespacesAndNewlines)
         guard current != nil, !paused, !confirming, !trimmed.isEmpty else { return false }
-        if let origin { taskOrigin = taskOrigin.combined(with: origin) }
+        if let origin {
+            taskOrigin = taskOrigin.combined(with: origin)
+            // Words that always ask make the whole run ask: "Never ask" was for the user's own.
+            runOrigin = runOrigin.combined(with: origin)
+        }
         pendingSteers.append(trimmed)
         releaseFocusWaiters()
         if awaitingTurn {

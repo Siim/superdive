@@ -33,12 +33,17 @@ public struct WatchWindowPicker: Sendable {
         guard maySeeScreen() else { return .failure(.noScreenRecording) }
         guard let app = Self.named(in: request.condition, among: await apps()) ?? front else { return .failure(.noWindow(app: nil)) }
         if app.isHiddenApp || hidden.hides(app.bundleID) || hidden.hides(pid: app.pid) { return .failure(.hidden) }
-        if AppClass.isSensitive(app.bundleID, in: sensitiveApps + PilotSettings.builtInSensitiveApps) { return .failure(.sensitive(app: app.name)) }
+        if Self.isSensitive(app, in: sensitiveApps) { return .failure(.sensitive(app: app.name)) }
         let found = await windows(app)
         guard let window = found.first(where: { $0.isMain && !$0.isMinimized }) ?? found.first(where: { !$0.isMinimized }) else {
             return .failure(found.isEmpty ? .noWindow(app: app.name) : .minimized(app: app.name))
         }
         return .success(TargetWindow(app: app, windowID: window.id))
+    }
+
+    /// Whether `app` is on the user's list of sensitive apps, or always one.
+    static func isSensitive(_ app: AppInfo, in sensitiveApps: [String]) -> Bool {
+        AppClass.isSensitive(app.bundleID, in: sensitiveApps + PilotSettings.builtInSensitiveApps)
     }
 
     /// Whether the window from before a restart of Superdive is still there, and still the same app's.
@@ -82,18 +87,24 @@ public final class WindowWatchEyes: WatchEyes {
     private let exists: @Sendable () -> Bool
     /// The user hides the app now. A watch looks for hours, so it is asked at every look.
     private let isHidden: @Sendable () -> Bool
+    /// The app is on the list of sensitive apps now, asked as often for the same reason.
+    private let isSensitive: @Sendable () async -> Bool
     /// Its own, as its cache tells pictures apart by their number in one window.
     private let ocr = AppleVisionOCR()
 
-    public convenience init(target: TargetWindow, settings: ServiceSettings = ServiceSettings()) {
+    /// `sensitiveApps`: the user's list as it is at that moment.
+    public convenience init(target: TargetWindow, settings: ServiceSettings = ServiceSettings(), sensitiveApps: @escaping @Sendable () async -> [String]) {
         self.init(eyes: WindowEyes(target: target, settings: settings), exists: { WatchWindowPicker.isThere(windowID: target.windowID, pid: target.app.pid) },
-                  isHidden: { HiddenApps.shared.hides(target.app.bundleID) || HiddenApps.shared.hides(pid: target.app.pid) })
+                  isHidden: { HiddenApps.shared.hides(target.app.bundleID) || HiddenApps.shared.hides(pid: target.app.pid) },
+                  isSensitive: { WatchWindowPicker.isSensitive(target.app, in: await sensitiveApps()) })
     }
 
-    init(eyes: WindowEyes, exists: @escaping @Sendable () -> Bool, isHidden: @escaping @Sendable () -> Bool = { false }) {
+    init(eyes: WindowEyes, exists: @escaping @Sendable () -> Bool, isHidden: @escaping @Sendable () -> Bool = { false },
+         isSensitive: @escaping @Sendable () async -> Bool = { false }) {
         self.eyes = eyes
         self.exists = exists
         self.isHidden = isHidden
+        self.isSensitive = isSensitive
     }
 
     public func glance() async throws -> LumaGrid {
@@ -118,6 +129,7 @@ public final class WindowWatchEyes: WatchEyes {
 
     private func told<Value>(_ body: () async throws -> Value) async throws -> Value {
         if isHidden() { throw WatchBlind.appHidden }
+        if await isSensitive() { throw WatchBlind.appSensitive }
         do { return try await body() } catch is CancellationError {
             throw CancellationError()
         } catch let error as SuperdiveError {

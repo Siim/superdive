@@ -65,8 +65,18 @@ public struct DownloadsTally: Sendable, Equatable {
     public var isDownloading: Bool { !partials.isEmpty }
 
     public static func finishedJustNow(_ files: [DownloadedFile], now: Date) -> String? {
+        finished(files) { now.timeIntervalSince($0) < justNow }
+    }
+
+    /// The newest finished file that got there while a watch was on: one that Superdive, closed meanwhile, didn't see come.
+    public static func finished(_ files: [DownloadedFile], from start: Date, until end: Date) -> String? {
+        guard start <= end else { return nil }
+        return finished(files) { (start...end).contains($0) }
+    }
+
+    private static func finished(_ files: [DownloadedFile], when counts: (Date) -> Bool) -> String? {
         let partials = files.filter(\.isPartial).map(\.name)
-        return files.filter { !$0.isPartial && $0.size > 0 && !isPending($0, partials: partials) && now.timeIntervalSince($0.changed) < justNow }
+        return files.filter { !$0.isPartial && $0.size > 0 && !isPending($0, partials: partials) && counts($0.changed) }
             .max { $0.changed < $1.changed }?.name
     }
 
@@ -110,17 +120,28 @@ public struct DownloadsLoop: Sendable {
         self.sleep = sleep
     }
 
-    /// The finished file's name with the end, when there is one. Nil when the watch was cancelled.
-    public func run(resumed: Bool = false) async -> (end: WatchEnd, file: String?)? {
+    /// The finished file's name with the end, when there is one. Nil when the watch was cancelled. `since`: when the watch
+    /// began, for one that goes on after Superdive was closed.
+    public func run(since start: Date? = nil) async -> (end: WatchEnd, file: String?)? {
         guard let first = try? await folder.files() else { return Task.isCancelled ? nil : (.notAllowed, nil) }
         var tally = DownloadsTally(first, waitsForAll: waitsForAll)
-        if !tally.isDownloading, let name = DownloadsTally.finishedJustNow(first, now: now()) {
-            return (.happened(already: !resumed), name)
+        if let start {
+            // As while it watches: the first one that is done counts, unless all of them are waited for.
+            if !waitsForAll || !tally.isDownloading, let name = DownloadsTally.finished(first, from: start, until: until) {
+                return (.happened(already: false), name)
+            }
+        } else if !tally.isDownloading, let name = DownloadsTally.finishedJustNow(first, now: now()) {
+            return (.happened(already: true), name)
         }
+        var isBlind = false
         while !Task.isCancelled {
-            if now() >= until, !tally.isSettling { return (.expired, nil) }
+            if now() >= until, !tally.isSettling { return (isBlind ? .unseen : .expired, nil) }
             guard (try? await sleep(Self.every)) != nil else { break }
-            guard let files = try? await folder.files() else { continue }
+            guard let files = try? await folder.files() else {
+                isBlind = true
+                continue
+            }
+            isBlind = false
             switch tally.take(files, now: now()) {
             case .none: continue
             case .finished(let name): return (.happened(already: false), name)

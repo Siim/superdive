@@ -659,6 +659,7 @@ final class LiveSessionController: SessionController {
         screenLock.onUnlock = { [weak self] in self?.screenUnlocked() }
         settings.onMemoryReset = { [weak self] in
             self?.clearRecentTasks()
+            self?.later?.forgetResults()
         }
         recentLifecycle = RecentTasksLifecycle(settings: settings, readKey: { [keys] in keys.key($0) }) { [weak self] _ in
             self?.clearRecentTasks()
@@ -824,11 +825,13 @@ final class LiveSessionController: SessionController {
     // MARK: Hidden apps
 
     /// The list changed, here or in Settings: it holds from the next look on, also in a running task. What was kept from
-    /// before about an app hidden now goes: the recent tasks, saved steps in it, and what the computer said.
+    /// before about an app hidden now goes: the recent tasks, how schedules went, saved steps in it, and what the computer
+    /// said.
     private func syncHiddenApps() {
         let hidden = hiddenApps.set(settings.app.hiddenApps)
         guard !hidden.isEmpty else { return }
         clearRecentTasks()
+        later?.forgetResults()
         let ears = listener.ears, forgetSavedSteps = forgetSavedSteps
         Task {
             await ears.forgetOverheard()
@@ -927,10 +930,11 @@ final class LiveSessionController: SessionController {
         guard !command.isEmpty, Grammar.parseStandingRule(command) == nil else { return }
         if let control = SpokenControl.parse(command) {
             switch control {
-            case .stop:
-                if taskRunning { stop() } else if voice.checking { voice.cancelChecks() }
-            case .pause:
-                if taskRunning { pause() } else if voice.checking { voice.cancelChecks() }
+            case .stop, .pause:
+                if !taskRunning {
+                    if voice.checking { voice.cancelChecks() }
+                    if scheduleStarts { skipSchedule() }
+                } else if control == .stop { stop() } else { pause() }
             case .resume:
                 if taskRunning, (watch.paused || pausePending), !reviewWaiting { resume() }
             }
@@ -1168,6 +1172,8 @@ final class LiveSessionController: SessionController {
         guard let runner else {
             if wasPlanningAhead { engine?.services.brake.stopped() }
             invalidateWarmSession()
+            // Nothing runs yet, but a schedule is about to.
+            if later?.escapeSkips == true { later?.skip() }
             return
         }
         // For the live check that Stop ends input at once (the Stop button, Escape twice).
@@ -1611,8 +1617,9 @@ final class LiveSessionController: SessionController {
                                                       enabled: settings.pilot.memoryEnabled)
             if memoryCommand == .reset {
                 await engine?.pilot.forgetRecentTasks()
-                // "Forget everything" covers the steps kept for repeated tasks too.
+                // "Forget everything" covers the steps kept for repeated tasks too, and how the last schedules went.
                 await RecipeStore.shared.removeAll()
+                later?.forgetResults()
             }
             await settings.reloadMemory()
             guard id == runnerID else { return }
@@ -4163,6 +4170,14 @@ extension LiveSessionController: SpokenRouterHost {
 
     func superdiveSpoke(since began: ContinuousClock.Instant) -> Bool {
         isSpeakingReply || lastSpokenReplyEndedAt.map { $0 >= began } ?? false
+    }
+
+    var scheduleStarts: Bool { later?.isAboutToStart ?? false }
+
+    func skipSchedule() {
+        stopSpeaking()
+        clearListeningSubtitle()
+        later?.skipAloud()
     }
 
     func answerReview(_ approved: Bool, request: Int) {
