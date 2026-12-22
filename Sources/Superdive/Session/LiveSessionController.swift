@@ -334,6 +334,8 @@ final class LiveSessionController: SessionController {
     /// A recent-task forget in flight on the Pilot: the next run and plan-ahead wait for it so ordering is deterministic.
     @ObservationIgnored private var pendingForget: Task<Void, Never>?
     @ObservationIgnored private var lastPrewarm: ContinuousClock.Instant?
+    /// A shortcut opens the Jev connection again only after this long.
+    @ObservationIgnored var prewarmInterval: Duration = .seconds(20)
     @ObservationIgnored private var lastVoicePrewarm: ContinuousClock.Instant?
     /// Ensures mid-sentence T3 Code prewarm runs at most once per spoken utterance.
     @ObservationIgnored private var prewarmedT3ThisUtterance = false
@@ -1668,7 +1670,7 @@ final class LiveSessionController: SessionController {
                 warm(engine)
                 return
             }
-            if let last = lastPrewarm, last.duration(to: now) < Self.prewarmInterval { return }
+            if let last = lastPrewarm, last.duration(to: now) < prewarmInterval { return }
             lastPrewarm = now
             let services = engine.services
             let brain = engine.brain
@@ -1681,7 +1683,7 @@ final class LiveSessionController: SessionController {
             return
         }
         guard let engine else { return }
-        if let last = lastPrewarm, last.duration(to: now) < Self.prewarmInterval { return }
+        if let last = lastPrewarm, last.duration(to: now) < prewarmInterval { return }
         lastPrewarm = now
         let services = engine.services
         let brain = engine.brain
@@ -1695,7 +1697,7 @@ final class LiveSessionController: SessionController {
 
     private func prewarmVoiceReplyIfEnabled(now: ContinuousClock.Instant = .now) {
         guard shouldSpeakReplies else { return }
-        if let last = lastVoicePrewarm, last.duration(to: now) < Self.prewarmInterval { return }
+        if let last = lastVoicePrewarm, last.duration(to: now) < prewarmInterval { return }
         guard let key = keys.key(.elevenLabs)?.trimmingCharacters(in: .whitespacesAndNewlines),
               !key.isEmpty else { return }
         lastVoicePrewarm = now
@@ -1803,8 +1805,6 @@ final class LiveSessionController: SessionController {
     static let pointerGrace: Duration = .seconds(1)
     /// Where the takeover and stop measurements go (`ActionBrake.measurements`).
     static let log = Logger(subsystem: "com.haugas.superdive", category: "safety")
-    /// A shortcut opens the Jev connection again only after this long.
-    static let prewarmInterval: Duration = .seconds(20)
     /// What a point-only task (Setup's first task) says when the Pilot tries to act.
     static let pointOnlyRefusal = SuperdiveError.refused(
         "Couldn't show it without acting, so nothing was clicked. Make sure the menu bar is showing, then try again.")
@@ -3166,7 +3166,7 @@ final class LiveSessionController: SessionController {
         guard runner == nil, isVisionReady(jevKey: jevKey, groqKey: groqKey) else { return }
         recentLifecycle.checkIdentity()
         let engine = currentEngine(jevKey: jevKey, groqKey: groqKey)
-        if !engine.warmed || lastPrewarm.map({ $0.duration(to: now) >= Self.prewarmInterval }) ?? true {
+        if !engine.warmed || lastPrewarm.map({ $0.duration(to: now) >= prewarmInterval }) ?? true {
             warm(engine)
         }
         let pilot = engine.pilot, setup = settings.pilotSetup

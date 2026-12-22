@@ -410,7 +410,7 @@ struct PilotRig {
         pilot = Pilot(ports: PilotPorts(eyes: eyes, accessibility: ax, reflexes: reflexesPort ?? reflexes,
                                         brain: brain ?? self.brain, hands: hands, guardian: guardian,
                                         apps: FakeApps(), memory: memory),
-                      settings: settings, warmPool: warmPool, now: now)
+                      settings: settings, warmPool: warmPool, now: now, speculationMaxAge: Starved.never)
         let events = self.events
         let stream = pilot.events
         Task { for await event in stream { events.mutate { $0.append(event) } } }

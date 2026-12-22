@@ -94,6 +94,7 @@ private func waitUntil(_ condition: @escaping @MainActor () -> Bool) async -> Bo
             jevTransport: spy.transport,
             mlxManager: MLXModelManager(modelsRootURL: mlxDir),
             warmUpServices: { _ in spy.recordServiceWarmUp() }, signals: .quiet)
+        controller.prewarmInterval = Starved.never
         return (controller, settings, spy, {
             defaults.removePersistentDomain(forName: suite)
             try? FileManager.default.removeItem(at: mlxDir)

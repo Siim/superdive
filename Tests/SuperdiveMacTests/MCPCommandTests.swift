@@ -117,7 +117,7 @@ extension AgentApp {
 
     @Test func twoClientsAtOnceTakeTurns() async throws {
         var timing = AgentDesk.Timing.quick
-        timing.patience = .seconds(10)
+        timing.patience = Starved.patience
         host.runsUntilStopped()
         let server = AgentServer(desk: AgentDesk(host: host, timing: timing), path: path)
         try server.start()
@@ -165,7 +165,7 @@ extension AgentApp {
         let starts = Locked(0)
         let server = AgentServer(desk: AgentDesk(host: host, timing: .quick), path: path)
         defer { server.stop() }
-        let client = PipedClient(app: .at(path, running: false, patience: .seconds(10)) {
+        let client = PipedClient(app: .at(path, running: false, patience: Starved.patience) {
             starts.mutate { $0 += 1 }
             // The app takes a moment to open its door.
             Task {
@@ -254,7 +254,7 @@ extension AgentApp {
     @Test func withEveryConnectionWorkingTheNextIsToldSo() async throws {
         host.runsUntilStopped()
         var timing = AgentDesk.Timing.quick
-        timing.patience = .seconds(60)
+        timing.patience = Starved.patience
         let server = AgentServer(desk: AgentDesk(host: host, timing: timing), path: path)
         try server.start()
         defer { server.stop() }
@@ -358,7 +358,7 @@ extension AgentApp {
 
     @Test func aCheckThatPassesAsksOnce() async throws {
         let judge = Judge([0.95])
-        let (results, title) = try await sight().check(["it is open"], in: app, window: nil, within: .seconds(20), by: judge)
+        let (results, title) = try await sight().check(["it is open"], in: app, window: nil, within: Starved.patience, by: judge)
         #expect(results.map(\.answer) == [.yes] && title == "Untitled" && judge.asked.get() == 1)
     }
 
@@ -366,7 +366,7 @@ extension AgentApp {
         let judge = Judge([0.05, 0.95])
         // Quiet for a while, then something shows.
         source.set { $0.beforeShot = { index, script in if index > 20 { script.patch = CGRect(x: 20, y: 40, width: 150, height: 200) } } }
-        let results = try await sight().check(["3 rows"], in: app, window: nil, within: .seconds(20), by: judge).results
+        let results = try await sight().check(["3 rows"], in: app, window: nil, within: Starved.patience, by: judge).results
         #expect(results.map(\.answer) == [.yes])
         #expect(judge.asked.get() == 2, "not once for every look")
     }

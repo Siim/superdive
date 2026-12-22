@@ -94,6 +94,19 @@ import Testing
         #expect(rig.hands.actions.get() == [pressed("cmd+z")])
     }
 
+    @Test func anOldSpeculationIsPlannedAgain() async {
+        let brain = StreamingBrain([
+            [.step(keyStep("cmd+a")), .step(Self.send), .end()],
+            [.step(keyStep("cmd+z")), .end()],
+        ])
+        let rig = PilotRig(reflexes: readyReflexes(), brain: brain)
+        await speculate(rig, brain)
+        rig.advance(by: Starved.never + .seconds(1))
+        _ = await rig.run(Self.partial)
+        #expect(brain.opened == 2)
+        #expect(rig.hands.actions.get() == [pressed("cmd+z")])
+    }
+
     @Test func anAdoptedTurnTypesOnlyWhereTheFocusWasWhenItWasPlanned() async {
         // Planned while the user spoke, with the message field in Anna's conversation focused. The app then moved the
         // focus to its search field, in the same window: neither the note nor a paste goes there, and the step re-plans.

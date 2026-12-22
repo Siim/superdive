@@ -590,7 +590,7 @@ public actor Pilot {
     }
 
     /// Speculation older than this is never adopted.
-    static let speculationMaxAge: Duration = .seconds(10)
+    private let speculationMaxAge: Duration
 
     /// Re-plan reason sent when a committed request extends a stable prefix whose leading side-effect-free step(s)
     /// already ran before commit.
@@ -605,6 +605,14 @@ public actor Pilot {
     public init(ports: PilotPorts, settings: PilotSettings = PilotSettings(), backgroundMode: Bool? = nil,
                 warmPool: WarmBrainSessionPool = WarmBrainSessionPool(),
                 now: @escaping @Sendable () -> ContinuousClock.Instant = { .now }) {
+        self.init(ports: ports, settings: settings, backgroundMode: backgroundMode, warmPool: warmPool, now: now,
+                  speculationMaxAge: .seconds(10))
+    }
+
+    /// For tests: a starved one can take longer than that from one line to the next.
+    init(ports: PilotPorts, settings: PilotSettings, backgroundMode: Bool? = nil, warmPool: WarmBrainSessionPool,
+         now: @escaping @Sendable () -> ContinuousClock.Instant, speculationMaxAge: Duration) {
+        self.speculationMaxAge = speculationMaxAge
         (events, sink) = AsyncStream.makeStream(of: PilotEvent.self, bufferingPolicy: .unbounded)
         self.ports = ports
         var resolved = settings
@@ -1581,7 +1589,7 @@ public actor Pilot {
         guard SpeculationPrefix.isSideEffectFree(step), let candidate = speculation else { return false }
         let relation = SpeculationPrefix.relation(prefix: candidate.text, committed: request)
         guard relation != .contradiction,
-              candidate.startedAt.duration(to: .now) < Self.speculationMaxAge else {
+              candidate.startedAt.duration(to: now()) < speculationMaxAge else {
             return false
         }
         speculation = nil
@@ -1623,7 +1631,7 @@ public actor Pilot {
         speculationGeneration += 1
         let generation = speculationGeneration
         let relation = SpeculationPrefix.relation(prefix: candidate.text, committed: request)
-        let freshEnough = candidate.startedAt.duration(to: now()) < Self.speculationMaxAge
+        let freshEnough = candidate.startedAt.duration(to: now()) < speculationMaxAge
         let feedHealthy = candidate.feed?.failure == nil
 
         guard relation != .contradiction, freshEnough, !Task.isCancelled else {
@@ -2299,7 +2307,7 @@ public actor Pilot {
                 // Drop contradicted or expired speech speculation BEFORE deciding whether to race Router and Brain.
                 if let candidate = speculation {
                     let relation = SpeculationPrefix.relation(prefix: candidate.text, committed: request)
-                    let freshEnough = candidate.startedAt.duration(to: now()) < Self.speculationMaxAge
+                    let freshEnough = candidate.startedAt.duration(to: now()) < speculationMaxAge
                     if relation == .contradiction || !freshEnough {
                         await discardSpeculation()
                     }
