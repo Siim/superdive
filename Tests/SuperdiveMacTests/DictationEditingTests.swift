@@ -26,6 +26,8 @@ private final class FakeFieldApp: Accessibility {
         var isTerminal = false
         var pid: Int32 = 9
         var copied: String?
+        /// Each text handed over to be kept, on its own.
+        var copies: [String] = []
         var looks = 0
     }
 
@@ -35,7 +37,7 @@ private final class FakeFieldApp: Accessibility {
     var now: State { state.withLock { $0 } }
 
     var keys: DictatingField.Keys {
-        .init(paste: { [self] text, _ in
+        .init(paste: { [self] text in
             state.withLock { state in
                 state.pastes.append(text)
                 guard state.takesPaste else { return false }
@@ -51,7 +53,7 @@ private final class FakeFieldApp: Accessibility {
                 }
                 Self.put("", in: &state)
             }
-        }, copy: { [self] text in state.withLock { $0.copied = text } })
+        }, copy: { [self] text in state.withLock { $0.copied = text; $0.copies.append(text) } })
     }
 
     private static func put(_ text: String, in state: inout State) {
@@ -68,7 +70,7 @@ private final class FakeFieldApp: Accessibility {
             return state
         }
         return DictationSpot(pid: state.pid, field: 4, caret: state.selection.location, selects: state.selection.length > 0,
-                             isSecure: state.secureInput)
+                             isSecure: state.secureInput, isTerminal: state.isTerminal)
     }
     func actionableElement(at point: CGPoint) async -> UIElement? { nil }
     func lookalikes(of element: UIElement) async -> [UIElement] { [] }
@@ -253,6 +255,7 @@ private final class FakeFieldApp: Accessibility {
 
 private actor SilentMic: AudioCaptureSource {
     private var chunks: AsyncStream<Data>.Continuation?
+    private var voice: AsyncStream<VoiceActivity>.Continuation?
     private(set) var starts = 0
 
     func start() async throws -> AudioCapture {
@@ -260,17 +263,27 @@ private actor SilentMic: AudioCaptureSource {
         starts += 1
         let (stream, chunks) = AsyncStream.makeStream(of: Data.self)
         let (levels, levelSink) = AsyncStream.makeStream(of: Float.self, bufferingPolicy: .bufferingNewest(1))
+        let (activity, voice) = AsyncStream.makeStream(of: VoiceActivity.self)
         levelSink.finish()
         self.chunks = chunks
-        return AudioCapture(chunks: stream, levels: levels)
+        self.voice = voice
+        return AudioCapture(chunks: stream, levels: levels, voice: activity)
     }
 
     func stop() {
         chunks?.finish()
         chunks = nil
+        voice?.finish()
+        voice = nil
     }
 
     func feed() { chunks?.yield(Data(repeating: 1, count: 1280)) }
+
+    /// The user is heard speaking.
+    func speak() {
+        voice?.yield(.speechStarted(at: .now))
+        feed()
+    }
 }
 
 /// A recogniser that hears what the test says.
@@ -279,6 +292,7 @@ private final class ScriptedRecogniser: SpeechSession {
     let config: ScribeConfig
     private let continuation: AsyncStream<TranscriptEvent>.Continuation
     private let last = Mutex("")
+    private let answers = Mutex(true)
 
     init(_ config: ScribeConfig) {
         self.config = config
@@ -287,7 +301,7 @@ private final class ScriptedRecogniser: SpeechSession {
 
     func connect() async throws { continuation.yield(.started) }
     func send(pcm: Data) async {}
-    func commit() async { continuation.yield(.committed(last.withLock { $0 })) }
+    func commit() async { if answers.withLock({ $0 }) { continuation.yield(.committed(last.withLock { $0 })) } }
     func close() async { continuation.finish() }
 
     func say(_ sentence: String) {
@@ -295,6 +309,10 @@ private final class ScriptedRecogniser: SpeechSession {
         continuation.yield(.committed(sentence))
     }
     func hear(_ event: TranscriptEvent) { continuation.yield(event) }
+    /// The connection goes.
+    func drop() { continuation.finish() }
+    /// The connection stalls: no commit is answered any more.
+    func stall() { answers.withLock { $0 = false } }
     /// Said right before Dictate is let go: committed as the mic closes.
     func sayLast(_ sentence: String) {
         last.withLock { $0 = sentence }
@@ -669,6 +687,161 @@ private struct NoSecrets: SecretStore {
             #expect(await waitUntil { controller.notice == VoiceRouting.dictationCutNotice })
             #expect(await waitUntil { box.app.now.copied == "see you on" })
             #expect(box.app.text == "Hello.")
+        }
+    }
+
+    /// The connection goes while words show: they are on the clipboard at once, and as the dictation ends too it says so,
+    /// not only where the rest went.
+    @Test func whatShowedAsTheConnectionWentIsKeptAtOnce() async throws {
+        let words = "thank you for the long letter you wrote last week"
+        for letsGoFirst in [false, true] {
+            try await run { controller, _, box in
+                let recogniser = try await dictate(controller, box)
+                recogniser.say("Hello.")
+                recogniser.hear(.partial(words))
+                #expect(await waitUntil { controller.partialTranscript == words && box.app.text == "Hello." })
+                if letsGoFirst {
+                    recogniser.stall()
+                    controller.stopDictation()
+                }
+                recogniser.drop()
+                #expect(await waitUntil { box.app.now.copied == words }, "let go first: \(letsGoFirst)")
+                #expect(await waitUntil { controller.notice == VoiceRouting.dictationCutNotice })
+                if !letsGoFirst {
+                    let live = controller.isDictating
+                    #expect(live, "it goes on")
+                    controller.stopDictation()
+                }
+                #expect(await waitUntil { !controller.isDictating && !controller.isFinishingDictation })
+                #expect(controller.notice == VoiceRouting.dictationCutNotice)
+                #expect(box.app.text == "Hello." && box.app.now.copies == [words])
+            }
+        }
+    }
+
+    /// Nothing of the last sentence ever showed: there is nothing to paste, and that is said instead of "Dictated".
+    @Test func aSentenceThatNeverShowedIsSaidToBeMissing() async throws {
+        for loses in ["never answered", "dropped"] {
+            try await run { controller, _, box in
+                let recogniser = try await dictate(controller, box)
+                recogniser.say("Hello.")
+                #expect(await waitUntil { box.app.text == "Hello." })
+                await box.mic.speak()
+                try await Task.sleep(for: .milliseconds(50))
+                if loses == "dropped" { recogniser.drop() } else { recogniser.stall() }
+                controller.stopDictation()
+                #expect(await waitUntil { !controller.isDictating && !controller.isFinishingDictation })
+                let notice = controller.notice ?? ""
+                #expect(notice.contains("missing"), "\(loses): \(notice)")
+                #expect(box.app.now.copied == nil && box.app.text == "Hello.")
+            }
+        }
+    }
+
+    /// One sentence is on the clipboard, and the last never came: the end says both, not only where the first went.
+    @Test func aMissingSentenceIsSaidAlsoWhenAnotherWasKept() async throws {
+        try await run { controller, _, box in
+            let recogniser = try await dictate(controller, box)
+            recogniser.hear(.echo("Can we meet on Thursday?"))
+            #expect(await waitUntil { controller.notice == VoiceRouting.dictationEchoNotice })
+            await box.mic.speak()
+            try await Task.sleep(for: .milliseconds(50))
+            recogniser.stall()
+            controller.stopDictation()
+            #expect(await waitUntil { !controller.isDictating && !controller.isFinishingDictation })
+            let notice = controller.notice ?? ""
+            #expect(notice.hasPrefix(VoiceRouting.dictationEchoNotice) && notice.contains("missing"), "\(notice)")
+        }
+    }
+
+    /// The quota runs out while words show: they are on the clipboard, once, and the HUD says both.
+    @Test func whatTheQuotaCutsOffIsKeptOnce() async throws {
+        try await run { controller, _, box in
+            let recogniser = try await dictate(controller, box)
+            recogniser.hear(.partial("see you on"))
+            #expect(await waitUntil { controller.partialTranscript == "see you on" })
+            recogniser.hear(.error(.quotaExceeded, ""))
+            #expect(await waitUntil { !controller.isDictating && !controller.isFinishingDictation })
+            #expect(box.app.now.copies == ["see you on"])
+        }
+    }
+
+    /// A push-to-talk request that wasn't heard to its end is in the text field.
+    @Test func aRequestCutOffIsInTheTextField() async throws {
+        try await run { controller, settings, box in
+            let hud = HUDModel(session: controller, settings: settings)
+            controller.hud = hud
+            let before = box.recognisers.withLock { $0.count }
+            controller.startListening()
+            controller.holdTalk(true)
+            #expect(await waitUntil { box.recognisers.withLock { $0.count } > before })
+            await box.mic.feed()
+            let recogniser = try #require(box.recogniser)
+            recogniser.hear(.committed("Delete the old drafts."))
+            recogniser.hear(.partial("but keep"))
+            #expect(await waitUntil { controller.partialTranscript == "Delete the old drafts. but keep" })
+            recogniser.drop()
+            try await Task.sleep(for: .milliseconds(50))
+            controller.stopListening()
+            #expect(await waitUntil { !controller.micLive })
+            #expect(await waitUntil { hud.draft == "Delete the old drafts. but keep" })
+            #expect(controller.tasksStarted == 0)
+        }
+    }
+
+    /// Dictate pressed while Talk listens, and the mic muted while dictating: what was being said isn't thrown away.
+    @Test func whatWasBeingSaidOutlivesTheOtherShortcut() async throws {
+        try await run { controller, settings, box in
+            let hud = HUDModel(session: controller, settings: settings)
+            controller.hud = hud
+            controller.startListening()
+            #expect(await waitUntil { box.recogniser != nil })
+            await box.mic.feed()
+            try #require(box.recogniser).hear(.partial("write to Anna"))
+            #expect(await waitUntil { controller.partialTranscript == "write to Anna" })
+            let recogniser = try await dictate(controller, box)
+            #expect(hud.draft == "write to Anna")
+            recogniser.hear(.partial("see you on"))
+            #expect(await waitUntil { controller.partialTranscript == "see you on" })
+            controller.setMicMuted(true)
+            #expect(await waitUntil { box.app.now.copied == "see you on" })
+            #expect(await waitUntil { !controller.isFinishingDictation && controller.notice == VoiceRouting.dictationCutNotice })
+            #expect(box.app.text.isEmpty)
+        }
+    }
+
+    /// What a program prints moves a terminal's cursor, not the user.
+    @Test func whatATerminalPrintsIsNoMoveOfTheUsers() async throws {
+        for (moves, isTyped) in [(false, true), (true, false)] {
+            try await run { $0.app.dictationLanguage = "en" } _: { controller, _, box in
+                let before = "building 41%\n> "
+                box.app.change {
+                    $0.bundleID = "com.googlecode.iterm2"
+                    $0.isTerminal = true
+                    $0.text = before
+                    $0.selection = NSRange(location: before.utf16.count, length: 0)
+                }
+                box.brain.reply.withLock { $0 = "Run the tests." }
+                box.brain.thinks.withLock { $0 = true }
+                let recogniser = try await dictate(controller, box)
+                #expect(await waitUntil { box.app.now.looks > 0 })
+                recogniser.say("Käivita testid.")
+                #expect(await waitUntil { box.brain.tasks.withLock { $0.count } == 1 })
+                let after = "building 41%\nbuilding 42%\n> "
+                box.app.change {
+                    $0.text = after
+                    $0.selection = NSRange(location: after.utf16.count, length: 0)
+                    if moves { $0.pid = 10 }
+                }
+                box.brain.thinks.withLock { $0 = false }
+                if isTyped {
+                    #expect(await waitUntil { box.app.text.hasSuffix("> Run the tests.") })
+                    #expect(box.app.now.copied == nil)
+                } else {
+                    #expect(await waitUntil { box.app.now.copied == "Run the tests." })
+                    #expect(box.app.now.pastes.isEmpty)
+                }
+            }
         }
     }
 

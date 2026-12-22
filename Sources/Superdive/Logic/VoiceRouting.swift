@@ -450,16 +450,32 @@ extension VoiceRouting {
     static let notAddressedNotice = "Ignored as side talk. Say \"Superdive\" to run it."
     /// How long after one of these notices "Superdive" on its own runs the sentence it was about.
     static let ignoredSentenceWindow: Duration = .seconds(12)
+    /// Whether a card counting down waits for an answer after a voice session in `mode` ended with `problem`: what was said
+    /// with Talk and not heard may have been a "no". The open mic hears the next one.
+    static func holdsCard(after problem: VoiceProblem?, mode: VoiceMode) -> Bool { problem != nil && !mode.staysOpen }
+
     /// Said when dictated words reached no text field.
     static let dictationCopiedNotice = "No text field took that. It's copied: press ⌘V to paste."
     /// Said when the user had left the place they dictated into before the words were ready.
     static let dictationMovedNotice = "You went elsewhere before that was typed. It's copied: press ⌘V to paste."
     /// Said when a dictated sentence repeats what the computer just said, on speakers the microphone hears.
     static let dictationEchoNotice = "That sounded like the computer, so it wasn't typed. It's copied: press ⌘V to paste."
-    /// The same for a request in push to talk.
-    static let echoNotice = "That sounded like the computer's own sound, so nothing was done. Say it another way, or use headphones."
     /// Said when the connection went, or ended, in the middle of what was dictated.
     static let dictationCutNotice = "Not all of that was heard. What was is copied: press ⌘V to paste."
+    /// The same when none of the lost words ever showed, so there is nothing to paste.
+    static func dictationMissedNotice(_ problem: VoiceProblem?) -> String {
+        [problem?.message, "Some of what you said is missing."].compactMap(\.self).joined(separator: " ")
+    }
+    /// What the end of a dictation says of words that weren't typed. `kept`: why some are on the clipboard. `missed`: that
+    /// others never showed, which only `dictationCutNotice` says already.
+    static func dictationEndNotice(kept: String?, missed: String?) -> String? {
+        guard let kept else { return missed }
+        return missed == nil || kept == dictationCutNotice ? kept : kept + " " + dictationMissedNotice(nil)
+    }
+    /// Added to why a dictation ended, when words of it went on the clipboard.
+    static let alsoCopied = " What was heard is copied: press ⌘V to paste."
+    /// Said when Dictate was pressed in the middle of a request.
+    static let requestKeptNotice = "What you were saying is in the text field: press Type."
     /// Said when the open mic dropped a sentence because the speakers may have said it.
     static let speakersNotice =
         "The speakers are playing, so that may not have been you. Say it again with “Superdive” first, or use headphones."

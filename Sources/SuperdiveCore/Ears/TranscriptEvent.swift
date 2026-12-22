@@ -10,9 +10,15 @@ public enum TranscriptEvent: Sendable, Equatable {
     case turn(Double)
     /// The final text of one segment. This is what a Request is made of.
     case committed(String)
-    /// A finished segment the user pressed a key to say (`ListenPurpose.isAsked`), left out because the computer had just
-    /// said the same and the microphone hears its speakers. From `Ears`, never from Scribe.
+    /// The same when more has been said since, whose text is still to come: not the last of it, even if the microphone is
+    /// closing. From `Ears`, never from Scribe, as the two below, and only for what the user pressed a key to say
+    /// (`ListenPurpose.isAsked`).
+    case committedPart(String)
+    /// A finished segment left out because the computer had just said the same and the microphone hears its speakers.
     case echo(String)
+    /// Something was said that no text will come for: it went with the connection (`ScribeErrorKind` says how), or its
+    /// commit was refused or never answered (nil). The words of it that showed are all there will be.
+    case missed(ScribeErrorKind?)
     /// The same segment again with word timings. Only sent with `includeTimestamps`; `.committed` came first.
     case committedWords(String, [ScribeWord])
     /// Something the session survives, e.g. rejected keyterms.
@@ -58,7 +64,7 @@ public enum ScribeErrorKind: String, Sendable, Equatable, CaseIterable {
     case connection
 
     /// Scribe's answer to a commit with no speech since the last one, or with less than the 0.3 s of sound a commit takes
-    /// (it closes the socket then): there are no more words. Some are missing only if they were showing.
+    /// (it closes the socket then). Not a problem of its own: `Ears` knows whether anything said goes with it.
     public var isNothingToCommit: Bool { self == .insufficientAudioActivity || self == .commitThrottled }
 
     /// Worth one fresh connection: the same request may well work again.

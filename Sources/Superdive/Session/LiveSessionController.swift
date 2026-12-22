@@ -381,10 +381,12 @@ final class LiveSessionController: SessionController {
         var inserted = 0
         var appName: String?
         var blockedSecure = false
-        /// Sentences no app took (no text field had the focus), or that weren't typed for another reason (`notTakenNotice`):
-        /// they are on the clipboard instead.
-        var notTaken = ""
+        /// Sentences no app took (no text field had the focus), or that weren't typed for another reason (`notTakenNotice`),
+        /// are on the clipboard instead.
+        var isKept = false
         var notTakenNotice = VoiceRouting.dictationCopiedNotice
+        /// Something said never showed as words, and this says so.
+        var missed: String?
         /// Where the user was as they said each sentence, and the look at it under way.
         var whereabouts = DictationWhereabouts()
         var look: Task<Void, Never>?
@@ -662,13 +664,10 @@ final class LiveSessionController: SessionController {
             self?.dictationHeard(partial)
         }
         listener.onDictationVoice = { [weak self] in self?.lookWhereDictating() }
+        listener.onDictationMissed = { [weak self] words, problem in self?.dictationMissed(words, problem) }
         listener.onEcho = { [weak self] sentence, isDictation in
-            guard let self else { return }
-            if isDictation {
-                self.keepUntyped(sentence, notice: VoiceRouting.dictationEchoNotice)
-            } else {
-                self.show(VoiceRouting.echoNotice)
-            }
+            // A request ends unsent for it, and says why then (`onEnd`).
+            if isDictation { self?.keepUntyped(sentence, notice: VoiceRouting.dictationEchoNotice) }
         }
         listener.onEnd = { [weak self] problem in
             guard let self else { return }
@@ -677,8 +676,9 @@ final class LiveSessionController: SessionController {
                 // What was being dictated as it ended, not heard to its end.
                 self.keepUntyped(unsent, notice: VoiceRouting.dictationCutNotice)
                 self.listeningEnded()
-                return self.finishDictationRun(problem: nil)
+                return self.finishDictationRun(problem: problem == .cutOff ? nil : problem)
             }
+            if VoiceRouting.holdsCard(after: problem, mode: self.listener.mode) { self.stopCountdown() }
             // A draft carried into voice that no sentence took goes back to the text field (Stop, mute and the screen
             // locking have dropped it already), and so does a request that wasn't heard to its end: half of it mustn't run.
             let draft = VoiceRouting.join(self.voice.sessionEnded() ?? "", unsent)
@@ -1158,6 +1158,7 @@ final class LiveSessionController: SessionController {
         guard !listener.dictating, !screenIsLocked() else { return }
         cancelAutoResume()
         clearNotice()
+        let interrupted = listener.micLive && !listener.staysOpen ? listener.partialTranscript : nil
         resumeOpenMicAfterDictation = listener.staysOpen || dictationOwesOpenMic
         dictationOwesOpenMic = false
         dictationRunActive = true
@@ -1167,6 +1168,14 @@ final class LiveSessionController: SessionController {
             resumeOpenMicAfterDictation = false
             dictationRunActive = false
             return voiceFailed(problem)
+        }
+        if let interrupted {
+            // The request being said gives way to the dictation, but isn't thrown away.
+            let kept = VoiceRouting.join(voice.sessionEnded() ?? "", interrupted)
+            if !kept.isEmpty {
+                onDraftReturned?(kept)
+                show(VoiceRouting.requestKeptNotice)
+            }
         }
         pauseToDictate()
         lookWhereDictating()
@@ -1195,6 +1204,8 @@ final class LiveSessionController: SessionController {
             voice.cutOff()
             recentLifecycle.micMuted()
             clearListeningSubtitle()
+            let dictating = listener.dictating ? listener.partialTranscript : ""
+            if !dictating.isEmpty { keepUntyped(dictating, notice: VoiceRouting.dictationCutNotice) }
             if listener.stop() {
                 if !dictated { correctionOver() }
                 listeningEnded()
@@ -3421,9 +3432,10 @@ final class LiveSessionController: SessionController {
                     tally.appName = trimmed
                 }
             case .notTaken(let text):
-                self.keepForPasting(text, notice: VoiceRouting.dictationCopiedNotice, tally: tally)
+                // On the clipboard already, where the paste left it.
+                if !text.isEmpty { self.noteKept(VoiceRouting.dictationCopiedNotice, tally: tally) }
             case .elsewhere(let text):
-                self.keepForPasting(text, notice: VoiceRouting.dictationMovedNotice, tally: tally)
+                await self.keepForPasting(text, notice: VoiceRouting.dictationMovedNotice, tally: tally)
             case .secure:
                 tally.blockedSecure = true
             default:
@@ -3443,18 +3455,31 @@ final class LiveSessionController: SessionController {
             await look?.value
             let isSecret = await dictation.isSecret(at: tally.whereabouts.spot(of: sentence))
             guard let self, self.dictationDrops == drops else { return }
-            if isSecret { tally.blockedSecure = true } else { self.keepForPasting(text, notice: notice, tally: tally) }
+            if isSecret { tally.blockedSecure = true } else { await self.keepForPasting(text, notice: notice, tally: tally) }
         }
     }
 
-    /// Words that weren't typed go on the clipboard, and the HUD says why: now, or as the dictation ends.
-    private func keepForPasting(_ text: String, notice: String, tally: DictationTally) {
+    /// Words that weren't typed go on the clipboard, after those kept there before, and the HUD says why.
+    private func keepForPasting(_ text: String, notice: String, tally: DictationTally) async {
         guard !text.isEmpty else { return }
-        tally.notTaken = VoiceRouting.join(tally.notTaken, text)
+        await dictation.keep(text)
+        noteKept(notice, tally: tally)
+    }
+
+    /// Words are on the clipboard for the user to paste: the HUD says so now, and as the dictation ends.
+    private func noteKept(_ notice: String, tally: DictationTally) {
+        tally.isKept = true
         tally.notTakenNotice = notice
-        let dictation = dictation!, kept = tally.notTaken
-        Task { await dictation.keep(kept) }
         if listener.dictating { show(notice) }
+    }
+
+    /// The connection took part of what is being dictated, or no answer came for it: the words that showed are kept for
+    /// pasting, and otherwise the HUD says that some are missing, now and as the dictation ends.
+    private func dictationMissed(_ words: String, _ problem: VoiceProblem?) {
+        guard words.isEmpty else { return keepUntyped(words, notice: VoiceRouting.dictationCutNotice) }
+        let notice = VoiceRouting.dictationMissedNotice(problem)
+        dictationTally.missed = notice
+        show(notice)
     }
 
     /// Notes where the user is dictating, as they speak and as they let go: each sentence is typed only there.
@@ -3491,12 +3516,13 @@ final class LiveSessionController: SessionController {
             if !self.hasTask, self.runner == nil, self.hud?.isTaskActive == false {
                 self.hud?.dismiss()
             }
-            if let problem {
+            if var problem {
+                if tally.isKept { problem.message += VoiceRouting.alsoCopied }
                 self.voiceFailed(problem)
                 return
             }
-            if !tally.notTaken.isEmpty {
-                self.show(tally.notTakenNotice)
+            if let notice = VoiceRouting.dictationEndNotice(kept: tally.isKept ? tally.notTakenNotice : nil, missed: tally.missed) {
+                self.show(notice)
             } else if let notice = tally.notice {
                 self.show(notice, for: Self.confirmationDuration)
             } else if tally.blockedSecure && tally.inserted == 0 {

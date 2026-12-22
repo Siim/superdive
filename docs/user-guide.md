@@ -79,7 +79,7 @@ All three work from any app and are also in the menu-bar menu. Change them in Se
 Choose how Superdive listens in **Settings › Listening › Voice**:
 
 - **Open mic**, the default. The microphone stays open and you just talk. During a task of yours, what you say goes to the task as a correction, and the task doesn't stop. The microphone closes after 60 seconds with nothing said to Superdive (time a task is acting doesn't count), and when the screen locks or the Mac sleeps. Press Talk to open it again.
-- **Push to talk.** Press Talk, speak, and press it again to send at once. Or hold Talk while you speak: a press held longer than about 0.4 seconds sends when you release it, and nothing before that, however long you pause to think. After a short press you can also just finish: Superdive sends when it is sure you are done, or after a second and a half of silence. If it hears nothing for 10 seconds, the microphone closes, unless you hold the key. If part of a held request gets lost with the connection, nothing runs: what was heard is in the text field.
+- **Push to talk.** Press Talk, speak, and press it again to send at once. Or hold Talk while you speak: a press held longer than about 0.4 seconds sends when you release it, and nothing before that, however long you pause to think. After a short press you can also just finish: Superdive sends when it is sure you are done, or after a second and a half of silence. If it hears nothing for 10 seconds, the microphone closes, unless you hold the key. If part of a request is missing, nothing runs: what was heard is in the text field, and the HUD says why. That happens when the connection drops, when no answer comes, or when a part sounded like your Mac's own speakers. Pressing Dictate in the middle of a request also puts it there.
 - **Wake phrase.** Like the open mic, but Superdive takes only requests that start with its name: "Superdive, open Notes" or "Hey Superdive, open Notes". During a task, "stop" or "wait" on its own needs no name: it stops or pauses the task at once. Going on does need it: say "Superdive, continue". The name is found in the written-out words, so with ElevenLabs your other speech goes there too.
 
 Your words appear in the HUD as you say them. Superdive never clicks, types or presses keys on half a sentence. To save time, it starts planning once your words have held still for a moment, and it may already open the app you named and move the pointer to a control you named. With [background mode](#background-mode) on it does none of this before you have finished. If no request comes of it, the plan is dropped, but an app it opened stays open.
@@ -284,10 +284,10 @@ Press Dictate (⌥D) and your words go into the text field you are in, sentence 
 Your words go in only where you said them. They go on the clipboard instead, in place of what was there, and the HUD says so, when:
 
 - no text field takes them
-- you have gone to another app or field, or selected something, before they are ready. When they take longer, as a translation does, moving the cursor counts too
-- they weren't heard to the end, or sounded like your Mac's own speakers
+- you have gone to another app or field, or selected something, before they are ready. When they take longer, as a translation does, moving the cursor counts too, except in a terminal
+- they weren't heard to the end, as when the connection drops, or sounded like your Mac's own speakers
 
-Press ⌘V where you want them. Otherwise your clipboard is left as it was. Some apps don't tell macOS which field you are in: there, Superdive notices only that you went to another app.
+Press ⌘V where you want them. If more words land there before you copy something else, they go after the first ones. They stay on this Mac: Universal Clipboard doesn't pass them on. Otherwise your clipboard is left as it was. If something you said never showed as words, there is nothing to paste, and the HUD says that some of it is missing. Some apps don't tell macOS which field you are in: there, Superdive notices only that you went to another app.
 
 ### Changing what you dictated
 

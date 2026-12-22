@@ -195,8 +195,10 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
                 return DictationSpot(pid: pid, isSecure: secureInput)
             }
             let selection = AX.range(AX.attribute(focused, AX.selectedTextRange))
+            let isTerminal = Self.isTerminal(owner: self.ownerBundleID(of: focused),
+                                             label: self.label(focused, info: AXNodeInfo(focused)))
             return DictationSpot(pid: pid, field: CFHash(focused), caret: selection?.location, selects: (selection?.length ?? 0) > 0,
-                                 isSecure: secureInput || Self.isSecure(focused) == true)
+                                 isSecure: secureInput || Self.isSecure(focused) == true, isTerminal: isTerminal)
         }
     }
 

@@ -39,7 +39,7 @@ private final class FakeTextField: DictationTyping {
     var here: DictationSpot {
         state.withLock { state in
             DictationSpot(pid: state.pid, field: state.unreadable ? nil : state.field, caret: state.unreadable ? nil : state.caret,
-                          selects: state.selected > 0, isSecure: state.secure)
+                          selects: state.selected > 0, isSecure: state.secure, isTerminal: state.terminal)
         }
     }
 
@@ -456,6 +456,30 @@ private final class FakeRewriter: DictationRewriting {
         field.change { $0.caret = 0 }
         #expect(await dictation.take(.words("Last."), heardAt: .now - .seconds(10), options: asSpoken, said: before)
                 == .elsewhere(text: "Last."))
+    }
+
+    /// A terminal says where its cursor is in all it has printed: a line more, and it is elsewhere, but the user isn't.
+    @Test func inATerminalOnlyTheAppAndTheFieldSayWhereTheUserIs() async {
+        let prints: [@Sendable (inout FakeTextField.State) -> Void] = [
+            { $0.text = "a line more\n> "; $0.caret = 14 }, { $0.text = ""; $0.caret = 0 },
+            { $0.text = "more"; $0.caret = 0; $0.selected = 4 },
+        ]
+        for print in prints {
+            let field = FakeTextField()
+            field.change { $0.terminal = true; $0.text = "> "; $0.caret = 2 }
+            #expect(await translating(into: field) { $0.change(print) }.result == .typed(appName: "Notes", asSpoken: nil))
+            // One that needs no model, but had to wait.
+            let dictation = Dictation(field: field) { nil }
+            let said = field.here
+            field.change(print)
+            let result = await dictation.take(.words("ls"), heardAt: .now - .seconds(10), options: asSpoken, said: said)
+            #expect(result == .typed(appName: "Notes", asSpoken: nil))
+        }
+        for move in [{ $0.pid = 8 }, { $0.field = 2 }] as [@Sendable (inout FakeTextField.State) -> Void] {
+            let field = FakeTextField()
+            field.change { $0.terminal = true }
+            #expect(await translating(into: field) { $0.change(move) }.result == .elsewhere(text: "Hello."))
+        }
     }
 
     /// The user went to another text and dictates on there: no space before the first word.

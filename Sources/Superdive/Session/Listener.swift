@@ -24,9 +24,9 @@ import enum SuperdiveCore.VoiceMode
 /// - Push to talk: Talk opens the mic. The first committed sentence goes to `onSentence` and closes it; Talk again, or
 ///   the HUD's mic button (`finish`), commits what is still in flight first, and so does silence once nothing has been
 ///   heard for `ListenState.idleTimeout`. While the Talk key is held (`holdTalk`), only letting go ends it. Only Stop
-///   drops it (`stop`).
-/// - Partials are shown, and handed to `onSteady` to plan ahead once they hold still. They never run. Microphone access
-///   and the ElevenLabs key are asked for here, the first time voice is used.
+///   drops it (`stop`). With a part missing it doesn't run: what was heard comes back (`unsentWords`).
+/// - Partials are shown, and handed to `onSteady` to plan ahead once they hold still, unless part of the request is
+///   missing. They never run. Microphone access and the ElevenLabs key are asked for here, the first time voice is used.
 /// - Computer audio follows its Settings toggle. The same `Ears` is the Pilot's `Overhearing` port, so the Brain gets
 ///   the last five minutes as `heard`. Turning it off stops capture and clears that transcript.
 @MainActor
@@ -65,7 +65,7 @@ final class Listener {
     /// The words `onWordsLost` is about. Read in that callback.
     @ObservationIgnored private(set) var lostWords = ""
     /// The words of a request, or of a dictation's last sentence, that wasn't heard to its end and so didn't run. Read in
-    /// `onEnd`, with the problem it gives.
+    /// `onEnd`, with the problem it gives; they are given back only there, once.
     @ObservationIgnored private(set) var unsentWords = ""
 
     @ObservationIgnored let ears: Ears
@@ -80,7 +80,11 @@ final class Listener {
     @ObservationIgnored var onDictationPartial: (String) -> Void = { _ in }
     /// The user began to speak while dictating.
     @ObservationIgnored var onDictationVoice: () -> Void = {}
-    /// A sentence said in push to talk, or `isDictation`, was taken for the computer's own sound and left out.
+    /// Part of a dictation will never be text: the words of it that showed (none, if it went before they did), and why,
+    /// where that is known.
+    @ObservationIgnored var onDictationMissed: (_ words: String, _ problem: VoiceProblem?) -> Void = { _, _ in }
+    /// A sentence said in push to talk, or `isDictation`, was taken for the computer's own sound and left out. A request
+    /// then ends unsent, with these words in it.
     @ObservationIgnored var onEcho: (_ sentence: String, _ isDictation: Bool) -> Void = { _, _ in }
     /// The open mic's words showing went without a commit (echo, a lost socket): nothing will run for them.
     @ObservationIgnored var onWordsLost: () -> Void = {}
@@ -284,7 +288,7 @@ final class Listener {
         if let problem = speechAvailabilityProblem() { return problem }
         if state.micLive { _ = stop() }
         sessionMode = .pushToTalk
-        guard let id = state.open(staysOpen: true) else { return nil }
+        guard let id = state.open(staysOpen: true, asked: true) else { return nil }
         clock = SentenceClock()
         dictating = true
         timer.reset()
@@ -345,10 +349,12 @@ final class Listener {
     }
 
     /// Talk again, or the HUD's mic button: closes the mic once the words in flight are committed, so they still run.
-    func finish() {
-        let flushNow = state.finish()
+    func finish() { finish(flush: true) }
+
+    private func finish(flush: Bool) {
+        let closesNow = state.finish()
         cancelSteadyCheck()
-        if flushNow { closeMic(state.session, flush: true) }
+        if closesNow { closeMic(state.session, flush: flush) }
     }
 
     /// Stop during a task, with the open mic staying open: what is being said is dropped (it never runs), and the mic
@@ -409,8 +415,26 @@ final class Listener {
         case .close: break
         }
         for await event in stream {
-            let showing = state.partial
+            let showing = state.partial, wasMissing = state.missing
             let heard = state.take(event, from: id)
+            if state.session == id, state.missing, !wasMissing {
+                // It won't run, and some of its words may be the computer's: a plan made ahead for them goes.
+                cancelSteadyCheck()
+                timer.reset()
+                onSpeculationContradicted()
+            }
+            if heard == .cut {
+                // The rest alone may say something else: the mic closes, and what was heard comes back.
+                finish(flush: false)
+                continue
+            }
+            if case .missed(let words, let problem) = heard {
+                sentenceEnded()
+                timer.reset()
+                heardWords = false
+                onDictationMissed(settings.app.vocabulary.fix(words), problem)
+                continue
+            }
             if case .sentence(let spoken, let explicit) = heard {
                 let sentence = settings.app.vocabulary.fix(spoken)
                 cancelSteadyCheck()
@@ -461,10 +485,11 @@ final class Listener {
                 }
             }
             if case .error(let kind, let detail) = event, state.session == id, state.staysOpen,
-               kind != .insufficientAudioActivity, !(kind.isNothingToCommit && showing.isEmpty), !kind.needsUser {
+               !kind.isNothingToCommit, !kind.needsUser {
                 onProblem(VoiceProblem(kind, detail: detail))
             } else if event.changesWords(held: state.held), state.session == id, state.phase == .live {
                 if !state.partial.isEmpty { lastWords = .now }
+                if state.missing { continue }
                 if !isDictation {
                     if !heardWords, !state.partial.isEmpty {
                         heardWords = true
@@ -513,7 +538,6 @@ final class Listener {
         cancelSteadyCheck()
         cancelSilenceCheck()
         micLevel = 0
-        unsentWords = ""
         switch ending {
         case .nothingHeard: onEnd(nil)
         case .failed(let problem): onEnd(problem)
@@ -524,6 +548,7 @@ final class Listener {
             sentenceEnded()
             unsentWords = settings.app.vocabulary.fix(words)
             onEnd(problem)
+            unsentWords = ""
         }
     }
 
@@ -676,7 +701,7 @@ private extension TranscriptEvent {
     func changesWords(held: Bool) -> Bool {
         switch self {
         case .partial: true
-        case .committed: held
+        case .committed, .committedPart, .echo: held
         default: false
         }
     }

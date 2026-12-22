@@ -106,7 +106,8 @@ public enum DictationMiss: Sendable, Equatable {
 /// - With "Type in" off, a sentence goes straight in and no model hears of it. With it on, each is translated first, and
 ///   the spoken words go in instead when that fails or isn't done `Limits.typeIn` after they were heard.
 /// - A sentence goes in only where it was said (`said`). Once the user has gone to another app or field, or selected
-///   something, it isn't typed there but kept for them to paste; one that had to wait, also when only the caret moved.
+///   something, it isn't typed there but kept for them to paste; one that had to wait, also when only the caret moved. In a
+///   terminal only the app and the field count: what a program prints moves the caret.
 /// - An edit touches only text typed here, only while it stands right before the caret, exactly (`DictationTyping`). That
 ///   is looked at before a model is asked, and again right before anything is replaced. Otherwise nothing changes.
 /// - What was typed is remembered (in memory only) for `memory` after the last dictation, so "scratch that" also works
@@ -277,7 +278,8 @@ public actor Dictation {
     private func isElsewhere(than said: DictationSpot?, heardAt: ContinuousClock.Instant, waited: Bool = false) async -> Bool {
         guard let said, let now = await field.spot() else { return false }
         if now.isElsewhere(than: said) { return true }
-        guard waited || heardAt.duration(to: .now) > Self.waited, let caret = now.caret, let before = said.caret else { return false }
+        guard !now.isTerminal, waited || heardAt.duration(to: .now) > Self.waited,
+              let caret = now.caret, let before = said.caret else { return false }
         if caret == before { return false }
         // Not by its process: a field in Safari belongs to the page's, the keyboard to Safari.
         if let end = ledger.last?.piece.end, end.field == now.field, end.location == caret { return false }
