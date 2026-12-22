@@ -1,6 +1,7 @@
 import Foundation
 import Observation
 import enum SuperdiveCore.ActionSpeed
+import struct SuperdiveCore.CodingAgentSettings
 import struct SuperdiveCore.OwnSite
 import struct SuperdiveCore.WebSites
 import class SuperdiveCore.Pilot
@@ -84,6 +85,8 @@ struct AppPreferences: Codable, Equatable, Sendable {
     var remoteRelay = RemoteRelaySettings()
     /// The user's own websites, opened and searched by the names they gave them.
     var webSites: [OwnSite] = []
+    /// Whether coding agents may use Superdive (`superdive mcp`). Off by default.
+    var codingAgents = CodingAgentSettings()
 
     static let customInstructionsLimit = 1000
 
@@ -95,7 +98,7 @@ struct AppPreferences: Codable, Equatable, Sendable {
         case autoResume, autoResumeSeconds, voiceReviews, voiceMode, filterSideTalk, voiceLanguage, secondaryVoiceLanguage
         case speechEngine, localSpeechModelID, dictationLanguage, vocabulary
         case customInstructions, showInDock, panelAnchor, panelPosition, textStyle
-        case voiceReply, subtitlesEnabled, t3Code, remoteRelay, webSites
+        case voiceReply, subtitlesEnabled, t3Code, remoteRelay, webSites, codingAgents
     }
 
     init() {}
@@ -147,6 +150,7 @@ struct AppPreferences: Codable, Equatable, Sendable {
         t3Code = (try? container.decodeIfPresent(T3CodeSettings.self, forKey: .t3Code)) ?? defaults.t3Code
         remoteRelay = (try? container.decodeIfPresent(RemoteRelaySettings.self, forKey: .remoteRelay)) ?? defaults.remoteRelay
         webSites = (try? container.decodeIfPresent([OwnSite].self, forKey: .webSites)) ?? defaults.webSites
+        codingAgents = (try? container.decodeIfPresent(CodingAgentSettings.self, forKey: .codingAgents)) ?? defaults.codingAgents
     }
 
     func encode(to encoder: any Encoder) throws {
@@ -179,6 +183,7 @@ struct AppPreferences: Codable, Equatable, Sendable {
         try container.encode(t3Code, forKey: .t3Code)
         try container.encode(remoteRelay, forKey: .remoteRelay)
         try container.encode(webSites, forKey: .webSites)
+        try container.encode(codingAgents, forKey: .codingAgents)
     }
 
     /// Resolves the speech-to-text engine to use right now: honors an explicit `.local` choice, and automatically
@@ -250,7 +255,7 @@ final class SettingsStore {
     enum Keys {
         static let pilot = "superdive.pilotSettings"
         static let service = "superdive.serviceSettings"
-        static let app = "superdive.appPreferences"
+        static let app = CodingAgentSettings.preferencesKey
         static let soundTriggers = "superdive.soundTriggerSettings"
         static let migratedSkydiveCapsV1 = "superdive.migratedSkydiveCapsV1"
     }

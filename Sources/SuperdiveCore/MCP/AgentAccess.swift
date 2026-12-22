@@ -1,0 +1,25 @@
+import Foundation
+
+/// The one place that says whether a coding agent may look at an app, or have Superdive work in it: `see`, `check`,
+/// `steps` and `do` all ask here, before the first look and again wherever a task finds itself.
+public enum AgentAccess {
+    /// Why not, in words for the agent; nil when it may. `owners`: the bundle IDs of the apps that own what is looked at
+    /// or acted on, when they may differ from `app` (a menu-bar item, a panel on top).
+    public static func refusal(for app: AppInfo?, owners: [String?] = [], sensitiveApps: [String]) -> String? {
+        let ids = ([app?.bundleID, app?.ownerBundleID] + owners).compactMap { $0 }
+        if ids.contains(where: { isSuperdive($0) }) {
+            return "Superdive doesn't show or use its own windows for coding agents."
+        }
+        let sensitive = sensitiveApps + PilotSettings.builtInSensitiveApps
+        guard ids.contains(where: { AppClass.isSensitive($0, in: sensitive) }) else { return nil }
+        let name = app.map(\.name).flatMap { $0.isEmpty ? nil : $0 } ?? "That app"
+        return "\(name) is a private app (terminals, password managers and system settings are). "
+            + "Superdive never looks at it or works in it for a coding agent."
+    }
+
+    static func isSuperdive(_ bundleID: String) -> Bool {
+        bundleID == superdiveBundleID || bundleID.hasPrefix(superdiveBundleID + ".")
+    }
+
+    public static let superdiveBundleID = "com.haugas.superdive"
+}

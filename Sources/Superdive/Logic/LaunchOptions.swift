@@ -1,4 +1,5 @@
 import Foundation
+import struct SuperdiveCore.CodingAgentSettings
 import enum SuperdiveCore.HarnessKind
 
 /// Command-line switches.
@@ -22,6 +23,8 @@ struct LaunchOptions: Equatable {
     var show: String?
     /// `--run "<request>"`: submit this request once the app is up, for automation and proof runs.
     var run: String?
+    /// `--background`: started by a coding agent's `superdive mcp`, so no window opens over what the user is doing.
+    var background = false
     /// `--brain claude-code|codex|antigravity|none`.
     var brain: Brain?
     /// `--audio-file <path>` (debug): the Talk shortcut plays this file into Scribe instead of opening the mic, so voice
@@ -50,6 +53,7 @@ struct LaunchOptions: Equatable {
         capturable = arguments.contains("--capturable")
         expandPlan = arguments.contains("--expand-plan")
         trace = arguments.contains("--trace")
+        background = arguments.contains(CodingAgentSettings.backgroundLaunchArgument)
         show = value("--show")
         panel = value("--panel").flatMap(Panel.init(rawValue:))
         if let scene = value("--demo-scene") {

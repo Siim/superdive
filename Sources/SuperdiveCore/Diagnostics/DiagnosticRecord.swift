@@ -83,6 +83,8 @@ public enum DiagnosticSessionKind: String, Codable, Sendable, Equatable, CaseIte
     case appRetry = "app_retry"
     case cliRun = "cli_run"
     case cliListen = "cli_listen"
+    /// A coding agent's task.
+    case agent
     case other
 }
 

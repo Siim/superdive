@@ -22,6 +22,7 @@ import struct SuperdiveCore.RemoteRelaySettings
 import enum SuperdiveCore.RequestOrigin
 import enum SuperdiveCore.StartupVisionPromptPolicy
 import struct SuperdiveCore.TypedTexts
+import class SuperdiveCore.AgentDesk
 
 extension LaunchOptions {
     init() { self.init(arguments: CommandLine.arguments) }
@@ -77,6 +78,7 @@ final class AppModel {
     let remoteRelayState = RemoteRelayViewState()
     let localVisionState = LocalVisionUIState()
     @ObservationIgnored let localSpeechState = LocalSpeechUIState()
+    let codingAgentsState = CodingAgentsState()
 
     /// Automatic updates. Nil in the demo and outside an app bundle.
     private(set) var updater: Updater?
@@ -105,6 +107,8 @@ final class AppModel {
     /// Opt-in HTTP server for CarPlay / iPhone remote control. Strictly off until enabled in Settings.
     @ObservationIgnored private let remoteRelayServer = RemoteRelayServer()
     @ObservationIgnored private var remoteRelaySyncTask: Task<Void, Never>?
+    /// Listens for coding agents (`superdive mcp`). Nil until Settings > Coding agents is turned on.
+    @ObservationIgnored private var agentServer: AgentServer?
 
     private init() {
         let settings = self.settings
@@ -223,6 +227,10 @@ final class AppModel {
             lastRelayPort = relay.port
             self.syncRemoteRelayServer()
         }
+        observeChanges { [weak self] in
+            guard let self else { return }
+            self.syncCodingAgents(enabled: self.settings.app.codingAgents.enabled)
+        }
         refreshLocalVisionState()
         setStatusItemTooltip()
         if let panel = options.panel { hud.openSession(minimized: panel == .orb) }
@@ -236,7 +244,7 @@ final class AppModel {
         let update = options.demo ? nil : UpdateHandoff.take(from: .standard, version: Updater.version, now: .now)
         if let demo = session as? DemoSessionController {
             demo.start()
-        } else if options.show == nil, options.run == nil, update == nil {
+        } else if options.show == nil, options.run == nil, update == nil, !options.background {
             let visionReady = StartupVisionPromptPolicy.isVisionReady(
                 settings: settings.service.localVision,
                 installedModelIDs: localVisionState.installedModelIDs,
@@ -313,7 +321,33 @@ final class AppModel {
         agentPointer?.release()
         let relay = remoteRelayServer
         Task { await relay.stop() }
+        agentServer?.stop()
         (session as? LiveSessionController)?.shutdown()
+    }
+
+    // MARK: Coding agents
+
+    /// Opens or closes the door for `superdive mcp`. Closed, there is no socket, and whatever an agent had running stops.
+    private func syncCodingAgents(enabled: Bool) {
+        guard enabled, let live = session as? LiveSessionController else {
+            agentServer?.stop()
+            agentServer = nil
+            codingAgentsState.problem = nil
+            return
+        }
+        guard agentServer == nil else { return }
+        let host = AgentTasks(session: live, settings: settings) { [weak hud] in hud?.isComposing ?? false }
+        let state = codingAgentsState
+        let server = AgentServer(desk: AgentDesk(host: host)) { names in
+            Task { @MainActor in state.clients = names }
+        }
+        do {
+            try server.start()
+            agentServer = server
+            state.problem = nil
+        } catch {
+            state.problem = String(describing: error)
+        }
     }
 
     // MARK: Local Vision & Reflexes (MLX / Ollama)
@@ -1124,7 +1158,7 @@ final class AppModel {
                                     onOpenVisionDownloadAssistant: { [weak self] in self?.showVisionModelPrompt() },
                                     speechState: localSpeechState,
                                     updater: updater,
-                                    later: later)
+                                    later: later, codingAgentsState: codingAgentsState)
             settingsWindow = makeWindow(title: "Superdive Settings", content: view, size: CGSize(width: 520, height: 700),
                                         autosave: "SuperdiveSettings")
             // SwiftUI's onDisappear isn't reliable for a kept-alive window: end any recording on close.

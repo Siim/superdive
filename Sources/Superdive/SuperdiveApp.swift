@@ -3,7 +3,16 @@ import SuperdiveCore
 import SuperdiveMac
 import SwiftUI
 
+/// The program is two: the app, and with `mcp` the server a coding agent starts. That one is chosen before anything
+/// touches AppKit, so it never gets a menu bar mark, a window or a place in the Dock.
 @main
+enum SuperdiveMain {
+    @MainActor static func main() {
+        if CommandLine.arguments.dropFirst().first == "mcp" { MCPCommand.run() }
+        SuperdiveApp.main()
+    }
+}
+
 struct SuperdiveApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
 

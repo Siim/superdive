@@ -34,6 +34,8 @@ struct SettingsView: View {
     var updater: Updater? = nil
     /// Schedules and watches. Nil in the demo.
     var later: LaterCenter? = nil
+    /// Who is connected through `superdive mcp`, for Coding agents.
+    var codingAgentsState = CodingAgentsState()
     @Environment(\.colorSchemeContrast) private var contrast
     @State private var advanced = false
     @State private var newRuleSound: SoundKind = .fingerSnap
@@ -53,6 +55,7 @@ struct SettingsView: View {
             if let later { LaterSettingsSection(later: later) }
             brainSection
             t3CodeSection
+            CodingAgentsSettingsSection(settings: $settings.app.codingAgents, state: codingAgentsState)
             remoteRelaySection
             speedSection
             jevSection

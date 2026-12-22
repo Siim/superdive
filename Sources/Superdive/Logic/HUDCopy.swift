@@ -3,6 +3,9 @@ import SuperdiveCore
 
 /// Every status string the HUD shows or announces, from the accepted UX review (astra-ux.md).
 enum HUDCopy {
+    /// A coding agent's words on the HUD: always with its name first, so they are never taken for the user's own.
+    static func asked(by agent: String, _ text: String) -> String { "\(agent): \(text)" }
+
     /// The short label of the status pill.
     static func pill(_ state: PilotState) -> String {
         switch state {
