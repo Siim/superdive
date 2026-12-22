@@ -31,7 +31,7 @@ private actor NoMicrophone: AudioCaptureSource {
 @Suite struct TalkDuringATaskTests {
     private func run(_ body: (LiveSessionController, SettingsStore) async throws -> Void) async throws {
         let suite = "superdive.tests.talk.\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suite))
+        let defaults = try #require(MemoryDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         let settings = SettingsStore(defaults: defaults)
         settings.app.voiceMode = .pushToTalk
@@ -41,7 +41,7 @@ private actor NoMicrophone: AudioCaptureSource {
             mlxManager: MLXModelManager(modelsRootURL: FileManager.default.temporaryDirectory.appending(path: "none-\(UUID())")),
             warmUpServices: { _ in }, diagnostics: nil, t3CodeTokens: .inMemory(), hiddenApps: HiddenApps(),
             forgetSavedSteps: { _ in }, screenIsLocked: { false },
-            ears: Ears(microphone: NoMicrophone(), computer: NoMicrophone()) { _ in throw SuperdiveError.missingKey("ElevenLabs") })
+            ears: Ears(microphone: NoMicrophone(), computer: NoMicrophone()) { _ in throw SuperdiveError.missingKey("ElevenLabs") }, signals: .quiet)
         try await body(controller, settings)
         controller.stop()
         #expect(await Starved.eventually { controller.noTask })

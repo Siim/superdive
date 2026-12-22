@@ -34,13 +34,14 @@ public final class ScreenLockMonitor {
     public var onLock: () -> Void = {}
     public var onUnlock: () -> Void = {}
     private var observers: [NSObjectProtocol] = []
+    private let signals: MacSignals
 
-    public init() {}
+    public init(signals: MacSignals = .real) { self.signals = signals }
 
     /// Starts listening. Does nothing when already started.
     public func start() {
         guard observers.isEmpty else { return }
-        let center = DistributedNotificationCenter.default()
+        let center = signals.distributed
         for (name, locked) in [("com.apple.screenIsLocked", true), ("com.apple.screenIsUnlocked", false)] {
             observers.append(center.addObserver(forName: Notification.Name(name), object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {

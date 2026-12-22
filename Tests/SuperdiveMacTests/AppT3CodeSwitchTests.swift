@@ -39,14 +39,14 @@ private struct NoSecrets: SecretStore {
         private let suite = "superdive.tests.t3switch.\(UUID().uuidString)"
 
         init(enabled: Bool, token: String?) throws {
-            settings = SettingsStore(defaults: try #require(UserDefaults(suiteName: suite)))
+            settings = SettingsStore(defaults: try #require(MemoryDefaults(suiteName: suite)))
             settings.app.t3Code.enabled = enabled
             settings.app.t3Code.serverURL = "http://127.0.0.1:3773"
             settings.app.hiddenApps = [HiddenApp(bundleID: "org.whispersystems.signal-desktop", name: "Signal")]
             controller = LiveSessionController(
                 settings: settings, keys: KeyStore(secrets: NoSecrets(), environment: [:], devFiles: []),
                 warmUpServices: { _ in }, diagnostics: nil, t3CodeClient: T3CodeClient(http: server),
-                t3CodeTokens: .inMemory(initialToken: token), hiddenApps: HiddenApps(), forgetSavedSteps: { _ in })
+                t3CodeTokens: .inMemory(initialToken: token), hiddenApps: HiddenApps(), forgetSavedSteps: { _ in }, signals: .quiet)
             let events = controller.events
             reading = Task { @MainActor [weak self] in
                 for await event in events { if case .reply(let text) = event { self?.replies.append(text) } }
@@ -56,7 +56,6 @@ private struct NoSecrets: SecretStore {
         func end() {
             controller.stop()
             reading?.cancel()
-            UserDefaults.standard.removePersistentDomain(forName: suite)
         }
     }
 

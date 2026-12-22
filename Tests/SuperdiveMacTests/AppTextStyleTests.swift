@@ -35,7 +35,7 @@ import struct SuperdiveCore.TypedTexts
     @MainActor
     @Test func settingsStorePersistsAcrossRelaunchesAndResetsToDefaults() throws {
         let suite = "superdive.tests.textstyle.\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suite))
+        let defaults = try #require(MemoryDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
 
         let first = SettingsStore(defaults: defaults)
@@ -65,7 +65,7 @@ import struct SuperdiveCore.TypedTexts
             func update(textStyle: OnScreenTextStyle) { style = textStyle }
         }
         let suite = "superdive.tests.textstyle.setup.\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suite))
+        let defaults = try #require(MemoryDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
 
         let store = SettingsStore(defaults: defaults)

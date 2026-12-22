@@ -166,7 +166,7 @@ private func until(_ condition: () -> Bool) async {
     let title = Step(kind: .type, text: "Groceries")
 
     init() {
-        let suite = UserDefaults(suiteName: "superdive.tests.hudmodel.\(UUID().uuidString)")!
+        let suite = MemoryDefaults(suiteName: "superdive.tests.hudmodel.\(UUID().uuidString)")!
         store = SettingsStore(defaults: suite)
         hud = HUDModel(session: session, settings: store)
         hud.endTyping = { [session] restore in
@@ -219,7 +219,7 @@ private func until(_ condition: () -> Bool) async {
 
     @Test func talkWhileATaskIsStillBeingPreparedPausesIt() {
         // Push to talk: the open mic never pauses (a correction said while the task runs is applied as it goes).
-        let store = SettingsStore(defaults: UserDefaults(suiteName: "superdive.tests.hud.\(UUID().uuidString)")!)
+        let store = SettingsStore(defaults: MemoryDefaults(suiteName: "superdive.tests.hud.\(UUID().uuidString)")!)
         store.app.voiceMode = .pushToTalk
         let hud = HUDModel(session: session, settings: store)
         // The request went off; the task's first state hasn't arrived (the HUD still knows only the last task's Done).
@@ -623,7 +623,7 @@ private func until(_ condition: () -> Bool) async {
 
     @Test func keepFocusSettingPersistsDefaultsAndSurvivesResetThresholds() throws {
         let suiteName = "superdive.tests.keepfocus.\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        let defaults = try #require(MemoryDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let initial = SettingsStore(defaults: defaults)

@@ -151,6 +151,8 @@ private func soon(_ condition: () async -> Bool) async -> Bool {
 @MainActor
 @Suite(.serialized) struct OpenMicListenerTests {
     private let mic = FedMicrophone()
+    /// Where this test's Mac tells of sleep and the lock.
+    private let signals = MacSignals.quiet
     private let sockets = ScriptedSockets()
     private let store: SettingsStore
     private let ears: Ears
@@ -158,13 +160,13 @@ private func soon(_ condition: () async -> Bool) async -> Bool {
     private let heard = Heard()
 
     init() {
-        store = SettingsStore(defaults: UserDefaults(suiteName: "superdive.tests.listener.\(UUID().uuidString)")!)
+        store = SettingsStore(defaults: MemoryDefaults(suiteName: "superdive.tests.listener.\(UUID().uuidString)")!)
         store.app.voiceMode = .openMic
         store.app.voiceLanguage = "et"
         ears = Ears(microphone: mic, computer: FedMicrophone(), makeSession: sockets.make)
         // A made-up key from the environment the store is given; nothing reaches ElevenLabs.
         let keys = KeyStore(secrets: MemorySecrets(), environment: ["ELEVENLABS_API_KEY": "test-only"], devFiles: [])
-        listener = Listener(ears: ears, keys: keys, settings: store, apps: NoApps())
+        listener = Listener(ears: ears, keys: keys, settings: store, apps: NoApps(), signals: signals)
         listener.onSentence = { [heard, listener] in
             heard.said.append(listener.said)
             heard.sentences.append(($0, $1))
@@ -872,11 +874,19 @@ private func soon(_ condition: () async -> Bool) async -> Bool {
 
         // The observers are wired: the Mac going to sleep (posted in this process only) closes it too.
         _ = try await openAndConnectAgain()
-        NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.willSleepNotification, object: nil)
+        signals.workspace.post(name: NSWorkspace.willSleepNotification, object: nil)
         #expect(await soon { !listener.micLive })
         #expect(heard.systemStops == 2)
     }
 
+        _ = try await openAndConnectAgain()
+        signals.distributed.post(name: Notification.Name("com.apple.screenIsLocked"), object: nil)
+        #expect(await soon { !listener.micLive })
+        #expect(heard.systemStops == 3)
+        // The app itself listens to the Mac's.
+        let real = MacSignals.real
+        #expect(real.workspace === NSWorkspace.shared.notificationCenter && real.distributed === DistributedNotificationCenter.default())
+        #expect(real.hearsInput)
     @Test func lockingOrSleepingNotifiesSystemStopEvenWhenMicIsClosed() {
         #expect(!listener.micLive)
         listener.system(.screenLocked)

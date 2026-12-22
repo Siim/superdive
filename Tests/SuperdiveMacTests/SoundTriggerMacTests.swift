@@ -251,7 +251,7 @@ private func makeSilenceBuffer(sampleRate: Double = 16_000, frames: AVAudioFrame
 @Suite(.serialized) struct SoundTriggerAppWiringTests {
     @Test func settingsStorePersistsSoundTriggersAndDefaultsOff() {
         let suite = "superdive.tests.soundtriggers.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suite)!
+        let defaults = MemoryDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
 
         let store = SettingsStore(defaults: defaults)
@@ -268,7 +268,7 @@ private func makeSilenceBuffer(sampleRate: Double = 16_000, frames: AVAudioFrame
 
     @Test func listenerKeepsSoundAnalysisOffUntilOptedInWithEnabledRuleAndEnforcesGuards() async {
         let suite = "superdive.tests.soundlistener.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suite)!
+        let defaults = MemoryDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
 
         let store = SettingsStore(defaults: defaults)
@@ -278,7 +278,7 @@ private func makeSilenceBuffer(sampleRate: Double = 16_000, frames: AVAudioFrame
             SoundScriptedSocket(config: config)
         }
         let keys = KeyStore(secrets: SoundMemorySecrets(), environment: ["ELEVENLABS_API_KEY": "test-only"], devFiles: [])
-        let listener = Listener(ears: ears, keys: keys, settings: store, apps: SoundNoApps())
+        let listener = Listener(ears: ears, keys: keys, settings: store, apps: SoundNoApps(), signals: .quiet)
 
         var currentApp: (name: String?, bundleID: String?) = ("Mail", "com.apple.mail")
         var busy = false

@@ -66,7 +66,7 @@ import enum SuperdiveCore.SuperdiveError
 
     init() {
         hud = HUDModel(session: session, settings: SettingsStore(
-            defaults: UserDefaults(suiteName: "superdive.tests.phone.\(UUID().uuidString)")!))
+            defaults: MemoryDefaults(suiteName: "superdive.tests.phone.\(UUID().uuidString)")!))
         hud.autoHides = false
         hud.endTyping = { _ in }
     }

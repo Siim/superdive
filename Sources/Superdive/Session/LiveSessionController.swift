@@ -246,7 +246,7 @@ final class LiveSessionController: SessionController {
     @ObservationIgnored private let activate: (NSRunningApplication) -> Void
     @ObservationIgnored private let gate = ReviewGate()
     /// Not private, as the tests feed it: input given on this Mac to test it would be real.
-    @ObservationIgnored let monitor = TakeoverMonitor()
+    @ObservationIgnored let monitor: TakeoverMonitor
     /// Nothing opens the microphone of a locked Mac.
     @ObservationIgnored private let screenIsLocked: () -> Bool
     @ObservationIgnored private var hudFrame: HUDFrameBox?
@@ -318,7 +318,8 @@ final class LiveSessionController: SessionController {
     @ObservationIgnored private var prewarmedT3ThisUtterance = false
     /// Pauses a running task when the screen locks.
     /// Not private, as the tests lock the Mac through it.
-    @ObservationIgnored let screenLock = ScreenLockMonitor()
+    @ObservationIgnored let screenLock: ScreenLockMonitor
+    @ObservationIgnored private let signals: MacSignals
     /// Clears recent-task memory on screen lock, system sleep, mic mute, Brain/model/key change, or user request.
     @ObservationIgnored private var recentLifecycle: RecentTasksLifecycle!
     /// Opt-in: going on by itself once the user lets go after taking over.
@@ -564,8 +565,12 @@ final class LiveSessionController: SessionController {
              $0.activate()
          },
          ears customEars: Ears? = nil,
-         dictationField: any DictationTyping = DictatingField()) {
+         dictationField: any DictationTyping = DictatingField(),
+         signals: MacSignals = .real) {
         self.settings = settings
+        self.signals = signals
+        monitor = TakeoverMonitor(signals: signals)
+        screenLock = ScreenLockMonitor(signals: signals)
         // Before anything can look at the screen.
         hiddenApps.set(settings.app.hiddenApps)
         self.hiddenApps = hiddenApps
@@ -618,7 +623,7 @@ final class LiveSessionController: SessionController {
                 localModelID: localModelIDProvider,
                 secondaryLanguage: secondaryLanguageProvider
             )
-        listener = Listener(ears: ears, keys: keys, settings: settings)
+        listener = Listener(ears: ears, keys: keys, settings: settings, signals: signals)
         (events, continuation) = AsyncStream.makeStream(of: PilotEvent.self)
         hudDictationField = HUDDictationField(elsewhere: dictationField) { [weak self] in self?.hud }
         dictation = Dictation(field: hudDictationField) { [weak self] in await self?.makeDictationRewriter() }
@@ -740,7 +745,8 @@ final class LiveSessionController: SessionController {
             self?.clearRecentTasks()
             self?.later?.forgetResults()
         }
-        recentLifecycle = RecentTasksLifecycle(settings: settings, readKey: { [keys] in keys.key($0) }) { [weak self] _ in
+        recentLifecycle = RecentTasksLifecycle(settings: settings, readKey: { [keys] in keys.key($0) },
+                                               workspaceCenter: signals.workspace, distributedCenter: signals.distributed) { [weak self] _ in
             self?.clearRecentTasks()
         }
         trackUserApp()
@@ -3383,8 +3389,8 @@ final class LiveSessionController: SessionController {
     private func trackUserApp() {
         let own = ProcessInfo.processInfo.processIdentifier
         if let front = NSWorkspace.shared.frontmostApplication, front.processIdentifier != own { userApp = front }
-        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification,
-                                                          object: nil, queue: .main) { [weak self] note in
+        signals.workspace.addObserver(forName: NSWorkspace.didActivateApplicationNotification,
+                                      object: nil, queue: .main) { [weak self] note in
             let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
             MainActor.assumeIsolated {
                 guard let self, let app, app.processIdentifier != own else { return }

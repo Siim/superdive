@@ -14,7 +14,7 @@ import struct SuperdiveCore.Step
 
     init() {
         hud = HUDModel(session: session, settings: SettingsStore(
-            defaults: UserDefaults(suiteName: "superdive.tests.cardhud.\(UUID().uuidString)")!))
+            defaults: MemoryDefaults(suiteName: "superdive.tests.cardhud.\(UUID().uuidString)")!))
         hud.autoHides = false
         hud.endTyping = { _ in }
     }

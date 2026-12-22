@@ -386,7 +386,7 @@ private struct NoSecrets: SecretStore {
     private func run(_ prepare: (SettingsStore) -> Void = { _ in },
                      _ body: (LiveSessionController, SettingsStore, Box) async throws -> Void) async throws {
         let suite = "superdive.tests.dictation.\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suite))
+        let defaults = try #require(MemoryDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         let settings = SettingsStore(defaults: defaults)
         settings.app.voiceMode = .pushToTalk
@@ -405,7 +405,7 @@ private struct NoSecrets: SecretStore {
             makeBrain: { _ in box.brains.withLock { $0 += 1 }; return box.brain }, diagnostics: nil,
             // In memory: a failed expectation prints the session, and the real store would ask for the Keychain.
             t3CodeTokens: .inMemory(), screenIsLocked: { box.locked.withLock { $0 } }, ears: ears,
-            dictationField: DictatingField(accessibility: box.app, keys: box.app.keys))
+            dictationField: DictatingField(accessibility: box.app, keys: box.app.keys), signals: .quiet)
         try await body(controller, settings, box)
         controller.stop()
         controller.shutdown()

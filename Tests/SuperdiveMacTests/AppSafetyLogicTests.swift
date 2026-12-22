@@ -347,7 +347,7 @@ import Testing
     @Test func hudNeverCountsDownOnSensitiveReviewAndMasksReplies() {
         let session = HUDTestSession()
         session.confirmMode = .countdown(.seconds(5))
-        let hud = HUDModel(session: session, settings: SettingsStore(defaults: UserDefaults(suiteName: "superdive.tests.sensitive.\(UUID().uuidString)")!))
+        let hud = HUDModel(session: session, settings: SettingsStore(defaults: MemoryDefaults(suiteName: "superdive.tests.sensitive.\(UUID().uuidString)")!))
         let step = Step(kind: .type, text: "email the card number 4111 1111 1111 1111")
         [PilotEvent.state(.routing), .state(.acting), .confirm(step), .state(.confirming)].forEach(hud.apply)
         #expect(hud.phase == .needsYou)

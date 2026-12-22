@@ -786,7 +786,7 @@ private struct LifecycleNoOpKeyTransport: KeyTestTransport {
 @MainActor
 @Suite struct RecentTasksLifecycleTests {
     private func makeStore() -> SettingsStore {
-        SettingsStore(defaults: UserDefaults(suiteName: "superdive.tests.recent-lifecycle.\(UUID().uuidString)")!)
+        SettingsStore(defaults: MemoryDefaults(suiteName: "superdive.tests.recent-lifecycle.\(UUID().uuidString)")!)
     }
 
     private func untilOnMain(_ condition: () -> Bool) async {
@@ -899,7 +899,7 @@ private struct LifecycleNoOpKeyTransport: KeyTestTransport {
 
     @Test func settingsStoreMigratesLegacyV1TaskCapsOnceWithoutOverwritingCustomValues() throws {
         let suiteName = "superdive.test.capsMigration.\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        let defaults = try #require(MemoryDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         var legacy = PilotSettings()
@@ -1047,7 +1047,7 @@ private final class AtomicScanCounter: Sendable {
 
     @Test func stopSpeakingClearsSelfSpeakingRecordsEchoTailAndStaleFalseNeverClobbersNewerReply() async throws {
         let suite = "superdive.tests.wave2b.tts.\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suite))
+        let defaults = try #require(MemoryDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
 
         let settings = SettingsStore(defaults: defaults)
@@ -1067,8 +1067,7 @@ private final class AtomicScanCounter: Sendable {
             settings: settings,
             keys: keys,
             speaker: speaker,
-            ears: ears
-        )
+            ears: ears, signals: .quiet)
         controller.overlay = overlay
 
         // 1. Start speaking reply 1 and wait until active playback starts.
@@ -1329,7 +1328,7 @@ private final class DictateTestSession: SessionController {
 
     @Test func dictatePressedAndReleasedSupportHoldToDictateAndTapToToggle() throws {
         let suite = "superdive.tests.dictate.hud.\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suite))
+        let defaults = try #require(MemoryDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
 
         let settings = SettingsStore(defaults: defaults)

@@ -311,7 +311,9 @@ struct LocalSpeechAndDictationTests {
     // MARK: Paste, on a clipboard of the test's own
 
     @MainActor private func clipboard(holding text: String) -> NSPasteboard {
-        let pasteboard = NSPasteboard.withUniqueName()
+        // Not `withUniqueName`: macOS gives two processes the same name now and then (9 of 24,000), and two test runs at once
+        // took the words off each other's clipboard.
+        let pasteboard = NSPasteboard(name: NSPasteboard.Name("superdive-tests-\(UUID().uuidString)"))
         pasteboard.clearContents()
         pasteboard.setString(text, forType: .string)
         return pasteboard

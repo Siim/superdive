@@ -200,7 +200,7 @@ private let onePassword = HiddenApp(bundleID: "com.1password.1password", name: "
     @MainActor
     @Test func theListIsSavedAndOlderSettingsHaveNone() throws {
         let suite = "superdive.tests.hidden.\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suite))
+        let defaults = try #require(MemoryDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         defaults.set(Data(#"{"showInDock":true}"#.utf8), forKey: SettingsStore.Keys.app)
         let store = SettingsStore(defaults: defaults)
@@ -222,7 +222,7 @@ private let onePassword = HiddenApp(bundleID: "com.1password.1password", name: "
 
     private func card(_ kind: ForegroundRequest.Kind) throws -> ReviewSummary {
         let hud = HUDModel(session: session, settings: SettingsStore(
-            defaults: UserDefaults(suiteName: "superdive.tests.hiddencard.\(UUID().uuidString)")!))
+            defaults: MemoryDefaults(suiteName: "superdive.tests.hiddencard.\(UUID().uuidString)")!))
         hud.autoHides = false
         hud.endTyping = { _ in }
         session.confirmMode = .countdown(.seconds(8))
@@ -292,14 +292,14 @@ private struct NoSecrets: SecretStore {
 
     private func rig(hiding saved: [HiddenApp] = []) throws -> Rig {
         let suite = "superdive.tests.hiddensession.\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suite))
+        let defaults = try #require(MemoryDefaults(suiteName: suite))
         let settings = SettingsStore(defaults: defaults)
         settings.app.hiddenApps = saved
         let hidden = HiddenApps()
         let forgotten = ForgottenApps()
         let controller = LiveSessionController(
             settings: settings, keys: KeyStore(secrets: NoSecrets(), environment: [:], devFiles: []),
-            warmUpServices: { _ in }, diagnostics: nil, hiddenApps: hidden, forgetSavedSteps: { apps in forgotten.apps.withLock { $0 += apps } })
+            warmUpServices: { _ in }, diagnostics: nil, hiddenApps: hidden, forgetSavedSteps: { apps in forgotten.apps.withLock { $0 += apps } }, signals: .quiet)
         let log = EventLog()
         let stream = controller.events
         let reading = Task { @MainActor in for await event in stream { log.events.append(event) } }

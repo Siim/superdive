@@ -436,7 +436,7 @@ private func until(_ condition: () -> Bool) async {
     let store: SettingsStore
 
     init() {
-        store = SettingsStore(defaults: UserDefaults(suiteName: "superdive.tests.openmic.\(UUID().uuidString)")!)
+        store = SettingsStore(defaults: MemoryDefaults(suiteName: "superdive.tests.openmic.\(UUID().uuidString)")!)
         store.app.voiceMode = .openMic
         hud = HUDModel(session: session, settings: store)
         hud.endTyping = { [session] restore in session.calls.append("endTyping \(restore)") }
@@ -935,7 +935,7 @@ private struct SpeechStartNoApps: AppCatalog {
 
     @Test func listenerOnSpeechStartFiresOnArmedToStreamingTransition() async throws {
         let suite = "superdive.tests.wave2b.speechstart.\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suite))
+        let defaults = try #require(MemoryDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
 
         let settings = SettingsStore(defaults: defaults)
@@ -945,7 +945,7 @@ private struct SpeechStartNoApps: AppCatalog {
         let ears = Ears(microphone: mic, computer: SpeechStartTestMic()) { config in
             KeytermTestSocket(config: config)
         }
-        let listener = Listener(ears: ears, keys: keys, settings: settings, apps: SpeechStartNoApps())
+        let listener = Listener(ears: ears, keys: keys, settings: settings, apps: SpeechStartNoApps(), signals: .quiet)
         var speechStarts = 0
         listener.onSpeechStart = { speechStarts += 1 }
 
