@@ -2164,7 +2164,7 @@ public actor Pilot {
                 first = TurnFeed.finished(preset, emit: emitter)
                 // An agent's steps are its own words, never the user's say-so.
                 userDirected = agentScope == nil
-            } else if !isContinuation, agentScope == nil, let command = Grammar.parse(request, apps: grammarApps) ?? scrolledBefore {
+            } else if !isContinuation, agentScope == nil, let command = scrolledBefore ?? Grammar.parse(request, apps: grammarApps) {
                 // Not for an agent: among the commands are ones that change what Superdive remembers.
                 recipeRun = nil
                 if await adoptSingleStepSpeculation(for: request, step: command.step) {
