@@ -65,7 +65,7 @@ public struct AppTraits: Sendable, Equatable {
     public var category: String?
     /// A Chromium browser (the bundle IDs whose Accessibility tree Superdive switches on).
     public var isChromium: Bool
-    /// Ships `Electron Framework.framework`.
+    /// Ships `Electron Framework.framework`, or is known to run on it (Discord's app fetches the framework later).
     public var isElectron: Bool
     /// Has `UIDeviceFamily` in its Info.plist, or is an iOS app wrapped for the Mac (`WrappedBundle`).
     public var isCatalyst: Bool
@@ -199,8 +199,14 @@ public protocol Stage: Sendable {
     /// The NSWorkspace frontmost pid and the system-wide AXFocusedApplication pid.
     func userPIDs() async -> Set<Int32>
     func appClass(of app: AppInfo) async -> AppClass
+    /// The same, knowing the window: `.opaque` when it shows nothing Superdive can read. Defaults to the app's class.
+    func appClass(in target: TargetWindow) async -> AppClass
     /// Eyes, Accessibility and Hands for a venue. `.foreground` returns today's adapters unchanged.
     func ports(for venue: Venue) -> VenuePorts
     /// After the user's OK: activates the target (NSRunningApplication.activate, then AX frontmost, as openApp does).
     func bringForward(_ target: TargetWindow) async -> Bool
+}
+
+extension Stage {
+    public func appClass(in target: TargetWindow) async -> AppClass { await appClass(of: target.app) }
 }

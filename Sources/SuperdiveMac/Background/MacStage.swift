@@ -22,19 +22,26 @@ public final class MacStage: Stage, Sendable {
     private let sensitiveApps: [String]
     private let targetFinder: TargetFinder
     private let makeBackgroundHands: BackgroundHandsFactory
+    private let windowHasContent: @Sendable (TargetWindow) async -> Bool?
+    /// The focus watch of the background hands in use, which may go on for a second after their last action.
+    private let activeSentinel = Mutex<FocusSentinel?>(nil)
     private let activeBackgroundEyes = Mutex<TaskEyes?>(nil)
 
     public init(foregroundEyes: any Eyes, foregroundAccessibility: AXAccessibility = .shared,
                 foregroundHands: any Hands, service: ServiceSettings = ServiceSettings(),
                 sensitiveApps: [String] = PilotSettings.builtInSensitiveApps,
                 targetFinder: TargetFinder = TargetFinder(),
-                backgroundHands: @escaping BackgroundHandsFactory = { _, _, _ in MacStage.defaultUnavailableHands }) {
+                backgroundHands: @escaping BackgroundHandsFactory = { _, _, _ in MacStage.defaultUnavailableHands },
+                windowHasContent: @escaping @Sendable (TargetWindow) async -> Bool? = {
+                    await ScopedAccessibility(target: $0).hasContent()
+                }) {
         self.foregroundEyes = foregroundEyes
         self.foregroundAccessibility = foregroundAccessibility
         self.foregroundHands = foregroundHands
         self.service = service
         self.sensitiveApps = sensitiveApps
         self.targetFinder = targetFinder
+        self.windowHasContent = windowHasContent
         self.makeBackgroundHands = backgroundHands
     }
 
@@ -60,6 +67,15 @@ public final class MacStage: Stage, Sendable {
 
     public func appClass(of app: AppInfo) async -> AppClass {
         AppClassifier.appClass(of: app, sensitiveApps: sensitiveApps)
+    }
+
+    public func appClass(in target: TargetWindow) async -> AppClass {
+        let known = await appClass(of: target.app)
+        // Read only for an app that could run behind: the others stay in front whatever their window shows, and a
+        // Chromium or Electron window is empty until its app has been asked to fill it.
+        guard !AppClass.frontOnly.contains(known), !AppClass.unmeasured.contains(known),
+              await windowHasContent(target) == false else { return known }
+        return AppClassifier.appClass(of: target.app, sensitiveApps: sensitiveApps, hasAXContent: false)
     }
 
     public func ports(for venue: Venue) -> VenuePorts {

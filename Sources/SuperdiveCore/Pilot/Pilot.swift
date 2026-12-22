@@ -2586,7 +2586,7 @@ public actor Pilot {
         guard let target = await stage.target(in: candidate) else { return nil }
         if target.app.pid != 0, userPIDs.contains(target.app.pid) { return nil }
         if isSensitive(target.app, owners: []) || isAlwaysInFront(target.app) { return nil }
-        let appClass = await stage.appClass(of: target.app)
+        let appClass = await stage.appClass(in: target)
         if AppClass.frontOnly.contains(appClass) || AppClass.unmeasured.contains(appClass) { return nil }
         return (target, appClass)
     }

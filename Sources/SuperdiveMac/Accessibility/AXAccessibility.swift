@@ -422,6 +422,7 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
     /// Cached by immutable bundle path so filesystem probes never repeat on the serial AX queue.
     static func preparationAttributes(bundleID: String?, bundleURL: URL?) -> [String] {
         guard let bundleURL else {
+            if AppClassifier.isKnownElectron(bundleID) { return ["AXManualAccessibility", "AXEnhancedUserInterface"] }
             if let bundleID, chromiumBundleIDs.contains(bundleID) {
                 return ["AXEnhancedUserInterface"]
             }
@@ -432,7 +433,7 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
             return cached
         }
         let result: [String]
-        if isElectron(bundleURL: bundleURL) {
+        if AppClassifier.isKnownElectron(bundleID) || isElectron(bundleURL: bundleURL) {
             result = ["AXManualAccessibility", "AXEnhancedUserInterface"]
         } else if let bundleID, chromiumBundleIDs.contains(bundleID) {
             result = ["AXEnhancedUserInterface"]

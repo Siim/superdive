@@ -129,6 +129,8 @@ private final class FakeStage: Stage, @unchecked Sendable {
         "com.apple.mail": .appKit,
         "com.google.Chrome": .chromium,
     ])
+    /// What a window's own content makes of its app, by window ID.
+    let windowClasses = Locked<[UInt32: AppClass]>([:])
     let userPIDList = Locked<Set<Int32>>([testApp.pid])
     let bringForwardResult = Locked(true)
     let broughtForward = Locked<[TargetWindow]>([])
@@ -154,6 +156,11 @@ private final class FakeStage: Stage, @unchecked Sendable {
     func appClass(of app: AppInfo) async -> AppClass {
         if let bundleID = app.bundleID, let known = classes.get()[bundleID] { return known }
         return .appKit
+    }
+
+    func appClass(in target: TargetWindow) async -> AppClass {
+        if let known = windowClasses.get()[target.windowID] { return known }
+        return await appClass(of: target.app)
     }
 
     func ports(for venue: Venue) -> VenuePorts {
