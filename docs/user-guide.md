@@ -83,6 +83,35 @@ In **Settings… › Listening**, you can pick a **Secondary language** (for exa
 
 Dictate (⌥D) puts your words into the focused text field sentence by sentence, also across pauses to think, and stops by itself after 20 seconds of silence. An open mic pauses meanwhile and comes back afterwards. Your clipboard is left as it was. If no text field takes the words, they stay on the clipboard and the HUD says so: press ⌘V where you want them. Superdive never dictates into password fields.
 
+#### Changing what you dictated
+
+While you dictate, say one of these on its own, with a short pause before it:
+
+| Say | In Estonian | What happens |
+|---|---|---|
+| "scratch that", "delete that" | "kustuta see" | Removes the last thing you dictated. Say it again to remove the one before. Right after a change, it puts your words back instead. |
+| "make it shorter" (longer, more formal, less formal, friendlier, more polite, simpler) | "tee lühemaks" (pikemaks, ametlikumaks, vabamaks, sõbralikumaks, viisakamaks, lihtsamaks) | Rewrites it |
+| "fix the grammar" | "paranda grammatika" | Fixes grammar, spelling and punctuation, nothing else |
+| "make that a list", "make that a numbered list" | "tee sellest nimekiri" | One item per line |
+| "translate that to Estonian" | "tõlgi see inglise keelde" | Translates it into one of 20 languages |
+| "new line", "new paragraph" | "uus rida", "uus lõik" | Starts a new line. It never presses Return, so it doesn't send a message. In a terminal nothing is typed, as a new line could run a command. |
+
+**To type those very words**, say "type" first (in Estonian "kirjuta"): "type scratch that" types "Scratch that". With other words around them they are typed too: "scratch that idea" is just text.
+
+A rewrite is for everything you have dictated since you pressed Dictate, as long as it still stands together right before the cursor. If you pressed Dictate again and haven't said anything new, it is for what you dictated before. The HUD shows "Making it shorter…" meanwhile. If no answer comes within 12 seconds, your text stays as it was.
+
+Superdive only changes text it typed itself, and only while it can see that text right before the cursor. If you have typed, clicked or moved since, or the app doesn't show its text (some web editors don't), the HUD says so and nothing changes. It remembers what it typed until two minutes after you finish, so you can also press Dictate again and say "scratch that".
+
+#### Speak one language, type another
+
+In **Settings… › Words › Type in**, pick a language, or say "dictate in English" ("dikteeri inglise keeles") to Superdive or while you dictate. The HUD then shows "Dictating in English…", and each sentence goes in translated. The language you speak has to be set in **Settings… › Listening**: with only English there, English is typed as you say it and nothing is translated. If the translation fails or isn't there 3 seconds after you said the sentence, your own words go in and the HUD says so. To turn it off, choose **Same as spoken**, which is the default, or say "dictate as spoken" ("dikteeri nagu räägin").
+
+#### Your names and terms
+
+If names come out wrong, list them in **Settings… › Words**, one per line, written the way you want them. "super scribe" then becomes "Superscribe", in dictation and in requests, with ElevenLabs and on your Mac. If something quite different is heard, put that in front: `hau gas = Haugas`. You can also say "add Haugas to my words" ("lisa Haugas minu sõnadesse") or "remove Haugas from my words" ("eemalda Haugas minu sõnadest").
+
+Only whole words with the same letters are changed. A name that is also an ordinary word is always written your way, so leave out names like Mark or Rose if you use the words too. Very common small words ("it", "will") are left as they were heard. ElevenLabs also gets the list as a hint, which the on-device models can't take.
+
 ### Speech on your Mac
 
 In **Settings… › Listening** (or Setup), choose **On-Device** to turn speech into text on your Mac instead of with ElevenLabs. It needs no ElevenLabs key, and your audio never leaves the Mac. Pick a model to download, such as Kroko English (71 MB) or TalTech Estonian & English (156 MB); models Superscribe Lite has already downloaded are used as they are.
@@ -253,6 +282,7 @@ Open **Settings…** from the menu bar. Changes are saved as you make them.
 | Staying in control | Before sending, deleting, paying or posting: **Ask me every time**, **Count down, then go ahead** (5 s by default) or **Never ask (fully automatic)**; Keep focus in Superdive; go on by itself after you let go of the mouse (off by default) |
 | Background mode | Work in the background when possible (off by default); use private event routing for clicks (off by default); apps that always stay in front |
 | Listening | Voice: open mic (the default), push to talk or wake phrase; **Ignore background & side talk** (open mic only, on by default; turn off when working alone so every sentence is taken); primary **Language** (Mac default, specific language, or **Detect automatically**, which enables Scribe v3 Live automatic multilingual code-switching via `multilang_mode`); **Secondary language** (e.g. Estonian + English) to constrain Scribe v3 Live to two languages for faster mid-sentence code-switching; listen to computer audio, so you can say "reply to what she just said" (kept in memory for 5 minutes only). |
+| Words | Your names and terms, one per line, and **Type in**: the language Dictate types (Same as spoken by default), see [Dictating](#dictating) |
 | Voice replies & Subtitles | Optional ElevenLabs v4 streaming TTS (`eleven_v4_turbo` by default, off by default): enable or disable spoken answers, pick a voice, model and speed; also toggleable by voice or the HUD speaker button |
 | Sound triggers | Off by default. On-device Apple SoundAnalysis listens on the session mic for sounds such as a snap and runs a standing rule ("when I snap, send the draft"). Triggered commands go through the same review rules as any other request |
 | On-screen text | Text colour, background and size for replies, callouts and floating subtitles (WCAG AA 4.5:1 contrast checked; also adjustable by voice in English or Estonian) |
