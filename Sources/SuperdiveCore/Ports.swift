@@ -88,6 +88,13 @@ public protocol Accessibility: Sendable {
     /// Where dictated text would land: whether that is a password field, and what stands before the caret. Nil when
     /// nothing is known about the focus.
     func dictationTarget() async -> DictationTarget?
+    /// Whether `piece`, typed by dictation, still stands right before the caret of the focused field, exactly.
+    func dictatedStanding(of piece: DictatedPiece) async -> DictationStanding
+    /// Selects `piece` when it stands (`dictatedStanding`) and reads the selection back: `.stands` means that exactly
+    /// `piece` is selected now. Anything else leaves the caret where it was.
+    func selectDictated(_ piece: DictatedPiece) async -> DictationStanding
+    /// Puts the caret back after `piece` when `piece` is still selected (nothing replaced it).
+    func deselectDictated(_ piece: DictatedPiece) async
 }
 
 /// The focused element, as far as dictation needs to know it (`Accessibility.dictationTarget`).
@@ -102,10 +109,13 @@ public struct DictationTarget: Sendable, Equatable {
     /// The focused element, or one around it, is a password field.
     public var isSecure: Bool
     public var caret: Caret
+    /// Where typed text would start, nil when the app doesn't say.
+    public var place: DictationPlace?
 
-    public init(isSecure: Bool, caret: Caret) {
+    public init(isSecure: Bool, caret: Caret, place: DictationPlace? = nil) {
         self.isSecure = isSecure
         self.caret = caret
+        self.place = place
     }
 
     /// What stands before `location` (UTF-16, as Accessibility counts) in `text`.
@@ -129,6 +139,9 @@ extension Accessibility {
     public func selectedItemCount() async -> Int? { nil }
     public func recipientFieldValue() async -> String? { nil }
     public func dictationTarget() async -> DictationTarget? { nil }
+    public func dictatedStanding(of piece: DictatedPiece) async -> DictationStanding { .unreadable }
+    public func selectDictated(_ piece: DictatedPiece) async -> DictationStanding { .unreadable }
+    public func deselectDictated(_ piece: DictatedPiece) async {}
 }
 
 /// Jev: fast typed decisions.

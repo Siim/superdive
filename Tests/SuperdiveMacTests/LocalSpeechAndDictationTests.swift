@@ -331,6 +331,14 @@ struct LocalSpeechAndDictationTests {
         #expect(pasteboard.string(forType: .string) == "dictated")
     }
 
+    /// An edit no app took: nothing of it is left behind.
+    @Test @MainActor func aReplacementNoAppTakesGivesTheClipboardBack() async {
+        let pasteboard = clipboard(holding: "copied earlier")
+        defer { pasteboard.releaseGlobally() }
+        #expect(!(await DictationInserter.paste("shorter", on: pasteboard, limit: .milliseconds(100), keep: false) {}))
+        #expect(pasteboard.string(forType: .string) == "copied earlier")
+    }
+
     @Test @MainActor func somethingCopiedDuringThePasteIsKept() async {
         let pasteboard = clipboard(holding: "copied earlier")
         defer { pasteboard.releaseGlobally() }
@@ -361,13 +369,13 @@ struct LocalSpeechAndDictationTests {
         let paste: @Sendable (String) async -> Bool = { text in pasted.withLock { $0.append(text) }; return true }
         let notes = StubAccessibility(app: AppInfo(name: "Notes"), target: DictationTarget(isSecure: false, caret: .after("o")))
         #expect(await DictationInserter.insert("  world  ", accessibility: notes, paste: paste)
-                == .inserted(characterCount: 6, appName: "Notes"))
+                == .inserted(DictatedPiece(text: " world", place: nil), appName: "Notes"))
         // An editor Accessibility can't read: only a sentence that follows another gets a space.
         let slack = StubAccessibility(app: AppInfo(name: "Slack"), target: nil)
         #expect(await DictationInserter.insert("ship it", accessibility: slack, paste: paste)
-                == .inserted(characterCount: 7, appName: "Slack"))
+                == .inserted(DictatedPiece(text: "ship it", place: nil), appName: "Slack"))
         #expect(await DictationInserter.insert("right away.", accessibility: slack, continues: true, paste: paste)
-                == .inserted(characterCount: 12, appName: "Slack"))
+                == .inserted(DictatedPiece(text: " right away.", place: nil), appName: "Slack"))
         #expect(pasted.withLock { $0 } == [" world", "ship it", " right away."])
 
         #expect(await DictationInserter.insert(" lost? ", accessibility: slack, continues: true) { _ in false }

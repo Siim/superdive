@@ -162,8 +162,94 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
                   let selection = AX.range(AX.attribute(focused, AX.selectedTextRange)) else {
                 return DictationTarget(isSecure: false, caret: .unknown)
             }
-            return DictationTarget(isSecure: false, caret: DictationTarget.caret(in: text, at: selection.location))
+            return DictationTarget(isSecure: false, caret: DictationTarget.caret(in: text, at: selection.location),
+                                   place: Self.place(in: focused, at: selection.location))
         }
+    }
+
+    // MARK: Dictated text
+
+    /// The focused field's text and selection, for telling whether something dictated still stands there.
+    private struct FocusedText {
+        let element: AXUIElement
+        let value: String
+        let selection: CFRange
+        let caret: DictationPlace
+    }
+
+    /// On `queue`. Fails with why the text can't be told.
+    private func focusedText() -> Result<FocusedText, DictationRefusal> {
+        guard !IsSecureEventInputEnabled() else { return .failure(.secure) }
+        guard let focused = focusedAXElement(), let secure = Self.isSecure(focused) else { return .failure(.unreadable) }
+        guard !secure else { return .failure(.secure) }
+        guard let value = AX.string(AX.attribute(focused, AX.value)),
+              let selection = AX.range(AX.attribute(focused, AX.selectedTextRange)),
+              let caret = Self.place(in: focused, at: selection.location) else { return .failure(.unreadable) }
+        return .success(FocusedText(element: focused, value: value, selection: selection, caret: caret))
+    }
+
+    private enum DictationRefusal: Error {
+        case unreadable, secure
+
+        var standing: DictationStanding { self == .secure ? .secure : .unreadable }
+    }
+
+    private static func place(in element: AXUIElement, at location: Int) -> DictationPlace? {
+        AX.pid(element).map { DictationPlace(pid: $0, field: CFHash(element), location: location) }
+    }
+
+    public func dictatedStanding(of piece: DictatedPiece) async -> DictationStanding {
+        guard piece.place != nil else { return isSecureInputActive() ? .secure : .unreadable }
+        return await onQueue {
+            switch self.focusedText() {
+            case .failure(let why): why.standing
+            case .success(let text):
+                text.selection.length == 0 && piece.stands(in: text.value, caret: text.caret) ? .stands : .changed
+            }
+        }
+    }
+
+    public func selectDictated(_ piece: DictatedPiece) async -> DictationStanding {
+        guard let start = piece.place, let end = piece.end, end.location > start.location else { return .unreadable }
+        let asked = await onQueue { () -> DictationStanding in
+            switch self.focusedText() {
+            case .failure(let why): return why.standing
+            case .success(let text):
+                guard text.selection.length == 0, piece.stands(in: text.value, caret: text.caret) else { return .changed }
+                return Self.select(start.location..<end.location, in: text.element) ? .stands : .unreadable
+            }
+        }
+        guard asked == .stands else { return asked }
+        // Browsers take a selection a moment later, and some editors say yes and don't: it counts once it reads back.
+        for _ in 0..<20 {
+            if await onQueue({ self.isSelected(piece) }) { return .stands }
+            try? await Task.sleep(for: .milliseconds(15))
+        }
+        await deselectDictated(piece)
+        return .unreadable
+    }
+
+    public func deselectDictated(_ piece: DictatedPiece) async {
+        await onQueue {
+            guard let end = piece.end, let text = try? self.focusedText().get(), Self.selection(of: text, is: piece) else { return }
+            _ = Self.select(end.location..<end.location, in: text.element)
+        }
+    }
+
+    /// On `queue`: exactly `piece` is selected, by its place and by the selected text itself.
+    private func isSelected(_ piece: DictatedPiece) -> Bool {
+        guard let text = try? focusedText().get(), Self.selection(of: text, is: piece),
+              let selected = AX.string(AX.attribute(text.element, AX.selectedText)) else { return false }
+        return DictatedPiece.same(selected, piece.text)
+    }
+
+    private static func selection(of text: FocusedText, is piece: DictatedPiece) -> Bool {
+        text.caret == piece.place && text.selection.length == piece.text.utf16.count
+    }
+
+    private static func select(_ range: Range<Int>, in element: AXUIElement) -> Bool {
+        guard let value = AX.makeRange(location: range.lowerBound, length: range.count) else { return false }
+        return AXUIElementSetAttributeValue(element, AX.selectedTextRange as CFString, value) == .success
     }
 
     /// How many items the focused list, outline, table or icon view has selected (Finder's files), nil when unknown. The

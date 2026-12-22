@@ -30,6 +30,14 @@ import enum SuperdiveCore.DiagnosticSessionKind
 import protocol SuperdiveCore.DiagnosticSink
 import enum SuperdiveCore.DiagnosticPauseCause
 import enum SuperdiveCore.DiagnosticVoiceGateResult
+import class SuperdiveCore.Dictation
+import enum SuperdiveCore.DictationCommand
+import struct SuperdiveCore.DictationLanguage
+import enum SuperdiveCore.DictationResult
+import protocol SuperdiveCore.DictationRewriting
+import class SuperdiveCore.DictationRewriter
+import enum SuperdiveCore.DictationSetting
+import protocol SuperdiveCore.DictationTyping
 import protocol SuperdiveCore.HarnessBrain
 import enum SuperdiveCore.KeepFocusMode
 import enum SuperdiveCore.LaterGrammar
@@ -166,6 +174,7 @@ final class LiveSessionController: SessionController {
     var micStaysOpen: Bool { listener.staysOpen }
     var micStreaming: Bool { listener.streaming }
     var isDictating: Bool { listener.dictating }
+    var dictationLead: String? { dictationWorking ?? dictationTarget.map { "Dictating in \($0.name)…" } }
     var computerAudioOn: Bool { listener.computerAudioOn }
     var scribeSeconds: Double { listener.scribeSeconds }
     /// True while ElevenLabs TTS is actively speaking a reply.
@@ -340,12 +349,30 @@ final class LiveSessionController: SessionController {
     @ObservationIgnored private var resumeOpenMicAfterDictation = false
     /// Active multi-sentence dictation run state (serialized clipboard paste queue + summary metadata).
     @ObservationIgnored private var dictationRunActive = false
-    @ObservationIgnored private var dictationInsertedCount = 0
-    @ObservationIgnored private var dictationLastAppName: String?
-    @ObservationIgnored private var dictationBlockedSecure = false
-    /// Sentences no app took (no text field had the focus), which are on the clipboard instead.
-    @ObservationIgnored private var dictationNotTaken = ""
+    /// What one dictation came to so far, for what the HUD says as it ends. Each has its own: a new one can start while
+    /// the last one's edit still waits for the model.
+    private final class DictationTally {
+        var inserted = 0
+        var appName: String?
+        var blockedSecure = false
+        /// Sentences no app took (no text field had the focus), which are on the clipboard instead.
+        var notTaken = ""
+        /// What the last sentence came to, when the text itself doesn't show it.
+        var notice: String?
+    }
+    @ObservationIgnored private var dictationTally = DictationTally()
+    /// The last sentence's turn. Each waits for the one before.
     @ObservationIgnored private var dictationInsertTask: Task<Void, Never>?
+    /// Bumped by Stop, sleep and the screen locking: sentences and changes from before it don't go in any more.
+    @ObservationIgnored private var dictationDrops = 0
+    /// A dictation that is ending has the open mic to bring back; one started meanwhile takes that over.
+    @ObservationIgnored private var dictationOwesOpenMic = false
+    /// Types what is dictated and changes it ("scratch that", "make it shorter").
+    @ObservationIgnored private var dictation: Dictation!
+    /// The language dictation translates into now, nil when it types what is said.
+    private var dictationTarget: DictationLanguage?
+    /// The change a model is making to dictated text now ("Making it shorter…").
+    private var dictationWorking: String?
     /// Bumped on every `setHUDFocused` transition so a stale release task cannot undo a subsequent open.
     @ObservationIgnored private var hudFocusGeneration = 0
     /// In-flight live steer delivery to `Pilot`: `setHUDFocused(false)` awaits it first so held stale keyboard steps
@@ -469,7 +496,8 @@ final class LiveSessionController: SessionController {
          speaker: ElevenLabsSpeaker = ElevenLabsSpeaker(),
          t3CodeClient: T3CodeClient = T3CodeClient(),
          t3CodeTokens: T3CodeTokenStore = T3CodeTokenStore(),
-         ears customEars: Ears? = nil) {
+         ears customEars: Ears? = nil,
+         dictationField: any DictationTyping = DictatingField()) {
         self.settings = settings
         self.pilotSettingsBox = PilotSettingsBox(settings.pilot)
         let speechEngineBox = SpeechEngineBox(Self.speechEngineSnapshot(from: settings.app))
@@ -517,6 +545,7 @@ final class LiveSessionController: SessionController {
             )
         listener = Listener(ears: ears, keys: keys, settings: settings)
         (events, continuation) = AsyncStream.makeStream(of: PilotEvent.self)
+        dictation = Dictation(field: dictationField) { [weak self] in await self?.makeDictationRewriter() }
         voice.host = self
         listener.isBusy = { [weak self] in self?.runner != nil }
         listener.keepsOpen = { [weak self] in self?.taskActing ?? false }
@@ -577,6 +606,7 @@ final class LiveSessionController: SessionController {
         listener.onDictation = { [weak self] text, isFinal in
             self?.handleDictatedText(text, isFinal: isFinal)
         }
+        listener.onDictationPartial = { [weak self] partial in self?.dictationHeard(partial) }
         listener.onEnd = { [weak self] problem in
             guard let self else { return }
             // A draft carried into voice that no sentence took goes back to the text field (Stop, mute and the screen
@@ -698,6 +728,7 @@ final class LiveSessionController: SessionController {
         let resolvedSessionKind: DiagnosticSessionKind = sessionKind ?? (origin == .typed ? .appTyped : .appVoice)
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
+        if handleDictationSetting(text, origin: origin) { return }
         if let voiceCommand = VoiceReplyCommand.parse(text) {
             handleVoiceReplyCommand(voiceCommand, utterance: text)
             return
@@ -901,16 +932,22 @@ final class LiveSessionController: SessionController {
         guard !listener.dictating else { return }
         cancelAutoResume()
         clearNotice()
-        resumeOpenMicAfterDictation = listener.staysOpen
+        resumeOpenMicAfterDictation = listener.staysOpen || dictationOwesOpenMic
+        dictationOwesOpenMic = false
         dictationRunActive = true
-        dictationInsertedCount = 0
-        dictationLastAppName = nil
-        dictationBlockedSecure = false
-        dictationNotTaken = ""
+        dictationTally = DictationTally()
+        updateDictationTarget()
         if let problem = listener.startDictation() {
             resumeOpenMicAfterDictation = false
             dictationRunActive = false
             return voiceFailed(problem)
+        }
+        let previous = dictationInsertTask, dictation = dictation!, translates = dictationTarget != nil
+        dictationInsertTask = Task {
+            await previous?.value
+            await dictation.begin()
+            // Its first sentence needs the model: that starts now, not once it is said, and nothing waits for it.
+            if translates { Task { await dictation.warmUp() } }
         }
     }
 
@@ -977,6 +1014,7 @@ final class LiveSessionController: SessionController {
         lastStopAt = .now
         resumeOpenMicAfterDictation = false
         dictationRunActive = false
+        dropDictation()
         stopSpeaking()
         clearListeningSubtitle()
         // The open mic stays open through Stop when there is a task to stop: Stop is for the task. What was being said
@@ -1288,6 +1326,7 @@ final class LiveSessionController: SessionController {
     private func systemStopped() {
         resumeOpenMicAfterDictation = false
         dictationRunActive = false
+        dropDictation(forgets: true)
         stopSpeaking()
         clearListeningSubtitle()
         voice.cutOff()
@@ -1295,7 +1334,7 @@ final class LiveSessionController: SessionController {
     }
 
     private func currentWarmConfig() -> WarmSessionConfig {
-        WarmSessionConfig(service: settings.service, instructions: settings.app.brainInstructions)
+        WarmSessionConfig(service: settings.service, instructions: settings.app.brainPreferences)
     }
 
     /// Clears the Pilot's recent-task memory, any unused plan made ahead from it, and open-mic continuation state.
@@ -1536,7 +1575,7 @@ final class LiveSessionController: SessionController {
     /// custom Brain instructions.
     static func makePilotSetup(service: ServiceSettings, pilot: PilotSettings, app: AppPreferences) -> PilotSetup {
         PilotSetup(settings: service.effectivePilotSettings(from: pilot),
-                   instructions: app.brainInstructions,
+                   instructions: app.brainPreferences,
                    textStyle: app.textStyle)
     }
 
@@ -1972,6 +2011,7 @@ final class LiveSessionController: SessionController {
     private func screenLocked() {
         resumeOpenMicAfterDictation = false
         dictationRunActive = false
+        dropDictation(forgets: true)
         stopSpeaking()
         clearListeningSubtitle()
         dropUnusedPlanAhead()
@@ -2488,6 +2528,7 @@ final class LiveSessionController: SessionController {
               Grammar.parseStandingRule(partial) == nil,
               Grammar.memoryCommand(partial) == nil,
               VoiceReplyCommand.parse(partial) == nil,
+              DictationSetting.parse(partial) == nil,
               T3CodeVoiceCommand.parse(partial) == nil,
               // "Every Friday at four, open …" isn't something to do now.
               !LaterGrammar.mayBecome(partial), LaterGrammar.parse(partial) == nil,
@@ -2855,34 +2896,53 @@ final class LiveSessionController: SessionController {
 
     private func handleDictatedText(_ rawText: String, isFinal: Bool) {
         clearListeningSubtitle()
-        let previous = dictationInsertTask
-        let task = Task { @MainActor [weak self] in
-            await previous?.value
-            guard let self else { return }
-            // The user's own focus, whatever app a task works in.
-            let outcome = await DictationInserter.insert(rawText, continues: self.dictationInsertedCount > 0)
-            switch outcome {
-            case .inserted(_, let appName):
-                self.dictationInsertedCount += 1
-                if let trimmed = appName?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
-                    self.dictationLastAppName = trimmed
-                }
-            case .notTaken(let text):
-                self.dictationNotTaken = VoiceRouting.join(self.dictationNotTaken, text)
-                DictationInserter.copy(self.dictationNotTaken)
-                if !isFinal { self.show(VoiceRouting.dictationCopiedNotice) }
-            case .blockedSecureInput:
-                self.dictationBlockedSecure = true
-                if !isFinal {
-                    self.show("Didn't dictate into password field", for: Self.confirmationDuration)
-                }
-            case .empty:
-                break
+        let command = DictationCommand.parse(rawText) ?? .words(rawText)
+        if case .setting(let setting) = command {
+            // For the sentences after it: those before it have taken their settings along.
+            let notice = apply(setting)
+            let previous = dictationInsertTask, tally = dictationTally
+            dictationInsertTask = Task {
+                await previous?.value
+                tally.notice = notice
             }
+        } else {
+            dictate(command, isFinal: isFinal)
         }
-        dictationInsertTask = task
         if isFinal {
             finishDictationRun(problem: nil)
+        }
+    }
+
+    /// Types or changes text in its turn, in the user's own focus, whatever app a task works in.
+    private func dictate(_ command: DictationCommand, isFinal: Bool) {
+        let previous = dictationInsertTask, dictation = dictation!, tally = dictationTally, drops = dictationDrops
+        let heardAt = ContinuousClock.now
+        let options = Dictation.Options(typeIn: dictationTarget?.code, vocabulary: settings.app.vocabulary)
+        dictationInsertTask = Task { @MainActor [weak self] in
+            await previous?.value
+            guard let self, self.dictationDrops == drops else { return }
+            let result = await dictation.take(command, heardAt: heardAt, options: options) { [weak self] working in
+                await self?.dictationWorks(on: working, drops: drops)
+            }
+            guard self.dictationDrops == drops else { return }
+            tally.notice = result.notice
+            switch result {
+            case .typed(let appName, _):
+                tally.inserted += 1
+                if let trimmed = appName?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+                    tally.appName = trimmed
+                }
+            case .notTaken(let text):
+                guard !text.isEmpty else { break }
+                tally.notTaken = VoiceRouting.join(tally.notTaken, text)
+                DictationInserter.copy(tally.notTaken)
+                if !isFinal { self.show(VoiceRouting.dictationCopiedNotice) }
+            case .secure:
+                tally.blockedSecure = true
+            default:
+                break
+            }
+            if !isFinal, let notice = result.notice { self.show(notice, for: Self.confirmationDuration) }
         }
     }
 
@@ -2890,18 +2950,16 @@ final class LiveSessionController: SessionController {
         let shouldResumeOpenMic = resumeOpenMicAfterDictation
         resumeOpenMicAfterDictation = false
         dictationRunActive = false
-        let pendingInsert = dictationInsertTask
-        Task { @MainActor [weak self] in
+        dictationOwesOpenMic = shouldResumeOpenMic
+        let pendingInsert = dictationInsertTask, dictation = dictation!, tally = dictationTally, drops = dictationDrops
+        // The mic is closed, but a change may still be on its way: the HUD goes on saying so.
+        if let dictationWorking { show(dictationWorking, for: Self.dictationWorkDuration) }
+        dictationInsertTask = Task { @MainActor [weak self] in
             await pendingInsert?.value
-            guard let self else { return }
-            let inserted = self.dictationInsertedCount
-            let appName = self.dictationLastAppName
-            let blockedSecure = self.dictationBlockedSecure
-            self.dictationInsertedCount = 0
-            self.dictationLastAppName = nil
-            self.dictationBlockedSecure = false
-            let notTaken = !self.dictationNotTaken.isEmpty
-            self.dictationNotTaken = ""
+            await dictation.finish()
+            // After Stop there is nothing more to say, and a new dictation has the HUD.
+            guard let self, self.dictationDrops == drops, !self.listener.dictating else { return }
+            self.dictationOwesOpenMic = false
             if !self.hasTask, self.runner == nil, self.hud?.isTaskActive == false {
                 self.hud?.dismiss()
             }
@@ -2909,12 +2967,14 @@ final class LiveSessionController: SessionController {
                 self.voiceFailed(problem)
                 return
             }
-            if notTaken {
+            if !tally.notTaken.isEmpty {
                 self.show(VoiceRouting.dictationCopiedNotice)
-            } else if blockedSecure && inserted == 0 {
+            } else if let notice = tally.notice {
+                self.show(notice, for: Self.confirmationDuration)
+            } else if tally.blockedSecure && tally.inserted == 0 {
                 self.show("Didn't dictate into password field", for: Self.confirmationDuration)
-            } else if inserted > 0 {
-                if let appName {
+            } else if tally.inserted > 0 {
+                if let appName = tally.appName {
                     self.show("Dictated into \(appName)", for: Self.confirmationDuration)
                 } else {
                     self.show("Dictated", for: Self.confirmationDuration)
@@ -2924,6 +2984,112 @@ final class LiveSessionController: SessionController {
                 self.restoreOpenMicIfNeeded()
             }
         }
+    }
+
+    // MARK: Changing dictated text
+
+    /// Longer than any change may take (`Dictation.Limits.edit`): its end takes the notice away.
+    static let dictationWorkDuration: Duration = .seconds(15)
+
+    private func dictationWorks(on working: String?, drops: Int) {
+        guard dictationDrops == drops, dictationWorking != working else { return }
+        dictationWorking = working
+        // While the mic is open the strip says it (`dictationLead`); a notice still up from before would hide it.
+        if let working, !listener.dictating { show(working, for: Self.dictationWorkDuration) } else { clearNotice() }
+    }
+
+    /// Stop, the screen locking or sleep: nothing said before it goes in after it, and no change still to come is made.
+    private func dropDictation(forgets: Bool = false) {
+        dictationDrops += 1
+        dictationOwesOpenMic = false
+        dictationWorking = nil
+        let dictation = dictation!
+        dictationInsertTask = Task {
+            await dictation.stop()
+            if forgets { await dictation.forget() }
+        }
+    }
+
+    /// Words being dictated: when they start like an edit that needs the model, it gets ready while they are finished.
+    private func dictationHeard(_ partial: String) {
+        guard dictationTarget == nil, DictationCommand.mayRewrite(partial) else { return }
+        warmDictationRewriter()
+    }
+
+    private func warmDictationRewriter() {
+        let dictation = dictation!
+        Task { await dictation.warmUp() }
+    }
+
+    /// The fastest route the user has set up, without rebuilding the engine under a running task.
+    private func makeDictationRewriter() -> (any DictationRewriting)? {
+        let groqKey = keys.key(.groq)
+        guard let engine = runner == nil ? currentEngine(jevKey: keys.key(.jev), groqKey: groqKey) : engine else { return nil }
+        let vision = settings.service.localVision
+        let hasGroq = groqKey?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+        let fast = vision.backend == .groq && hasGroq
+            ? DictationRewriter.Fast(engine.services.groqVisionEngine, model: vision.activeReflexModelID) : nil
+        return DictationRewriter(fast: fast, brain: Services.underlyingHarnessBrain(of: engine.brain) ?? engine.brain)
+    }
+
+    /// Settings › Words › Type in, unless that is the only language Scribe is told to listen for: then every sentence is
+    /// in it already, and no model has to look.
+    private func updateDictationTarget() {
+        let app = settings.app
+        let wanted = DictationLanguage(code: app.dictationLanguage)
+        let engine = app.effectiveSpeechEngine(hasElevenLabsKey: keys.key(.elevenLabs) != nil,
+                                               hasInstalledLocalModel: LocalSpeechModelManager.shared.hasAnyInstalledModel())
+        let onlyLanguage = engine == .elevenLabs && VoiceRouting.secondaryLanguages(
+            primarySetting: app.voiceLanguage, secondarySetting: app.secondaryVoiceLanguage).isEmpty
+            ? VoiceRouting.languageCode(setting: app.voiceLanguage) : nil
+        dictationTarget = wanted?.code == onlyLanguage ? nil : wanted
+    }
+
+    /// The setting a request changes. Never for a coding agent's words, nor for a schedule: only the user, now.
+    static func dictationSetting(in text: String, origin: RequestOrigin) -> DictationSetting? {
+        origin.alwaysAsks ? nil : DictationSetting.parse(text)
+    }
+
+    /// "Dictate in English", "add Haugas to my words", said or typed as a request. False for anything else.
+    private func handleDictationSetting(_ text: String, origin: RequestOrigin) -> Bool {
+        guard let setting = Self.dictationSetting(in: text, origin: origin) else { return false }
+        dropUnusedPlanAhead()
+        clearListeningSubtitle()
+        apply(setting)
+        // It asks to dictate, too. Not over a running task, whose keys would land among the words.
+        if case .typeIn = setting, runner == nil, !listener.dictating {
+            // Once the session this was said in has closed.
+            Task { [weak self] in
+                guard let self, self.runner == nil, !self.listener.dictating else { return }
+                if let hud = self.hud { hud.dictate() } else { self.startDictation() }
+            }
+        }
+        return true
+    }
+
+    /// Changes the setting and says so. Returns what it said.
+    @discardableResult
+    private func apply(_ setting: DictationSetting) -> String {
+        let notice: String
+        switch setting {
+        case .typeIn(let code):
+            settings.app.dictationLanguage = code
+            updateDictationTarget()
+            if let language = DictationLanguage(code: code) {
+                notice = "Dictation types in \(language.name) now. Say “dictate as spoken” to turn that off."
+                if listener.dictating, dictationTarget != nil { warmDictationRewriter() }
+            } else {
+                notice = "Dictation types what you say."
+            }
+        case .addWord(let word):
+            notice = settings.app.vocabulary.add(word)
+                ? "Added “\(word)” to your words." : "“\(word)” is in your words already."
+        case .removeWord(let word):
+            notice = settings.app.vocabulary.remove(word)
+                ? "Removed “\(word)” from your words." : "“\(word)” isn't in your words."
+        }
+        show(notice)
+        return notice
     }
 
     private func restoreOpenMicIfNeeded() {
@@ -2939,6 +3105,14 @@ final class LiveSessionController: SessionController {
             guard next != lastSpeechEngine else { return }
             lastSpeechEngine = next
             self.speechEngineBox.value = next
+        }
+        var lastVocabulary = settings.app.vocabulary
+        observeChanges { [weak self] in
+            guard let self else { return }
+            let vocabulary = self.settings.app.vocabulary
+            guard vocabulary != lastVocabulary else { return }
+            lastVocabulary = vocabulary
+            self.listener.wordsChanged()
         }
         var lastVoiceReplyEnabled = settings.app.voiceReply.enabled
         observeChanges { [weak self] in
@@ -3752,6 +3926,12 @@ extension LiveSessionController: SpokenRouterHost {
         planningAhead = false
         // A new task's words go through `submit`, which asks the same.
         if case .newTask = run {} else if takeLater(run.words, origin: origin) {
+            if plannedAhead, runner == nil { abandonPlanAhead() }
+            return
+        }
+        switch run {
+        case .newTask(let words), .correct(let words), .correctPaused(let words), .continueLast(let words):
+            guard handleDictationSetting(words, origin: origin) else { break }
             if plannedAhead, runner == nil { abandonPlanAhead() }
             return
         }

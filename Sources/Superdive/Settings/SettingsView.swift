@@ -60,6 +60,7 @@ struct SettingsView: View {
             VoiceReviewSettingsSection(settings: settings)
             backgroundSection
             listeningSection
+            WordsSettingsSection(settings: settings)
             voiceRepliesSection
             soundTriggersSection
             WebSitesSettingsSection(sites: $settings.app.webSites)

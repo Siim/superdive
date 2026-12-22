@@ -153,6 +153,17 @@ public enum ScribeCodec {
         keyterms(extra + apps.map(stripChannelSuffix))
     }
 
+    /// The same with the user's own `words` (Settings › Words) before the app names, but at most half of the budget, so
+    /// a long list doesn't push out the names of the apps that are asked for all day.
+    public static func speechKeyterms(apps: [String], words: [String]) -> [String] {
+        var characters = 0
+        let kept = keyterms(words).prefix(maxKeyterms / 2).prefix { word in
+            characters += word.count
+            return characters <= maxKeytermCharactersTotal / 2
+        }
+        return speechKeyterms(apps: apps, extra: ["Superdive"] + kept)
+    }
+
     /// Strips trailing parenthetical release-channel suffixes (e.g. `(Nightly)`, `(Beta)`, `(Canary)`, `(Preview)`,
     /// `(Dev)`, `(Alpha)`, `(Insiders)`, `(Insider)`, `(Staging)`) from an app name while leaving non-channel
     /// parentheticals intact.

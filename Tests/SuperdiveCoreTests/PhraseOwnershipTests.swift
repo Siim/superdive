@@ -8,7 +8,7 @@ import Testing
 /// Brain's.
 @Suite struct PhraseOwnershipTests {
     enum Owner: String, Sendable {
-        case voice, later, t3, rule, sound, windows, calendar, web, memory, app, scroll, keys, click, type, point, brain
+        case dictation, voice, later, t3, rule, sound, windows, calendar, web, memory, app, scroll, keys, click, type, point, brain
     }
 
     static let apps = ["Mail", "Safari", "Notes", "Calendar", "Finder", "Terminal", "Music", "Spotify", "Google Chrome", "Messages",
@@ -17,6 +17,7 @@ import Testing
     /// Every family that reads `text`, in the order the app asks them.
     static func readers(_ text: String) -> [Owner] {
         var found: [Owner] = []
+        if DictationSetting.parse(text) != nil { found.append(.dictation) }
         if VoiceReplyCommand.parse(text) != nil { found.append(.voice) }
         if LaterGrammar.parse(text) != nil { found.append(.later) }
         if T3CodeVoiceCommand.parse(text) != nil { found.append(.t3) }
@@ -63,6 +64,9 @@ import Testing
         ("put Safari left and Notes right", .windows), ("swap them", .windows), ("Safari left, Notes right", .windows),
         // The web and folders
         ("open youtube.com", .web), ("google the weather in Tallinn", .web), ("open the Downloads folder", .web), ("search YouTube for lofi beats", .web),
+        // Dictation
+        ("add Haugas to my words", .dictation), ("remove Haugas from my vocabulary", .dictation),
+        ("dikteeri inglise keeles", .dictation), ("lisa Haugas minu sõnadesse", .dictation),
         // What was there before
         ("open Mail", .app), ("open Calendar", .app), ("ava Safari", .app), ("open System Settings", .app), ("scroll down", .scroll),
         ("when I snap, send the draft", .rule), ("list sound rules", .rule), ("turn on voice replies", .voice), ("list t3 threads", .t3),
@@ -72,6 +76,13 @@ import Testing
         #expect(Self.readers(text) == [owner], "\(text)")
     }
 
+    /// "Dictate" also types what follows it. The setting is asked first, and "dictate: in English" still types.
+    @Test func dictatingInALanguageComesBeforeTypingItsName() {
+        #expect(Self.readers("dictate in English") == [.dictation, .type])
+        #expect(Self.readers("dictate: in English") == [.type])
+        #expect(Self.readers("dictate see you soon") == [.type])
+    }
+
     /// Words of several families in one sentence, or about something in an app: the Brain's.
     @Test(arguments: [
         "reply to Anna that the meeting is on Friday at four", "open Mail and reply to Anna", "find the invoice from the hotel and forward it",
@@ -79,7 +90,7 @@ import Testing
         "play the second video", "open the second email", "pause the subscription", "search for the invoice in Mail", "move this file to the Downloads folder",
         "put the title on the left and the date on the right", "mute", "play", "summarize what's on the screen", "book a table for two on Friday at seven",
         "close the tab with the calendar", "set the volume of the clip to 30%", "kirjuta Annale, et koosolek on reedel kell neli",
-        "when's the next train to Tartu", "make a playlist called Friday", "what does this error mean",
+        "when's the next train to Tartu", "make a playlist called Friday", "what does this error mean", "add this to my dictionary",
     ])
     func theBrainKeepsItsOwn(text: String) {
         #expect(Self.readers(text).isEmpty, "\(text): \(Self.readers(text).map(\.rawValue))")

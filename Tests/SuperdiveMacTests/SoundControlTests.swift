@@ -63,7 +63,8 @@ private final class CapturedEvents: EventPoster, Sendable {
     }
 }
 
-@Suite struct SoundControlTests {
+/// One after another: the volume from before a mute is kept for the whole app (`SoundControl.beforeMute`).
+@Suite(.serialized) struct SoundControlTests {
     private func control(_ output: FakeOutput?, playing: [Bool] = [], events: CapturedEvents = CapturedEvents(), mayPost: Bool = true) -> SoundControl {
         let left = Mutex2(playing)
         return SoundControl(output: { output }, isPlaying: { left.next() }, mayPost: { mayPost }, poster: events, playMemory: PlayMemory(), sleep: { _ in })

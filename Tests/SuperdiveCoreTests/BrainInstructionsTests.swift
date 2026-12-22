@@ -135,7 +135,7 @@ import Testing
     }
 
     @Test func preferencesAreCappedAtTheSettingsLimit() throws {
-        let long = String(repeating: "a", count: 1500)
+        let long = String(repeating: "a", count: BrainPrompt.maxInstructionsCharacters + 500)
         let prompt = BrainPrompt.user(for: BrainRequest(task: "t", instructions: long), screenshotAttached: false)
         let after = try #require(prompt.components(separatedBy: "<user_preferences>\n").dropFirst().first)
         let inner = try #require(after.components(separatedBy: "\n</user_preferences>").first)
