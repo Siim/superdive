@@ -230,12 +230,16 @@ public struct BrainRequest: Sendable, Equatable {
     public var repeatedRequest: Bool
     /// True when the Pilot explicitly requests a sharper screenshot (e.g., dense UI or small text) on a follow-up turn.
     public var sharpLook: Bool
+    /// For a coding agent's task. The reply goes back to the agent, which could ask for anything in the message: the names
+    /// of the user's own websites stay out of it, as their instructions, facts and earlier tasks do (`Pilot`).
+    public var forAgent: Bool
 
     public init(task: String, observation: Observation? = nil, history: [HistoryEntry] = [], replanReason: String? = nil,
                 screenUnchanged: Duration? = nil, heard: String? = nil, effort: String? = nil,
                 instructions: String? = nil, recent: [TaskRecap] = [], venue: Venue = .foreground,
                 memory: [String] = [], isFollowUpTask: Bool = false, routeContext: RouteContext? = nil,
-                installedApps: [String] = [], repeatedRequest: Bool = false, sharpLook: Bool = false) {
+                installedApps: [String] = [], repeatedRequest: Bool = false, sharpLook: Bool = false,
+                forAgent: Bool = false) {
         self.task = task
         self.observation = observation
         self.history = history
@@ -252,6 +256,7 @@ public struct BrainRequest: Sendable, Equatable {
         self.installedApps = installedApps
         self.repeatedRequest = repeatedRequest
         self.sharpLook = sharpLook
+        self.forAgent = forAgent
     }
 }
 

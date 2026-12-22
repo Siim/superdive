@@ -289,18 +289,49 @@ private final class BrowserMac: MacControl, @unchecked Sendable {
 
     @Test func aWaitDoesNotWatchAPrivateApp() async {
         let seen = Locked<[String?]>([])
-        let rig = Rig(Self.watching(seen))
+        // Long enough for a busy Mac to get to the second look.
+        let rig = Rig(Self.watching(seen)) { $0.waitTimeout = .seconds(60) }
         rig.stage.kind.set(.electron)
         let looks = Locked(0)
         rig.eyes.onObserve.set { [ax = rig.ax, eyes = rig.eyes] in
-            // The user goes to their terminal while it waits.
+            // A terminal comes to the front by itself while it waits.
             if looks.mutate({ $0 += 1; return $0 }) == 2 {
                 ax.front.set(terminal)
                 eyes.app.set(terminal)
             }
         }
         guard case .failed(let reason) = await rig.steps([Step(kind: .wait, doneWhen: "the build is done")]) else { Issue.record("not ended"); return }
-        #expect(reason.contains("private app") && !seen.get().contains("Terminal"))
+        #expect(reason.contains("private app"), "\(reason)")
+        #expect(!seen.get().contains("Terminal"))
+    }
+
+    /// The user takes over in the middle of a look and goes to their terminal: that pauses the task, as it does any other.
+    @Test func theUsersOwnTerminalPausesItAndDoesNotEndIt() async {
+        for asksTheBrain in [false, true] {
+            let seen = Locked<[String?]>([])
+            let brain = TurnBrain()
+            let rig = Rig(Self.watching(seen, done: 0.95), brain: brain) { $0.waitTimeout = .seconds(60) }
+            rig.stage.kind.set(.electron)
+            rig.inFront(myApp)
+            let looks = Locked(0)
+            rig.eyes.onObserve.set { [rig] in
+                guard looks.mutate({ $0 += 1; return $0 }) == 1 else { return }
+                await rig.pilot.pause()
+                rig.inFront(terminal)
+            }
+            let task = Task {
+                asksTheBrain ? await rig.do("read what is on the screen and tell me", app: nil)
+                    : await rig.steps([Step(kind: .wait, doneWhen: "the build is done")], app: nil)
+            }
+            #expect(await Starved.eventually { rig.events.get().contains(.state(.paused)) })
+            try? await Task.sleep(for: .milliseconds(40))
+            #expect(seen.get().isEmpty && brain.requests.get().isEmpty, "nobody is asked about their terminal")
+            rig.inFront(myApp)
+            await rig.pilot.resume()
+            #expect(await task.value == .done(asksTheBrain ? "I read it" : nil))
+            #expect(!seen.get().contains("Terminal"))
+            #expect(brain.requests.get().allSatisfy { $0.observation?.app == myApp } && brain.requests.get().count == (asksTheBrain ? 1 : 0))
+        }
     }
 
     // MARK: Opening apps
@@ -409,7 +440,11 @@ private final class BrowserMac: MacControl, @unchecked Sendable {
             #expect(asked.count == 2)
             #expect(asked.first?.instructions?.contains("Mari Tamm") == true)
             #expect(asked.last?.instructions == nil, "an agent could have them read out")
+            #expect(asked.map(\.forAgent) == [false, true])
         }
+        let sites = WebSites(own: [OwnSite(name: "divorce lawyer", address: "https://example.com")])
+        #expect(BrainPrompt.sitesLine(for: BrainRequest(task: "x"), sites: sites)?.contains("divorce lawyer") == true)
+        #expect(BrainPrompt.sitesLine(for: BrainRequest(task: "x", forAgent: true), sites: sites) == nil)
     }
 
     @Test func anAgentsScrollIsNotWhatAgainMeans() async {

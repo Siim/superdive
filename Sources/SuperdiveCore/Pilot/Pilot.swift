@@ -2714,6 +2714,18 @@ public actor Pilot {
         try keepAgentOut(of: nil, owners: owners)
     }
 
+    /// The same for a look that can be taken again. Private or not, what the user goes to after taking over is theirs: the
+    /// task waits for them, as any does, and then (true) looks again. Without a pause it got there by itself, which ends it.
+    private func mustLookAgain(seeing app: AppInfo?, at place: Focus? = nil) async throws -> Bool {
+        do {
+            try await keepAgentOut(seeing: app, at: place)
+            return false
+        } catch is LimitReached where paused {
+            try await waitIfPaused()
+            return true
+        }
+    }
+
     /// Never opens a private app for an agent. Asked of the app that would open: what the user adds to the list is a
     /// bundle ID, and a name needn't look like one ("Messages" is com.apple.MobileSMS).
     private func keepAgentOut(opening name: String) async throws {
@@ -3230,7 +3242,7 @@ public actor Pilot {
         let memory = await memoryTask
         let openedSession = await openedSessionTask
 
-        let looked: (observation: Observation, place: Focus)?
+        var looked: (observation: Observation, place: Focus)?
         switch lookedResult {
         case .success(let value):
             looked = value
@@ -3246,14 +3258,21 @@ public actor Pilot {
             throw CancellationError()
         }
 
-        let observation = looked?.observation
         do {
-            try await keepAgentOut(seeing: observation?.app, at: looked?.place)
+            while try await mustLookAgain(seeing: looked?.observation.app, at: looked?.place) {
+                looked = try await Self.captureBrainObservationResult(
+                    eyes: eyes, accessibility: accessibility, after: after,
+                    detail: observationDetail, display: display,
+                    backgroundApp: backgroundApp, sensitiveApps: sensitiveSnapshot,
+                    hidden: ports.hiddenApps, propagateWindowClosed: propagateClosed
+                ).get()
+            }
         } catch {
             if let openedSession { await openedSession.close() }
             if let preAdopted { await preAdopted.close() }
             throw error
         }
+        let observation = looked?.observation
         if let observation { noteObserved(observation) }
         if let looked { plannedOn(looked.observation, place: looked.place, mark: mark) }
         if let open = session, await !open.isOpen {
@@ -3316,7 +3335,8 @@ public actor Pilot {
                                    routeContext: taskRouteContext,
                                    installedApps: taskInstalledApps,
                                    repeatedRequest: isRepeatedRequest,
-                                   sharpLook: wantsSharpLook)
+                                   sharpLook: wantsSharpLook,
+                                   forAgent: agentScope != nil)
         // Raised efforts (medium/high/xhigh/max) think before writing anything.
         let next = TurnFeed.streaming(conversation.turn(request), live: true, maxSteps: settings.maxSteps,
                                       patient: Self.isRaisedEffort(effort), carriedSession: sessionIsCarried, emit: emitter)
@@ -6939,7 +6959,8 @@ public actor Pilot {
         let region = Grounding.refineRegion(around: box, display: observation.frame.displayFrame)
         let cropStart = ContinuousClock.now
         guard let crop = try? await eyes.crop(region) else { return nil }
-        try await keepAgentOut(seeing: observation.app)
+        // The user took over meanwhile: the step waits for them, and then starts from a new look.
+        do { try await keepAgentOut(seeing: observation.app) } catch is LimitReached where paused { return nil }
         let cropped = ContinuousClock.now
         let verdict = try await ports.reflexes.verdict(ReflexAsk(target: target, screen: false),
                                                        in: Observation(frame: crop, app: observation.app))
@@ -8341,8 +8362,8 @@ public actor Pilot {
     private func settleAfterAction() async throws {
         if let lastAction { try await settle(after: lastAction, timeout: settings.settleTimeout, reason: .afterAction) }
         await notePlace()
-        // It may have opened one, and with nothing to check no look follows.
-        try keepAgentOut(of: taskApp, owners: [focus?.owner])
+        // It may have opened one, and with nothing to check no look follows. Paused, the user may have gone there.
+        if !paused { try keepAgentOut(of: taskApp, owners: [focus?.owner]) }
     }
 
     private func settle(after instant: ContinuousClock.Instant, timeout: Duration,
@@ -8363,8 +8384,8 @@ public actor Pilot {
                 observation.app = target.app
             }
             let seen = ports.hiddenApps.masked(observation)
-            try await keepAgentOut(seeing: seen.app)
-            return seen
+            guard try await mustLookAgain(seeing: seen.app) else { return seen }
+            return try await observe(after: after, detail: detail, display: display)
         } catch let error as SuperdiveError {
             if case .background(let target) = venue, case .refused(let message) = error,
                message.localizedCaseInsensitiveContains("minimized") {
