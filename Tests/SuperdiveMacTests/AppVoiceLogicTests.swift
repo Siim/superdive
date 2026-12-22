@@ -110,7 +110,9 @@ import Testing
 
     /// All of it was committed before the key came up: there is nothing more to wait for, or the mic just closes.
     @Test func lettingGoAfterAPauseSendsWhatWasKept() {
-        for emptyCommit in [true, false] {
+        // Scribe refuses a commit with less than 0.3 s of sound since its last one.
+        for (emptyCommit, refusal) in [(true, nil), (false, nil), (false, .commitThrottled), (false, .insufficientAudioActivity)]
+            as [(Bool, ScribeErrorKind?)] {
             var state = holding()
             _ = state.receive(.committed("Open Notes."), from: 1)
             _ = state.receive(.committed("Make a new note."), from: 1)
@@ -121,10 +123,18 @@ import Testing
                 let ending = state.ended(1)
                 #expect(ending == nil)
             } else {
+                if let refusal { _ = state.receive(.error(refusal, ""), from: 1) }
                 let ending = state.ended(1)
-                #expect(ending == .heard("Open Notes. Make a new note.", explicit: true))
+                #expect(ending == .heard("Open Notes. Make a new note.", explicit: true), "\(refusal?.rawValue ?? "no answer")")
             }
         }
+        // Words that showed and were refused are missing.
+        var cut = holding()
+        _ = cut.receive(.committed("Delete the old drafts."), from: 1)
+        _ = cut.receive(.partial("no"), from: 1)
+        _ = cut.finish()
+        _ = cut.receive(.error(.commitThrottled, ""), from: 1)
+        guard case .unsent("Delete the old drafts. no", _)? = cut.ended(1) else { Issue.record("it ran or went"); return }
     }
 
     /// "Delete the old drafts … (the network goes) … but keep Anna's" must not run as either half.

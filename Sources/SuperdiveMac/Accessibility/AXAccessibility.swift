@@ -190,7 +190,8 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
         await onQueue {
             let secureInput = IsSecureEventInputEnabled()
             guard let pid = self.keyboardPID() else { return nil }
-            guard pid != AX.ownPID, let focused = self.focusedAXElement(forDictation: true), AX.pid(focused) == pid else {
+            // The field may be another process's than the keyboard's app: Safari's pages have their own.
+            guard pid != AX.ownPID, let focused = self.focusedAXElement(forDictation: true) else {
                 return DictationSpot(pid: pid, isSecure: secureInput)
             }
             let selection = AX.range(AX.attribute(focused, AX.selectedTextRange))

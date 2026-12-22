@@ -59,7 +59,8 @@ final class Listener {
     @ObservationIgnored private var clock = SentenceClock()
     /// When the sentence last handed to `onSentence` was said. Read in that callback.
     @ObservationIgnored private(set) var said = SentenceClock.Said()
-    /// When its voice ended, nil when the microphone doesn't say. Read in `onSentence` and `onDictation`.
+    /// When its voice ended, nil when the microphone doesn't say. Read in `onSentence`, `onDictation` and `onEcho`, and in
+    /// `onEnd` for `unsentWords`.
     @ObservationIgnored private(set) var voiceEnded: ContinuousClock.Instant?
     /// The words `onWordsLost` is about. Read in that callback.
     @ObservationIgnored private(set) var lostWords = ""
@@ -446,7 +447,7 @@ final class Listener {
                 continue
             }
             if case .echo(let words) = event, state.session == id, state.micLive {
-                _ = clock.finished()
+                sentenceEnded()
                 onEcho(settings.app.vocabulary.fix(words), isDictation)
             } else if heard == .wordsLost {
                 _ = clock.finished()
@@ -460,7 +461,7 @@ final class Listener {
                 }
             }
             if case .error(let kind, let detail) = event, state.session == id, state.staysOpen,
-               kind != .insufficientAudioActivity, !kind.needsUser {
+               kind != .insufficientAudioActivity, !(kind.isNothingToCommit && showing.isEmpty), !kind.needsUser {
                 onProblem(VoiceProblem(kind, detail: detail))
             } else if event.changesWords(held: state.held), state.session == id, state.phase == .live {
                 if !state.partial.isEmpty { lastWords = .now }
@@ -520,6 +521,7 @@ final class Listener {
             sentenceEnded()
             onSentence(settings.app.vocabulary.fix(request), explicit, mode)
         case .unsent(let words, let problem):
+            sentenceEnded()
             unsentWords = settings.app.vocabulary.fix(words)
             onEnd(problem)
         }

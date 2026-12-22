@@ -194,6 +194,9 @@ struct ListenState: Equatable {
         case .error(.insufficientAudioActivity, _):
             // Nothing was said: not a failure to show.
             break
+        case .error(let kind, _) where kind.isNothingToCommit && saying.isEmpty && !kept.isEmpty:
+            // Let go right after a pause that Scribe took for the end: all of it is in already.
+            break
         case .error(let kind, let detail):
             if staysOpen {
                 // The open mic's socket went with it: the words it showed are lost. It carries on through anything but

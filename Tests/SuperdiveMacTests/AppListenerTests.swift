@@ -43,6 +43,7 @@ private actor ScriptedSocket: SpeechSession {
     let config: ScribeConfig
     private(set) var connected = false
     private var commitAnswer: String?
+    private var refusesCommits = false
 
     init(config: ScribeConfig) {
         self.config = config
@@ -58,6 +59,10 @@ private actor ScriptedSocket: SpeechSession {
 
     func commit() {
         if let commitAnswer { continuation.yield(.committed(commitAnswer)) }
+        if refusesCommits {
+            continuation.yield(.error(.commitThrottled, "only 0.12s of uncommitted audio"))
+            continuation.finish()
+        }
     }
 
     func close() { continuation.finish() }
@@ -66,6 +71,8 @@ private actor ScriptedSocket: SpeechSession {
     /// The server drops the socket.
     func drop() { continuation.finish() }
     func answerCommits(with text: String) { commitAnswer = text }
+    /// As Scribe does with less than 0.3 s of sound since its last commit, closing the socket.
+    func refuseCommits() { refusesCommits = true }
 }
 
 private final class ScriptedSockets: Sendable {
@@ -253,6 +260,42 @@ private func soon(_ condition: () async -> Bool) async -> Bool {
         #expect(await soon { heard.sentences.count == 1 })
         #expect(heard.sentences.first?.0 == "Open Notes.")
         #expect(heard.ends == 0)
+    }
+
+    /// Let go the moment Scribe took the pause for the end: it refuses another commit so soon. All of it was heard.
+    @Test func lettingGoRightAfterScribesCommitSendsWhatWasSaid() async throws {
+        store.app.voiceMode = .pushToTalk
+        let socket = try await openAndConnect(held: true)
+        await socket.refuseCommits()
+        await socket.say(.committed("Open Notes."))
+        #expect(await soon { listener.partialTranscript == "Open Notes." })
+        // Sound goes on after it, too little for a commit.
+        let handled = await ears.chunksHandled
+        await mic.feed()
+        #expect(await soon { await ears.chunksHandled > handled })
+        listener.finish()
+        #expect(await soon { heard.sentences.count == 1 })
+        #expect(heard.sentences.first?.0 == "Open Notes." && heard.ends == 0)
+    }
+
+    /// The same for Dictate, where it is nothing to report either.
+    @Test func lettingDictateGoRightAfterASentenceIsNoProblem() async throws {
+        var problems = 0
+        listener.onProblem = { _ in problems += 1 }
+        #expect(listener.startDictation() == nil)
+        #expect(await soon { await ears.isListening })
+        await mic.feed()
+        let socket = try #require(sockets.all.first)
+        #expect(await soon { await socket.connected })
+        await socket.refuseCommits()
+        await socket.say(.committed("Hello there."))
+        #expect(await soon { heard.dictated.count == 1 })
+        let handled = await ears.chunksHandled
+        await mic.feed()
+        #expect(await soon { await ears.chunksHandled > handled })
+        listener.finishDictation()
+        #expect(await soon { heard.ends == 1 })
+        #expect(problems == 0 && heard.problems == [nil] && heard.unsent == [""])
     }
 
     @Test func aTapLeavesTheEndToScribe() async throws {

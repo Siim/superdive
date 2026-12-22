@@ -672,6 +672,22 @@ private struct NoSecrets: SecretStore {
         }
     }
 
+    /// Neither goes on the clipboard when it was said into a password field.
+    @Test func whatIsSaidIntoAPasswordFieldIsNotKept() async throws {
+        try await run { controller, _, box in
+            box.app.change { $0.secureInput = true }
+            let recogniser = try await dictate(controller, box)
+            #expect(await waitUntil { box.app.now.looks > 0 })
+            recogniser.hear(.echo("Correct horse."))
+            recogniser.hear(.partial("battery staple"))
+            #expect(await waitUntil { controller.partialTranscript == "battery staple" })
+            controller.stopDictation()
+            #expect(await waitUntil { !controller.isDictating && !controller.isFinishingDictation })
+            #expect(controller.notice?.contains("password field") == true)
+            #expect(box.app.now.copied == nil && box.app.text.isEmpty && box.app.now.pastes.isEmpty)
+        }
+    }
+
     /// A coding agent, or a schedule, can't change what the user's words do.
     @Test func onlyTheUserChangesTheSettings() {
         for sentence in ["add Haugas to my words", "dictate in English"] {

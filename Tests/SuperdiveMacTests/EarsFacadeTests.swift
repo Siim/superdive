@@ -666,9 +666,10 @@ extension Array where Element: Sendable {
         }
     }
 
-    /// Talk let go after a pause: audio went out since the last commit, but no speech was in it. Scribe says so, and
-    /// nothing more is waited for.
-    @Test func lettingGoAfterSilenceDoesNotWaitForWords() async throws {
+    /// Talk let go after a pause: audio went out since the last commit, but no speech was in it, or too little for a commit.
+    /// Scribe says so, and nothing more is waited for.
+    @Test(arguments: [ScribeErrorKind.insufficientAudioActivity, .commitThrottled])
+    func lettingGoAfterSilenceDoesNotWaitForWords(_ answer: ScribeErrorKind) async throws {
         let mic = FakeAudioSource()
         let factory = SessionFactory()
         let ears = makeEars(factory, mic: mic)
@@ -684,10 +685,10 @@ extension Array where Element: Sendable {
         let stopping = Task { await ears.stopListening() }
         #expect(await eventually { await session.commits == 1 })
         let asked = ContinuousClock.now
-        await session.emit(.error(.insufficientAudioActivity, ""))
+        await session.emit(.error(answer, ""))
         await stopping.value
         #expect(ContinuousClock.now - asked < Starved.lag)
-        #expect(await collector.value == [.started, .committed("Open Notes."), .error(.insufficientAudioActivity, "")])
+        #expect(await collector.value == [.started, .committed("Open Notes."), .error(answer, "")])
     }
 
     @Test func aSourceThatRunsOutCommitsItsLastWordsAndEnds() async throws {

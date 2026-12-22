@@ -646,7 +646,7 @@ final class LiveSessionController: SessionController {
         listener.onEcho = { [weak self] sentence, isDictation in
             guard let self else { return }
             if isDictation {
-                self.keepForPasting(sentence, notice: VoiceRouting.dictationEchoNotice, tally: self.dictationTally)
+                self.keepUntyped(sentence, notice: VoiceRouting.dictationEchoNotice)
             } else {
                 self.show(VoiceRouting.echoNotice)
             }
@@ -656,7 +656,7 @@ final class LiveSessionController: SessionController {
             let unsent = self.listener.unsentWords
             if self.dictationRunActive, !unsent.isEmpty {
                 // What was being dictated as it ended, not heard to its end.
-                self.keepForPasting(unsent, notice: VoiceRouting.dictationCutNotice, tally: self.dictationTally)
+                self.keepUntyped(unsent, notice: VoiceRouting.dictationCutNotice)
                 self.listeningEnded()
                 return self.finishDictationRun(problem: nil)
             }
@@ -3286,6 +3286,20 @@ final class LiveSessionController: SessionController {
                 break
             }
             if !isFinal, let notice = result.notice { self.show(notice, for: Self.confirmationDuration) }
+        }
+    }
+
+    /// A sentence that can't be typed as it was heard (an echo, or cut off) is kept for pasting in its turn, unless it was
+    /// said into a password field.
+    private func keepUntyped(_ text: String, notice: String) {
+        let previous = dictationInsertTask, dictation = dictation!, tally = dictationTally, drops = dictationDrops
+        let sentence = tally.whereabouts.sentence(heardAt: .now, voiceEnded: listener.voiceEnded), look = tally.look
+        dictationInsertTask = Task { @MainActor [weak self] in
+            await previous?.value
+            await look?.value
+            let isSecret = await dictation.isSecret(at: tally.whereabouts.spot(of: sentence))
+            guard let self, self.dictationDrops == drops else { return }
+            if isSecret { tally.blockedSecure = true } else { self.keepForPasting(text, notice: notice, tally: tally) }
         }
     }
 

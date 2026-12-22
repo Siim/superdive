@@ -57,6 +57,10 @@ public enum ScribeErrorKind: String, Sendable, Equatable, CaseIterable {
     /// The socket failed or could not open. Not a Scribe message type.
     case connection
 
+    /// Scribe's answer to a commit with no speech since the last one, or with less than the 0.3 s of sound a commit takes
+    /// (it closes the socket then): there are no more words. Some are missing only if they were showing.
+    public var isNothingToCommit: Bool { self == .insufficientAudioActivity || self == .commitThrottled }
+
     /// Worth one fresh connection: the same request may well work again.
     public var isTransient: Bool {
         switch self {

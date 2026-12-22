@@ -806,8 +806,8 @@ public actor Ears: Overhearing {
         }
         listening?.output.yield(event)
         if case .committed = event { resumeFlush(id: id) }
-        // Scribe's answer to a commit with nothing said since the last one: there is nothing more to wait for.
-        if case .error(.insufficientAudioActivity, _) = event, listening?.pendingSpeech == false { resumeFlush(id: id) }
+        // Nothing was said since the last commit: there is nothing more to wait for.
+        if case .error(let kind, _) = event, kind.isNothingToCommit, listening?.pendingSpeech == false { resumeFlush(id: id) }
         if case .error(let kind, _) = event, kind.needsUser { endListening(id: id) }
     }
 

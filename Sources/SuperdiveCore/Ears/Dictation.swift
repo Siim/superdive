@@ -206,6 +206,12 @@ public actor Dictation {
     /// Where the user is typing now, to be told again as `said` with the sentence they are saying.
     public func spot() async -> DictationSpot? { await field.spot() }
 
+    /// Whether what was said at `said` was meant for a password field: then it goes nowhere else, not even on the clipboard.
+    public func isSecret(at said: DictationSpot?) async -> Bool {
+        if let said { return said.isSecure }
+        return await field.isSecure()
+    }
+
     /// Text that went into no field: on the clipboard, for the user to paste.
     public func keep(_ text: String) async { await field.keep(text) }
 
@@ -273,7 +279,8 @@ public actor Dictation {
         if now.isElsewhere(than: said) { return true }
         guard waited || heardAt.duration(to: .now) > Self.waited, let caret = now.caret, let before = said.caret else { return false }
         if caret == before { return false }
-        if let end = ledger.last?.piece.end, end.pid == now.pid, end.field == now.field, end.location == caret { return false }
+        // Not by its process: a field in Safari belongs to the page's, the keyboard to Safari.
+        if let end = ledger.last?.piece.end, end.field == now.field, end.location == caret { return false }
         return left.map { !$0.isSameField(as: now) || $0.caret != caret } ?? true
     }
 
