@@ -22,17 +22,20 @@ enum SpokenNumber {
     static func read(_ words: ArraySlice<Substring>) -> (value: Int, count: Int)? {
         guard let first = words.first else { return nil }
         if let digits = Int(first) { return (0...100).contains(digits) ? (digits, 1) : nil }
-        // "thirty-five"
-        if let dash = first.firstIndex(of: "-"), let tens = value(first[..<dash]),
-           let units = value(first[first.index(after: dash)...]), joins(tens, units) {
-            return (tens + units, 1)
-        }
-        guard let value = value(first) else { return nil }
+        guard let value = single(first) else { return nil }
         if let next = words.dropFirst().first {
             if value == 1, next == "hundred" { return (100, 2) }
             if let units = self.value(next), joins(value, units) { return (value + units, 2) }
         }
         return (value, 1)
+    }
+
+    /// The number that one word is: "thirty", "thirty-five", "kolmekümne".
+    static func single(_ word: Substring) -> Int? {
+        if let value = value(word) { return value }
+        guard let dash = word.firstIndex(of: "-"), let tens = value(word[..<dash]),
+              let units = value(word[word.index(after: dash)...]), joins(tens, units) else { return nil }
+        return tens + units
     }
 
     private static func joins(_ tens: Int, _ units: Int) -> Bool {
