@@ -122,7 +122,7 @@ The numbers are used in the code and its tests.
 
 Of your own clicks and keys, only those in the target app pause the task: a click or a scroll on one of its windows, a key while it is in front, or bringing it to the front. Moving the pointer never does. When you press **Resume** and the app is in front, the rest of the task runs in front.
 
-Escape twice stops the task only while the target app is in front or Superdive's panel has the keyboard. The panel's Stop button always works.
+Escape twice stops a task of your own only while the target app is in front or Superdive's panel has the keyboard. A coding agent's task it stops in any app. The panel's Stop button always works.
 
 How it works in front is in [Taking over and stopping](safety.md#taking-over-and-stopping).
 
