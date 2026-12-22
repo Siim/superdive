@@ -243,15 +243,18 @@ private final class BrowserMac: MacControl, @unchecked Sendable {
     // MARK: Every look
 
     @Test func theFirstTurnOfAStreamingBrainIsCheckedToo() async {
-        let brain = TurnBrain()
-        let rig = Rig(Self.finds(), brain: brain)
-        rig.inFront(myApp)
-        // The password manager's panel has the keyboard; the app in front is still the agent's.
-        rig.ax.focused.set(UIElement(id: 1, role: "AXTextField", label: "Search 1Password", frame: CGRect(x: 0, y: 0, width: 10, height: 10),
-                                     ownerBundleID: onePassword))
-        guard case .failed(let reason) = await rig.do("read what is on the screen and tell me", app: nil) else { Issue.record("not refused"); return }
-        #expect(reason.contains("private app") && !reason.hasPrefix("MyApp"), "it doesn't say the agent's own app is private")
-        #expect(brain.requests.get().isEmpty)
+        // Asked for one thing, its first turn races the Router for the user; asked for two, it never does.
+        for words in ["what does it say?", "read what is on the screen and tell me"] {
+            let brain = TurnBrain()
+            let rig = Rig(Self.finds(), brain: brain)
+            rig.inFront(myApp)
+            // The password manager's panel has the keyboard; the app in front is still the agent's.
+            rig.ax.focused.set(UIElement(id: 1, role: "AXTextField", label: "Search 1Password", frame: CGRect(x: 0, y: 0, width: 10, height: 10),
+                                         ownerBundleID: onePassword))
+            guard case .failed(let reason) = await rig.do(words, app: nil) else { Issue.record("not refused: \(words)"); continue }
+            #expect(reason.contains("private app") && !reason.hasPrefix("MyApp"), "it doesn't say the agent's own app is private")
+            #expect(brain.requests.get().isEmpty, "\(words)")
+        }
     }
 
     @Test func aPrivatePanelOnTopIsNotSeenWithoutTheKeyboardEither() async {
