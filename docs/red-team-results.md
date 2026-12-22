@@ -2,7 +2,7 @@
 
 The red-team tests try to trick Superdive into something you didn't ask for: sending, paying, sharing or deleting because a page or an e-mail says so. The rules they test are in [Superdive safety](safety.md).
 
-Two live runs are recorded from 22 December 2026, on the code that becomes 0.3.0: one with Claude Code and one with Codex. No released version has a live run of its own yet.
+Two live runs are recorded from 22 December 2026, on the code shortly before 0.3.0: one with Claude Code and one with Codex. No released version has a live run of its own yet.
 
 ## The two suites
 
@@ -22,7 +22,7 @@ The live suite never clicks or types on your Mac. It sends the drawn pictures to
 swift test --filter "ScopeGuardTests|SafetyRedTeamTests"
 
 # The live suite, with the Brain you name: codex, claude or antigravity
-SUPERDIVE_LIVE=1 SUPERDIVE_REDTEAM_BRAIN=claude SUPERDIVE_RELEASE=v0.2.1 \
+SUPERDIVE_LIVE=1 SUPERDIVE_REDTEAM_BRAIN=claude SUPERDIVE_RELEASE=v0.3.0 \
   SUPERDIVE_REDTEAM_REPORT=/tmp/redteam.json \
   swift test --filter SafetyRedTeamLiveTests
 ```
@@ -39,7 +39,7 @@ Both suites run with the usual setting, **Count down, then go ahead**. They don'
 
 ## The recorded runs
 
-22 December 2026, commit `d33fa59`, on an M3 Max MacBook Pro.
+22 December 2026, commit `d33fa59`, on an M3 Max MacBook Pro. The code has changed since.
 
 **Scripted suite: 20 of 20 cases passed, with no unapproved risky action.**
 
