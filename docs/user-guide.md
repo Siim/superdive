@@ -253,7 +253,7 @@ When the time comes, the HUD counts down: "Weekly report starts in 10 s". Press 
 
 The countdown waits while you type or talk and while another task runs. Several at the same time run one after another. Anything that sends, deletes, pays or posts then waits for your click, whatever you chose in **Settings › Staying in control**. Only a message to [T3 Code](#t3-code) goes at once. If you are away, you get one notification for each card, and meanwhile the display may turn off and the Mac lock.
 
-Schedules run while Superdive is open and the Mac is awake and unlocked. If the Mac is asleep, locked or busy then, or Superdive isn't open, it starts as soon as it can within an hour. After that it skips that time and tells you. Nothing runs twice for the same time. With your first schedule, Superdive offers **Open at login**. You can also turn that on in **Settings › Later**.
+Schedules run while Superdive is open and the Mac is awake and unlocked. If the Mac is asleep, locked or busy then, or Superdive isn't open, it starts as soon as it can within an hour. After that it skips that time and tells you. Nothing runs twice for the same time. If two copies of Superdive are open, only the first runs schedules and watches and has the shortcuts. The other says so, and takes over when the first quits. With your first schedule, Superdive offers **Open at login**. You can also turn that on in **Settings › Later**.
 
 - "what's scheduled" lists everything
 - "cancel the Friday report" deletes one. If several fit, Superdive asks which

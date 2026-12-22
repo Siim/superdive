@@ -156,6 +156,7 @@ superdive bench --click off                            # without the clicks (the
 superdive benchmark --jev --groq --mlx                 # vision backends head to head on the same UI frame (plus Apple Vision OCR)
 superdive bgcheck --app calculator --intrusive         # which background techniques work on an app; quit Calculator first
 superdive eval --dry-run                               # the 26-task macOS eval suite, offline
+superdive eval --out results.json                      # the same on the real screen; Escape twice or the mouse ends it
 ```
 
 `superdive --help` lists every option.

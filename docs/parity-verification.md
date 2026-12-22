@@ -167,7 +167,7 @@ Each line needs one run on a real Mac. When you do one, write the date, the comm
 - A typed task with the microphone turned off in System Settings.
 - `superdive run "click the 7 button in Calculator on the second display"` with a second display.
 - 60 pictures a second: play a video and run `superdive bench --click off`. 60 is the setting's highest value. How many arrive depends on the Mac and on how much the screen changes.
-- Time from a look to a click: `superdive eval --reaction --samples 10` on an idle Mac. The goal is a middle value under 450 ms.
+- Time from a look to a click: `superdive eval --reaction --samples 10` on an idle Mac. The goal is a middle value under 450 ms. At least 9 of 10 clicks must land.
 - Opening an app of which two versions are installed.
 
 ### Control
@@ -187,4 +187,4 @@ Each line needs one run on a real Mac. When you do one, write the date, the comm
 
 ### Safety
 
-- The live red-team run on the current release, see [Red-team results](red-team-results.md#what-changed-since-that-run).
+- The live red-team run on the released version, see [Red-team results](red-team-results.md#the-recorded-runs).
