@@ -7,6 +7,9 @@ import Foundation
 ///   Scribe sent by itself answers the speech that had ended as it came: the user may have gone on already.
 /// - Scribe can be sure of an end before the gate is, which waits a quarter of a second to say so. A text that comes while
 ///   only one stretch goes on is about that one, and what is left of it begins with the text (`isRest`).
+/// - Scribe ends a turn at a long pause, and on a slow connection that text comes only after the commit for all of it. Where
+///   it can't be told from the answer to that commit, both are waited for: Scribe answers every commit, so when no more
+///   comes, it was the answer (`waited`).
 /// - Speech stays here until it is answered, also by an empty text, or given up (`forget`).
 /// Pure; times come in.
 public struct SpeechInFlight: Sendable, Equatable {
@@ -21,14 +24,16 @@ public struct SpeechInFlight: Sendable, Equatable {
         var isRest = false
     }
 
-    /// A pause this much longer than the silence Scribe ends a turn at has ended one, however the two are measured.
-    private static let margin: Duration = .milliseconds(200)
+    /// A pause this much shorter than the silence Scribe ends a turn at may have ended one: the two aren't measured alike.
+    private static let slack: Duration = .milliseconds(100)
     /// More than that is noise nobody waits for a text of.
     private static let keeps = 64
 
     private var runs: [Run] = []
     /// When Superdive sent the commits that are not answered yet.
     private var asked: [ContinuousClock.Instant] = []
+    /// The last text, taken for an earlier turn's, may have been the answer to the last commit.
+    private var mayBeAnswered = false
 
     public init() {}
 
@@ -52,18 +57,21 @@ public struct SpeechInFlight: Sendable, Equatable {
     public mutating func commitSent(at now: ContinuousClock.Instant) { asked.append(now) }
 
     /// Scribe sent `text` at `now`, which is empty when it heard no words. `silence`: how long a pause it ends a turn at by
-    /// itself.
-    public mutating func answered(with text: String, silence: Duration, at now: ContinuousClock.Instant) {
+    /// itself. `patience`: how long a text is waited for.
+    public mutating func answered(with text: String, silence: Duration, patience: Duration, at now: ContinuousClock.Instant) {
+        mayBeAnswered = false
         // The turn it ended by itself at an earlier pause, on its way ever since: it has only the words from before that
         // pause, and the commit asked for after it is still to be answered.
         let resumed = runs.indices.dropFirst().last { index in
-            guard let ended = runs[index - 1].ended, !Self.words(text).isEmpty else { return false }
-            return ended.duration(to: runs[index].began) >= silence + Self.margin && Self.adds(nothing: text, to: runs[index].shown)
+            guard let turnEnd = runs[index - 1].ended.map({ $0 + silence }), !Self.words(text).isEmpty else { return false }
+            return runs[index].began >= turnEnd - Self.slack && now <= turnEnd + patience && Self.adds(nothing: text, to: runs[index].shown)
         }
-        if let resumed, let ended = runs[resumed - 1].ended {
+        if let resumed, let turnEnd = runs[resumed - 1].ended.map({ $0 + silence }) {
             runs.removeFirst(resumed)
             // So is one sent in that pause, unless Scribe had ended the turn before it: that one gets an answer of its own.
-            return asked.removeAll { $0 < ended + silence }
+            asked.removeAll { $0 < turnEnd }
+            mayBeAnswered = !asked.isEmpty
+            return
         }
         guard asked.isEmpty else {
             let before = asked.removeFirst()
@@ -76,11 +84,22 @@ public struct SpeechInFlight: Sendable, Equatable {
     }
 
     /// Scribe refused the last commit as the microphone closed: less than 0.3 s of sound came since its last text, so what
-    /// that text cut into has no more words. Speech that began after it may.
-    public mutating func refused() { runs.removeAll(where: \.isRest) }
+    /// that text cut into has no more words. Speech that began after it may, and that text wasn't the answer to the commit.
+    public mutating func refused() {
+        runs.removeAll(where: \.isRest)
+        mayBeAnswered = false
+    }
+
+    /// Nothing more came, on a connection that is still there.
+    public mutating func waited() {
+        if mayBeAnswered { forget() }
+    }
 
     /// The connection it was sent on is gone, but the speech goes to the next one: no commit is waited for.
-    public mutating func startsOver() { asked = [] }
+    public mutating func startsOver() {
+        asked = []
+        mayBeAnswered = false
+    }
 
     /// It is lost, or dropped: nothing more will come of it.
     public mutating func forget() { self = SpeechInFlight() }

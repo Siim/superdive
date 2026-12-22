@@ -535,6 +535,7 @@ public actor Ears: Overhearing {
             while await answerComes(id: id), listening?.moreToCome == true, awaitsText(id) {}
         }
         // What is still without an answer now never gets one.
+        if flush, listening?.id == id, listening?.session != nil { listening?.speech.waited() }
         if flush, let left = listening, left.id == id, left.purpose.isAsked { loseWords(left, for: nil) }
         // Nothing when a newer stop has torn this session down meanwhile: that closed its sockets.
         await teardownListening(id: id)
@@ -917,7 +918,8 @@ public actor Ears: Overhearing {
     /// Scribe answered with `text`. The user may have said more since the commit that is for.
     private func noteAnswer(_ text: String, _ current: Listening) {
         listening?.hasAnswered = true
-        listening?.speech.answered(with: text, silence: .seconds(current.config.vadSilenceThresholdSecs), at: .now)
+        listening?.speech.answered(with: text, silence: .seconds(current.config.vadSilenceThresholdSecs),
+                                   patience: flushTimeout, at: .now)
         let isLast = listening?.speech.isEmpty ?? true
         listening?.moreToCome = current.purpose.isAsked && !isLast
     }

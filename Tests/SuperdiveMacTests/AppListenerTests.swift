@@ -509,6 +509,25 @@ private func soon(_ condition: () async -> Bool) async -> Bool {
         }
     }
 
+    /// Music plays, so Scribe hears no pause and ends no turn. A chair creaks after one, and the key comes up: all of the
+    /// request is in the one text that comes.
+    @Test func aNoiseAfterAPauseDoesNotHoldTheRequestBack() async throws {
+        store.app.voiceMode = .pushToTalk
+        let socket = try await openAndConnect(held: true)
+        let start = ContinuousClock.now - .seconds(3)
+        await mic.signal(.speechStarted(at: start))
+        await mic.signal(.speechStopped(at: start + .seconds(1)))
+        await socket.say(.partial("open notes"))
+        #expect(await soon { await ears.hasPendingSpeech })
+        try await Task.sleep(for: .milliseconds(30))
+        await speak(5)
+        await ears.setFlushTimeout(.milliseconds(1200))
+        await socket.answerCommits(with: "Open Notes.")
+        listener.finish()
+        #expect(await soon { heard.sentences.map(\.0) == ["Open Notes."] })
+        #expect(heard.ends == 0)
+    }
+
     /// The words that showed as the connection went, however Talk was pressed and whether or not it is over.
     @Test func wordsShowingAsTheConnectionGoesComeBack() async throws {
         store.app.voiceMode = .pushToTalk
@@ -718,6 +737,7 @@ private func soon(_ condition: () async -> Bool) async -> Bool {
                       ("call her at 10 am", "Call her at 10 a.m.")])
     func theTurnScribeEndedAtAPauseIsNotTheWholeRequest(_ shown: String, _ text: String) async throws {
         store.app.voiceMode = .pushToTalk
+        await ears.setFlushTimeout(Starved.patience)
         let socket = try await openAndConnect(held: true)
         let start = ContinuousClock.now - .seconds(3)
         await mic.signal(.speechStarted(at: start))
