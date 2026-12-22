@@ -115,7 +115,8 @@ public enum SpokenTime {
         let last = words[start - 1]
         if ranges.contains(last), start > 1, isNumeric(words[start - 2]) { return true }
         guard Numbers.value(words[start]) != nil || Units.minutes[words[start]] != nil || Units.days[words[start]] != nil else { return false }
-        return Numbers.value(last) != nil || roughly.contains(last)
+        // "1,5 | tunni pärast"
+        return isNumeric(last) || roughly.contains(last)
     }
 
     private static func isNumeric(_ word: String) -> Bool { word.first?.isNumber == true || Numbers.value(word) != nil }
@@ -148,9 +149,14 @@ public enum SpokenTime {
         let word = words[index]
         let next = index + 1 < words.count ? words[index + 1] : nil
         func before(_ count: Int) -> String { index >= count ? words[index - count] : "" }
+        // "The weather for tomorrow | every evening at eight"
+        if ["today", "tomorrow"].contains(word), before(1) == "for" { return false }
         if always.contains(word) { return true }
         // "Send this" is a thing. "Send it next" isn't all there was.
-        if ["next", "this", "coming"].contains(word) { return next.map(isPeriod) ?? (word != "this") }
+        if ["next", "this", "coming"].contains(word) {
+            // "Click Next"
+            return next.map(isPeriod) ?? (word != "this" && !["click", "press", "tap", "hit"].contains(before(1)))
+        }
         if ["every", "each", "iga"].contains(word) { return next.map { isPeriod($0) || isNumeric($0) || counted.contains($0) } ?? true }
         // "Send it weekly", and not "my weekly report".
         if cadences.contains(word) { return next.map(prepositions.contains) ?? true }
@@ -170,9 +176,13 @@ public enum SpokenTime {
         if months.contains(word) { return isDayNumber(before(1)) || next.map(isDayNumber) == true || word != "mail" && openers.contains(before(1)) }
         // "Open Mail at 9 and Slack | at 10"
         if clockLeads.contains(before(1)), isNumeric(word) || ["noon", "midnight"].contains(word) { return true }
-        // "On the 5th", "24/12"
+        // "On Christmas", "on my birthday", "on New Year's Eve"
+        if holidays.contains(word) || word == "new" && next?.hasPrefix("year") == true {
+            return openers.contains(before(1)) || ["my", "her", "his", "the"].contains(before(1)) && openers.contains(before(2))
+        }
+        // "On the 5th", "24/12", "on 24.12"
         if word.first?.isNumber == true {
-            if word.contains("/") { return true }
+            if word.contains("/") || word.contains(".") && word.last?.isNumber == true && openers.contains(before(1)) { return true }
             return word.last?.isNumber == false && isDayNumber(word) && (openers.contains(before(1)) || before(1) == "the" && openers.contains(before(2)))
         }
         return false
@@ -194,7 +204,7 @@ public enum SpokenTime {
         "hommikul", "hommikuks", "hommikuti", "lõunal", "pärastlõunal", "õhtul", "õhtuks", "õhtuti", "öösel", "öösiti", "keskpäeval", "keskööl", "ajal",
         "igal", "igas", "sel", "järgmisel", "järgmiseks", "ülejärgmisel", "ülejärgmiseks", "nädalal", "kuul", "aastal", "nädalas", "päevas", "ülepäeviti",
         "nädalavahetusel", "nädalavahetuseks", "nädalavahetuseti", "tööpäeviti", "tööpäeval", "iganädalaselt", "igakuiselt", "igapäevaselt", "igapäev",
-        "hiljemalt", "alates", "enne", "reedet",
+        "hiljemalt", "alates", "enne", "reedet", "jõuludel", "jõululaupäeval", "jaanipäeval", "sünnipäeval", "aastavahetusel",
         "esmaspäeval", "teisipäeval", "kolmapäeval", "neljapäeval", "reedel", "laupäeval", "pühapäeval",
         "esmaspäevaks", "teisipäevaks", "kolmapäevaks", "neljapäevaks", "reedeks", "laupäevaks", "pühapäevaks",
         "esmaspäeviti", "teisipäeviti", "kolmapäeviti", "neljapäeviti", "reedeti", "laupäeviti", "pühapäeviti",
@@ -209,12 +219,14 @@ public enum SpokenTime {
     private static let openers: Set<String> = [
         "in", "on", "at", "by", "until", "till", "before", "after", "since", "from", "around", "during", "over", "this", "next", "every", "each", "coming",
     ]
+    private static let holidays: Set<String> = ["christmas", "xmas", "easter", "midsummer", "thanksgiving", "halloween", "birthday", "anniversary"]
     private static let clockLeads: Set<String> = ["at", "by", "around", "until", "till"]
     private static let prepositions: Set<String> = ["to", "at", "on", "for", "with", "in", "by", "from", "and", "or"]
     static let months: Set<String> = [
         "january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december",
         "jan", "feb", "mar", "apr", "jun", "jul", "aug", "sep", "sept", "oct", "nov", "dec",
         "jaanuar", "veebruar", "märts", "aprill", "mai", "juuni", "juuli", "oktoober", "detsember",
+        "jaanuari", "veebruari", "märtsi", "aprilli", "augusti", "septembri", "oktoobri", "novembri", "detsembri",
         "jaanuaril", "veebruaril", "märtsil", "aprillil", "mail", "juunil", "juulil", "augustil", "septembril", "oktoobril", "novembril", "detsembril",
     ]
 
@@ -315,6 +327,12 @@ public enum SpokenTime {
                 case .days(let unit, let count): date = calendar.date(byAdding: unit, value: count, to: today)
                 }
                 return count
+            }
+            // "Mornings at nine", "in the evenings", "Friday mornings", "hommikuti": every one of them.
+            let inThe = word == "in" && next == "the" ? 2 : 0
+            if let said = inThe > 0 ? afterNext : word, let part = PartOfDay.habitual[said], partOfDay == nil, date == nil, week == nil {
+                (every, days, partOfDay, isPartOfThatDay) = (true, days ?? Set(1...7), part, true)
+                return inThe + 1
             }
             if word == "in" {
                 // "in the morning"
@@ -596,11 +614,15 @@ public enum SpokenTime {
         case morning, noon, afternoon, evening, tonight, night
 
         static let named: [String: PartOfDay] = [
-            "morning": .morning, "mornings": .morning, "hommikul": .morning, "hommik": .morning, "hommikuti": .morning,
+            "morning": .morning, "hommikul": .morning, "hommik": .morning,
             "noon": .noon, "keskpäeval": .noon, "midday": .noon,
             "afternoon": .afternoon, "pärastlõunal": .afternoon, "lõunal": .noon,
-            "evening": .evening, "evenings": .evening, "õhtul": .evening, "õhtu": .evening, "õhtuti": .evening,
+            "evening": .evening, "õhtul": .evening, "õhtu": .evening,
             "night": .night, "öösel": .night,
+        ]
+        static let habitual: [String: PartOfDay] = [
+            "mornings": .morning, "afternoons": .afternoon, "evenings": .evening, "nights": .night,
+            "hommikuti": .morning, "õhtuti": .evening, "öösiti": .night,
         ]
 
         var usualHour: Int {

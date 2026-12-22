@@ -87,6 +87,8 @@ struct WebWords {
         guard let site else { return nil }
         let words = words.trimmingCharacters(in: .whitespaces)
         guard !words.isEmpty, !Grammar.isDeictic(words), !needsTheScreen(words), !goesOn(words[...]) else { return nil }
+        // "otsi netist ja ava esimene": what to search for is left out.
+        if Self.after(["and ", "then ", "ja ", "siis "], words[...]) != nil { return nil }
         // "search Amazon for my orders": the user's own things there, not a search.
         if site.title != "Google", Self.after(["my ", "minu "], words[...]) != nil { return nil }
         // "… in Safari" may be the browser to use or what to look for ("dark mode in Safari").

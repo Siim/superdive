@@ -165,20 +165,30 @@ private typealias F = CalendarFixture
         ("tuleta mulle järgmisel reedel meelde arve saata", "Arve saata", .on(CalendarDay(year: 2027, month: 1, day: 1)), .estonian),
         ("tuleta mulle kell kakskümmend kaks meelde uks lukustada", "Uks lukustada", .at(F.date(12, 22, 22)), .estonian),
         ("tuleta mulle meelde uks lukustada täna õhtul kell kaksteist", "Uks lukustada", .at(F.date(12, 23)), .estonian),
+        ("tuleta mulle meelde homme kell üheksa, et pean emale helistama", "Pean emale helistama", .at(F.date(12, 23, 9)), .estonian),
     ])
     func remindMeLater(text: String, title: String, due: Moment, language: CalendarCommand.Language) {
         #expect(ask(text) == CalendarCommand(.reminder(ReminderDraft(title: title, due: due)), language: language))
     }
 
+    @Test(arguments: [("remind me to stretch in the mornings", "Stretch", 9, CalendarCommand.Language.english), ("remind me to stretch mornings at eight", "Stretch", 8, .english),
+                      ("tuleta mulle meelde õhtuti rohtu võtta", "Rohtu võtta", 19, .estonian)])
+    func everyMorningIsEveryOne(text: String, title: String, hour: Int, language: CalendarCommand.Language) {
+        guard case .reminder(let draft)? = ask(text)?.ask else { Issue.record("no reminder: \(text)"); return }
+        #expect(draft.title == title && draft.due == .at(F.date(12, hour > 14 ? 22 : 23, hour)))
+        #expect(draft.repeats == CalendarRepeat(.daily(hour: hour, minute: 0)))
+    }
+
     /// A reminder saved without the time the user gave would never come up.
     @Test(arguments: [
         "remind me to call mum by nine", "remind me to call mum around nine", "remind me to meet Anna from twelve to one", "remind me to take my pills at night",
-        "remind me to take my pills twice a day", "remind me to stretch in the mornings", "remind me to call mum in January", "remind me to call Anna on her birthday",
+        "remind me to take my pills twice a day", "remind me to call mum in January", "remind me to call Anna on her birthday",
         "remind me to call mum at Christmas", "remind me to call the bank at lunch", "remind me to clean the garage at the weekend", "remind me to call mum the Friday after next",
         "remind me to call mum a week from Friday", "remind me to call mum next Friday", "remind me to call mum tonight at four", "remind me to pay the rent on the 5th",
         "remind me to call mum in a few days", "remind me to call mum in a couple of hours", "remind me to call mum every other day", "remind me to water the plants weekly",
         "remind me to call the bank first thing tomorrow", "remind me to call the bank between 9 and 10", "remind me to charge my phone overnight", "remind me to leave early tomorrow",
-        "tuleta mulle meelde homme emale helistada varakult", "tuleta mulle meelde emale helistada kella üheksaks", "tuleta mulle meelde õhtuti rohtu võtta", "tuleta mulle meelde rohtu võtta kaks korda päevas",
+        "remind me to pick up the kids at half three", "remind me to call mum by quarter past", "remind me to feed the cat morning and evening", "remind me to call mum. And to buy milk.",
+        "tuleta mulle meelde homme emale helistada varakult", "tuleta mulle meelde emale helistada kella üheksaks", "tuleta mulle meelde rohtu võtta kaks korda päevas",
         "tuleta mulle meelde emale helistada paari päeva pärast", "tuleta mulle meelde emale helistada mõne tunni pärast", "tuleta mulle meelde emale helistada jõuludel",
         "tuleta mulle meelde emale helistada sünnipäeval", "tuleta mulle meelde taimi kasta igal teisel päeval", "tuleta mulle meelde taimi kasta iganädalaselt",
         "tuleta mulle meelde panka helistada lõuna ajal", "tuleta mulle meelde emale helistada umbes üheksa paiku", "tuleta mulle meelde arve maksta jaanuaris 5",
@@ -202,7 +212,7 @@ private typealias F = CalendarFixture
     /// The same words in a name are no time.
     @Test(arguments: [("remind me to print pages 5 to 10", "Print pages 5 to 10"), ("remind me to install Python 3.12 on the server", nil),
                       ("remind me to buy a birthday card", "Buy a birthday card"), ("remind me to rent a car for two people", "Rent a car for two people"),
-                      ("remind me to send the Friday report", "Send the Friday report"), ("remind me to buy night cream", "Buy night cream"),
+                      ("remind me to send the Friday report", "Send the Friday report"), ("remind me to buy night cream", "Buy night cream"), ("remind me to plan movie night", "Plan movie night"),
                       ("tuleta mulle meelde osta kaks piima", "Osta kaks piima"), ("tuleta mulle meelde nädala aruanne saata", "Nädala aruanne saata")] as [(String, String?)])
     func namesKeepTheirNumbersAndDays(text: String, title: String?) {
         guard let title else { return #expect(ask(text) == nil) }

@@ -168,7 +168,7 @@ private func spec(_ request: String, apps: [String] = mac) -> String? {
         "search the web for tents and lower the volume", "search YouTube for lo-fi and skip this song", "google lo-fi and make it full size",
         "otsi YouTube'ist lo-fi ja keera heli valjemaks", "otsi YouTube'ist lo-fi ja pane muusika pausile", "otsi netist ilm ja vaigista heli", "otsi YouTube'ist lo-fi ja peata muusika",
         "guugelda ilm ja liiguta see aken vasakule", "otsi YouTube'ist lo-fi ja vaheta aknad", "otsi netist telgid ja järgmine lugu", "otsi YouTube'ist lo-fi, valjemaks", "guugelda ilm ja lülita heli välja",
-        "otsi YouTube'ist lo-fi ja maksimeeri aken",
+        "otsi YouTube'ist lo-fi ja maksimeeri aken", "otsi netist ja ava esimene",
     ])
     func anotherThingToDoIsNotSearchedFor(request: String) {
         #expect(spec(request) == nil, "\(request): \(spec(request) ?? "")")

@@ -221,6 +221,8 @@ extension CalendarCommand {
                 }
                 title = part.rest
             }
+            // "Tuleta mulle meelde homme, | et pean Annale helistama"
+            if title.count > 1, title[0].key == "et" { title.removeFirst() }
             let said = first + last
             let when = said.isEmpty ? nil : time(said)
             // "Berlin trip for two days" isn't on for one.
@@ -263,7 +265,10 @@ extension CalendarCommand {
                 if ["this", "next", "järgmisel", "sel", "the"].contains(before), ["week", "month", "year", "weekend", "morning", "afternoon", "evening", "night",
                                                                          "nädalal", "kuul", "aastal"].contains(word.key) { return nil }
                 // "By nine", "from twelve to one": a time this doesn't read.
-                if Self.timeLeads.contains(before), word.key.first?.isNumber == true || SpokenNumber.single(word.key[...]) != nil { return nil }
+                if Self.timeLeads.contains(before), word.key.first?.isNumber == true || Self.halves.contains(word.key) || SpokenNumber.single(word.key[...]) != nil { return nil }
+                // "Feed the cat morning and evening". "Movie night" is a thing.
+                let parts: Set<String> = ["morning", "noon", "afternoon", "evening", "night"]
+                if parts.contains(word.key), ["and", "or"].contains(after), index + 2 < words.count, parts.contains(words[index + 2].key) { return nil }
                 // Saved without a time, "call mum at Christmas" would never come up.
                 if !hasTime, Self.occasions.contains(word.key) || ["at", "during", "over"].contains(before) && Self.partsOfADay.contains(word.key)
                     || word.key == "birthday" && index > 1 && words[index - 2].key == "on" { return nil }
@@ -273,7 +278,8 @@ extension CalendarCommand {
                     if after.isEmpty == false, word.said.hasSuffix(".") { return nil }
                 }
                 // Two sentences, or a list of things to do.
-                if index + 1 < words.count, let end = word.said.last, ".!?;".contains(end), word.key.count > 3 { return nil }
+                if index + 1 < words.count, let end = word.said.last, ".!?;".contains(end),
+                   word.key.count > 3 || word.key.count == 3 && word.key != "mrs" && words[index + 1].said.first?.isUppercase == true { return nil }
             }
             let said = Self.text(words).trimmingCharacters(in: CharacterSet(charactersIn: " ,;:!?.–—-\"“”„«»"))
             guard let start = said.first, said.count > 1 else { return nil }
@@ -290,6 +296,8 @@ extension CalendarCommand {
         /// The forms without an ending belong to a name in Estonian ("reede aruanne").
         private static let estonianDayNames: Set<String> = ["esmaspäeva", "teisipäeva", "kolmapäeva", "neljapäeva", "reede", "laupäeva", "pühapäeva"]
         private static let timeLeads: Set<String> = ["at", "from", "till", "until", "by", "around", "about", "between", "in", "past", "kell", "kella", "umbes", "kuni", "alates"]
+        /// "At half three".
+        private static let halves: Set<String> = ["half", "quarter", "pool", "veerand", "kolmveerand"]
         private static let occasions: Set<String> = [
             "weekend", "weekends", "christmas", "xmas", "easter", "midsummer", "thanksgiving", "halloween", "bedtime", "lunchtime", "dinnertime", "dawn",
             "sunrise", "sunset", "dusk", "overnight", "twice", "often", "sometimes",

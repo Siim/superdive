@@ -48,8 +48,10 @@ struct LaterWords {
     private(set) var ranges: [Range<String.Index>] = []
     /// Lowercase, without the punctuation around them.
     private(set) var keys: [String] = []
-    /// A comma or another pause stands right after the word.
+    /// A comma, a full stop or another pause stands right after the word.
     private(set) var pauses: [Bool] = []
+    /// A sentence ends with the word, and another one follows.
+    private(set) var stops: [Bool] = []
 
     init(_ text: String) {
         self.text = text
@@ -67,10 +69,18 @@ struct LaterWords {
                 ranges.append(index..<end)
                 keys.append(key)
                 pauses.append(raw.last.map { ",;:–—".contains($0) } ?? false)
+                stops.append(false)
+                // "Mrs. Smith" and "9 a.m. Then" are one sentence, or can't be told from one.
+                if raw.last.map({ ".!?".contains($0) }) == true, key.count > 1, key.first?.isLetter == true, !Self.abbreviations.contains(key), !key.contains("."),
+                   text[end...].first(where: { !$0.isWhitespace })?.isUppercase == true {
+                    (pauses[pauses.count - 1], stops[stops.count - 1]) = (true, true)
+                }
             }
             index = end
         }
     }
+
+    private static let abbreviations: Set<String> = ["mr", "mrs", "ms", "dr", "st", "jr", "sr", "no", "nr", "vs", "etc", "inc", "ltd", "dept", "approx", "jne", "tel", "lk", "hr"]
 
     var count: Int { keys.count }
 
@@ -104,7 +114,7 @@ public enum LaterGrammar {
         let words = stripFillers(LaterWords(request))
         guard words.count > 1 else { return nil }
         return manage(words, book: book, taskRunning: taskRunning, calendar: calendar)
-            ?? watch(words, taskRunning: taskRunning)
+            ?? watch(words, taskRunning: taskRunning, now: now, calendar: calendar)
             ?? schedule(words, taskRunning: taskRunning, now: now, calendar: calendar)
     }
 
@@ -163,7 +173,7 @@ public enum LaterGrammar {
         commit fetch merge go click press type tap scroll find search look get give tell ask call join leave record take fill \
         submit log sign book order buy pay review compare translate count list track compute calculate collect gather put add \
         bring hide minimize maximize arrange enable disable connect disconnect finish continue resume analyze analyse visit \
-        browse change edit format attach forward mark scan listen use skip schedule plan invite cancel
+        browse change edit format attach forward mark scan listen use skip schedule plan invite cancel shut eject dim
         """.split(separator: " ").map(String.init))
     private static let estonianVerbs = Set("""
         tee ava käivita alusta jooksuta mängi peata lõpeta sulge pane taaskäivita värskenda kontrolli vaata loe näita saada \
@@ -198,6 +208,7 @@ public enum LaterGrammar {
         "do", "open", "launch", "start", "run", "play", "pause", "stop", "close", "quit", "restart", "relaunch", "refresh", "reload",
         "turn", "switch", "mute", "unmute", "lock", "join", "download", "upload", "export", "back", "empty", "send", "print", "save",
         "sync", "update", "publish", "archive", "put", "generate", "build", "deploy", "push", "resume", "hide", "clean", "press", "click",
+        "shut", "eject", "dim",
         "tee", "ava", "käivita", "alusta", "sulge", "mängi", "peata", "pane", "lülita", "keera", "vaigista", "lukusta", "taaskäivita",
         "värskenda", "laadi", "ekspordi", "salvesta", "prindi", "saada", "uuenda", "sünkrooni", "tühjenda", "varunda", "liitu", "avalda",
     ]
@@ -213,8 +224,10 @@ public enum LaterGrammar {
         "was", "were", "will", "be", "where", "which", "who", "whether", "if", "from", "between", "until", "about", "called", "named", "titled",
         "subject", "inviting", "asking", "telling", "confirming", "reminding", "letting", "thanking", "explaining", "informing", "offering", "suggesting",
         "proposing", "wishing", "requesting", "announcing", "mentioning", "regarding",
-        "et", "kus", "mis", "kes", "kas", "oli", "olen", "oleme", "tulen", "tuleme", "tuleb", "ma", "me", "kohta", "kuni", "nimega", "teemal", "milles", "millega",
+        "et", "kus", "mis", "mida", "mille", "kelle", "keda", "saatis", "jagas", "kirjutas", "ütles", "andis", "tegi", "sain", "kes", "kas", "oli", "olen", "oleme", "tulen", "tuleme", "tuleb", "ma", "kohta", "kuni", "nimega", "teemal", "milles", "millega",
     ]
+    /// "The link Anna sent me", and not "the shared folder".
+    private static let past: Set<String> = ["sent", "shared", "wrote", "said", "told", "gave", "got", "made", "saved", "received", "mentioned", "posted", "left"]
     private static let questionWords: Set<String> = [
         "is", "are", "was", "were", "do", "does", "did", "can", "could", "will", "would", "should", "has", "have", "exactly",
         "on", "oli", "saab", "kas",
@@ -224,14 +237,15 @@ public enum LaterGrammar {
 
     private static let timeOpeners: Set<String> = [
         "every", "each", "daily", "hourly", "in", "at", "on", "today", "tonight", "tomorrow", "next", "this", "day", "weekdays", "weekends",
-        "half", "quarter",
-        "iga", "igal", "igapäev", "igapäevaselt", "täna", "homme", "ülehomme", "kell", "kella", "järgmisel", "järgmine", "järgmise", "ülejärgmisel", "sel",
+        "half", "quarter", "mornings", "afternoons", "evenings", "nights",
+        "iga", "igal", "igapäev", "igapäevaselt", "täna", "homme", "ülehomme", "kell", "kella", "järgmisel", "järgmine", "järgmise", "ülejärgmisel", "sel", "see",
         "tunni", "poole", "pool", "veerand", "kolmveerand", "keskööl",
-        "tööpäeviti", "tööpäeval", "nädalavahetuseti", "nädalavahetusel", "hommikuti", "õhtuti", "noon", "midnight",
+        "tööpäeviti", "tööpäeval", "nädalavahetuseti", "nädalavahetusel", "hommikuti", "õhtuti", "öösiti", "hommikul", "lõunal", "pärastlõunal", "õhtul", "öösel", "noon", "midnight",
         "sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday",
         "sundays", "mondays", "tuesdays", "wednesdays", "thursdays", "fridays", "saturdays",
         "pühapäeval", "esmaspäeval", "teisipäeval", "kolmapäeval", "neljapäeval", "reedel", "laupäeval",
         "pühapäeviti", "esmaspäeviti", "teisipäeviti", "kolmapäeviti", "neljapäeviti", "reedeti", "laupäeviti",
+        "pühapäeva", "esmaspäeva", "teisipäeva", "kolmapäeva", "neljapäeva", "reede", "laupäeva",
     ]
 
     private struct Timed {
@@ -249,7 +263,7 @@ public enum LaterGrammar {
 
     /// "Kahe nädala pärast" and "an hour from now" may begin with any number.
     private static func hasDelay(_ words: LaterWords) -> Bool {
-        words.keys.contains("pärast") || words.has(["from", "now"], at: words.count - 2)
+        words.keys.contains("pärast") || zip(words.keys, words.keys.dropFirst()).contains { $0 == "from" && $1 == "now" }
     }
 
     private static func schedule(_ words: LaterWords, taskRunning: Bool, now: Date, calendar: Calendar) -> LaterCommand? {
@@ -261,9 +275,10 @@ public enum LaterGrammar {
         guard var timed = leading ?? trailingTime(words, now: now, calendar: calendar), !MacCommand.isWhole(text) else { return nil }
         let start = skipFillers(timed.rest, from: 0)
         if start > 0 { timed.rest = LaterWords(timed.rest.text(from: start)) }
-        guard let verb = timed.rest.keys.first, verbs.contains(verb), !timed.rest.has(["do", "i"], at: 0), !timed.rest.has(["do", "you"], at: 0) else { return nil }
+        guard let verb = timed.rest.keys.first, verbs.contains(verb), !notToDo.contains(where: { timed.rest.has($0, at: 0) }) else { return nil }
         let isLeading = leading != nil
         if isLeading, hasAnotherTime(timed.rest, now: now, calendar: calendar) { return nil }
+        if case .every = timed.when, hasALimit(timed.rest) || isAboutStopping(timed.rest) { return nil }
         if !isLeading {
             guard saysWhenToDo(timed, taskRunning: taskRunning) else { return nil }
         } else if let end = lastTime(timed.rest, now: now, calendar: calendar),
@@ -280,13 +295,27 @@ public enum LaterGrammar {
         return .schedule(request: timed.rest.text(from: 0), when: when, estonian: isEstonian(words))
     }
 
-    /// "At 9 open Mail | and at 10 open Slack" is two of them, and both would be done at nine.
+    /// "At 9 open Mail | and at 10 open Slack", "… | and at 10 Slack", "… | and at five" is two of them, and both would be done
+    /// at nine.
     private static func hasAnotherTime(_ request: LaterWords, now: Date, calendar: Calendar) -> Bool {
         request.keys.indices.dropFirst(2).contains { index in
-            guard request.pauses[index - 1] || joiners.contains(request.keys[index - 1]), mayOpenTime(request, at: index),
-                  let next = leadingTime(LaterWords(request.text(from: index)), now: now, calendar: calendar)?.rest, next.count > 0 else { return false }
-            return verbs.contains(next.keys[skipFillers(next, from: 0)])
+            (request.pauses[index - 1] || joiners.contains(request.keys[index - 1])) && mayOpenTime(request, at: index)
+                && leadingTime(LaterWords(request.text(from: index)), now: now, calendar: calendar) != nil
         }
+    }
+
+    /// "Every morning at nine open Mail | until June", "| except on Friday": it would go on without that.
+    private static func hasALimit(_ request: LaterWords) -> Bool {
+        request.keys.contains(where: limits.contains)
+    }
+    private static let limits: Set<String> = ["until", "till", "except", "unless", "starting", "beginning", "kuni", "alates", "arvatud"]
+    /// A question, and what isn't to be done: "do not open Mail at nine".
+    private static let notToDo: [[String]] = [["do", "i"], ["do", "you"], ["do", "not"], ["do", "we"]]
+
+    /// "Stop opening Mail | every morning" calls off what comes back, and is nothing to do each time.
+    private static func isAboutStopping(_ request: LaterWords) -> Bool {
+        guard request.count > 1, let verb = request.keys.first, ["stop", "cancel", "quit", "lõpeta", "tühista"].contains(verb) else { return false }
+        return request.keys[1].count > 4 && request.keys[1].hasSuffix("ing") || request.keys.contains { $0.hasSuffix("mine") || $0.hasSuffix("mist") }
     }
 
     /// Whether the request is to put something in the calendar, or to change what is there.
@@ -302,9 +331,18 @@ public enum LaterGrammar {
     /// Whether the words before a time say outright that it is theirs: "tell Anna that dinner is | at seven", "open the
     /// report from | Friday".
     private static func belongs(to request: LaterWords) -> Bool {
-        request.keys.contains(where: clauseWords.contains) || request.keys.last.map(openEnds.contains) == true
-            // "On" is "is" in Estonian.
-            || request.keys.contains("on") && isEstonian(request)
+        // "Turn the lights on | at eight" is whole.
+        let isSwitched = request.count > 2 && ["on", "in"].contains(request.keys.last) && ["turn", "switch", "put", "plug"].contains(request.keys.first)
+        return request.keys.contains(where: clauseWords.contains) || !isSwitched && request.keys.last.map(openEnds.contains) == true
+            // "On" is "is" in Estonian, and "me" is "we".
+            || request.keys.contains(where: ["on", "me"].contains) && isEstonian(request)
+            // "Open Mail. Open Slack | at ten"
+            || request.stops.contains(true)
+            // "Open the link Anna sent me | at nine"
+            || request.keys.indices.dropFirst(2).contains { index in
+                past.contains(request.keys[index]) && !["the", "a", "an", "my", "our"].contains(request.keys[index - 1])
+                    && (index + 1 == request.count || ["me", "us", "you", "it", "him", "her", "them"].contains(request.keys[index + 1]))
+            }
     }
 
     /// Whether a time after the request is when to do it. Anything that could also be about the message, the appointment or
@@ -472,7 +510,9 @@ public enum LaterGrammar {
             if when == nil, case .every(let recurrence)? = SpokenTime.whole(said + usualHour, now: now, calendar: calendar) { when = .every(recurrence) }
             guard let when else { continue }
             if SpokenTime.startsEarlier(words.keys, before: start) { return nil }
-            return Timed(when: when, said: said, rest: LaterWords(words.text(0..<start)))
+            // "Start the backup exactly | at nine"
+            let end = start > 1 && ["exactly", "täpselt"].contains(words.keys[start - 1]) ? start - 1 : start
+            return Timed(when: when, said: said, rest: LaterWords(words.text(0..<end)))
         }
         return nil
     }
@@ -492,7 +532,7 @@ public enum LaterGrammar {
         (["saada", "mulle", "teade"], false), (["saada", "mulle", "teavitus"], false),
     ]
     private static let connectors: [[String]] = [
-        ["as", "soon", "as"], ["niipea", "kui"], ["siis", "kui"], ["when"], ["once"], ["if"], ["kui"],
+        ["as", "soon", "as"], ["niipea", "kui"], ["siis", "kui"], ["kohe", "kui"], ["when"], ["once"], ["if"], ["kui"],
     ]
 
     /// "Tell me when", "anna teada, kui": how many words, and whether it may be a question ("tell me when the shop opens").
@@ -504,6 +544,13 @@ public enum LaterGrammar {
             }
         }
         return nil
+    }
+
+    private static func watch(_ words: LaterWords, taskRunning: Bool, now: Date, calendar: Calendar) -> LaterCommand? {
+        guard case .watch(let watch)? = watch(words, taskRunning: taskRunning) else { return nil }
+        // "When the export is done, send it to Anna | tomorrow at nine" would send it when the export is done.
+        if let followUp = watch.followUp, schedule(LaterWords(followUp), taskRunning: false, now: now, calendar: calendar) != nil { return nil }
+        return .watch(watch)
     }
 
     private static func watch(_ words: LaterWords, taskRunning: Bool) -> LaterCommand? {
@@ -549,13 +596,15 @@ public enum LaterGrammar {
                verbs.contains(words.keys[index + 1]) || !answering.contains(words.keys[index - 1]) {
                 return (condition, nil, words.text(from: index + 1))
             }
+            // "Remind me once it is done | that I have to call Anna"
+            if reminds, isOver, words.keys[index] == "that", index + 1 < words.count { return (condition, nil, words.text(from: index + 1)) }
             // "… is done, so I can install it"
             if isOver, reasons.contains(words.keys[index]) { return (condition, nil, nil) }
             guard pause || joiners.contains(words.keys[index]), isWaitable(condition, mayAsk: mayAsk, isIf: isIf) else { continue }
             let verb = skipFillers(words, from: index, dropsTo: false)
             if isNotice(words, from: verb) { return (condition, nil, nil) }
             // "Ready to review and merge" goes on; "ready to merge, then deploy it" doesn't.
-            let isThen = ["then", "siis"].contains(words.keys[index]) || words.has(["and", "then"], at: index) || words.has(["ja", "siis"], at: index)
+            let isThen = words.stops[index - 1] || ["then", "siis"].contains(words.keys[index]) || words.has(["and", "then"], at: index) || words.has(["ja", "siis"], at: index)
             // "Test" and "deploy" are nouns in Estonian: "ja deploy on tehtud".
             guard isThen || !isReadyTo(condition), (estonian ? estonianVerbs : verbs).contains(words.keys[verb]), verb + 1 < words.count,
                   !isClause(words, from: verb, estonian: estonian) else { continue }
@@ -573,6 +622,8 @@ public enum LaterGrammar {
             let verb = skipFillers(words, from: index, dropsTo: false)
             if isNotice(words, from: verb) { return (condition, nil, nil) }
             guard isJoined || endsWithPredicate(words, at: index - 1, from: start, estonian: estonian) else { continue }
+            // "When it is done, tell me and open the file": telling is what a watch does anyway.
+            if let more = afterNotice(words, from: verb) { return verbs.contains(words.keys[more]) ? (condition, words.text(from: more), nil) : nil }
             if let lead = reminderLeads.first(where: { words.has($0, at: verb) && verb + $0.count < words.count }) {
                 return (condition, nil, words.text(from: verb + lead.count))
             }
@@ -586,6 +637,12 @@ public enum LaterGrammar {
 
     private static func isNotice(_ words: LaterWords, from index: Int) -> Bool {
         notices.contains { words.has($0, at: index) && index + $0.count == words.count }
+    }
+
+    /// Where what else there is to do starts, after "tell me and".
+    private static func afterNotice(_ words: LaterWords, from index: Int) -> Int? {
+        guard let notice = notices.first(where: { words.has($0, at: index) && index + $0.count + 1 < words.count && joiners.contains(words.keys[index + $0.count]) }) else { return nil }
+        return skipFillers(words, from: index + notice.count, dropsTo: false)
     }
 
     private static let notices: [[String]] = [
@@ -642,7 +699,7 @@ public enum LaterGrammar {
     private static let happening: Set<String> = [
         "finishes", "completes", "fails", "succeeds", "passes", "replies", "answers", "responds", "crashes", "stops", "ends", "starts", "begins", "arrives",
         "appears", "comes", "loads",
-        "lõpetab", "lõpetas", "lõppeb", "lõppes", "vastab", "vastas", "ebaõnnestub", "ebaõnnestus", "õnnestub", "õnnestus", "valmib", "peatub", "peatus",
+        "lõpetab", "lõpetavad", "lõpetas", "lõppeb", "lõppevad", "lõppes", "vastab", "vastavad", "vastas", "valmivad", "ebaõnnestuvad", "ebaõnnestub", "ebaõnnestus", "õnnestub", "õnnestus", "valmib", "peatub", "peatus",
         "algab", "algas", "saabub", "saabus", "ilmub", "ilmus", "läbib", "läbis", "jookseb",
     ]
     private static let happened: Set<String> = [
@@ -658,6 +715,7 @@ public enum LaterGrammar {
         "succeed", "passes", "pass", "passed", "replies", "replied", "reply", "answers", "answered", "responds", "responded", "crashes",
         "rendered", "exported", "uploaded", "downloaded", "installed", "built", "deployed", "merged", "approved", "published", "processed",
         "delivered", "available", "online", "live", "green", "red", "stops", "stopped", "loaded",
+        "lõpetavad", "lõppevad", "vastavad", "valmivad", "ebaõnnestuvad",
         "valmis", "lõpetab", "lõpetas", "lõpetanud", "lõppeb", "lõppes", "lõppenud", "läbi", "vastab", "vastas", "vastanud", "ebaõnnestub",
         "ebaõnnestus", "õnnestub", "õnnestus", "laetud", "laaditud", "avaldatud", "kinnitatud", "valmib", "eksporditud", "installitud",
         "paigaldatud", "renderdatud", "ehitatud", "roheline", "peatub", "peatus", "kohal",
@@ -694,7 +752,7 @@ public enum LaterGrammar {
     private static func isAboutPage(_ condition: LaterWords) -> Bool { condition.keys.contains(where: pages.contains) }
 
     private static func isWaitable(_ condition: LaterWords, mayAsk: Bool, isIf: Bool) -> Bool {
-        guard (2...16).contains(condition.count), let first = condition.keys.first, !amounts.contains(first), !questionWords.contains(first) else { return false }
+        guard !condition.stops.contains(true), (2...16).contains(condition.count), let first = condition.keys.first, !amounts.contains(first), !questionWords.contains(first) else { return false }
         // "When I get a reply": nobody does it, it comes.
         if ["get", "gets", "receive", "saan", "saame"].contains(condition.keys[1]) || first == "saan" {
             return condition.keys.contains(where: onScreen.contains)

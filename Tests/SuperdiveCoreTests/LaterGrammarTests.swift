@@ -104,6 +104,31 @@ enum LaterFixture {
         ("turn off the lights at ten", .once(date(12, 23, 10), timed: true), "turn off the lights"),
         ("start the call with Anna tomorrow at three", .once(date(12, 23, 15), timed: true), "start the call with Anna"),
         ("open Calendar tomorrow at 8", .once(date(12, 23, 8), timed: true), "open Calendar"),
+        // "Mornings" and "hommikuti" are every one of them.
+        ("mornings at nine open Mail", .every(.daily(hour: 9, minute: 0)), "open Mail"),
+        ("open Mail in the mornings at eight", .every(.daily(hour: 8, minute: 0)), "open Mail"),
+        ("Friday evenings at eight play jazz", .every(.weekly(days: [6], hour: 20, minute: 0)), "play jazz"),
+        ("hommikuti kell üheksa ava Mail", .every(.daily(hour: 9, minute: 0)), "ava Mail"),
+        ("lukusta arvuti õhtuti kell kümme", .every(.daily(hour: 22, minute: 0)), "lukusta arvuti"),
+        ("igal õhtul kell kümme lülita muusika välja", .every(.daily(hour: 22, minute: 0)), "lülita muusika välja"),
+        ("open the shared folder tomorrow at nine", .once(date(12, 23, 9), timed: true), "open the shared folder"),
+        ("stop the music every night at ten", .every(.daily(hour: 22, minute: 0)), "stop the music"),
+        ("stop recording in 10 minutes", .once(LaterFixture.now + 600, timed: true), "stop recording"),
+        ("read me the news every morning at seven", .every(.daily(hour: 7, minute: 0)), "read me the news"),
+        ("start the backup a week from now at nine", .once(date(12, 29, 9), timed: true), "start the backup"),
+        ("start the backup exactly at nine", .once(date(12, 23, 9), timed: true), "start the backup"),
+        ("open version 2.0 at nine", .once(date(12, 23, 9), timed: true), "open version 2.0"),
+        ("click Next at nine", .once(date(12, 23, 9), timed: true), "click Next"),
+        ("check the weather for tomorrow every evening at eight", .every(.daily(hour: 20, minute: 0)), "check the weather for tomorrow"),
+        ("taaskäivita arvuti öösel kell kolm", .once(date(12, 23, 3), timed: true), "taaskäivita arvuti"),
+        ("mängi muusikat õhtul kell kaheksa", .once(date(12, 22, 20), timed: true), "mängi muusikat"),
+        ("tee varukoopia see reede kell üheksa", .once(date(12, 25, 9), timed: true), "tee varukoopia"),
+        ("turn the lights on at eight", .once(date(12, 23, 8), timed: true), "turn the lights on"),
+        ("shut down the Mac tonight at eleven", .once(date(12, 22, 23), timed: true), "shut down the Mac"),
+        ("Tomorrow at 8 open Mail. Then reply to Anna.", .once(date(12, 23, 8), timed: true), "open Mail. Then reply to Anna"),
+        ("send the report to Mrs. Smith tomorrow at nine", .once(date(12, 23, 9), timed: true), "send the report to Mrs. Smith"),
+        ("ava Mail reede õhtul kell kaheksa", .once(date(12, 25, 20), timed: true), "ava Mail"),
+        ("esmaspäeva hommikul ava Kalender", .once(date(12, 28, 9), timed: true), "ava Kalender"),
     ])
     func theWholeTimeCounts(text: String, when: SpokenTime.When, request: String) {
         guard case .schedule(let found, let time, _) = LaterFixture.parse(text) else {
@@ -139,10 +164,22 @@ enum LaterFixture {
         "saada aruanne esmaspäeval ja neljapäeval kell kümme", "sulge Safari paari tunni pärast", "sulge Safari mõne minuti pärast", "sulge Safari saja kahekümne minuti pärast",
         "ava Mail täna kell üheksa", "õhtul ava Music", "saada aruanne üle nädala reedel kell neli", "homme otsi rong kell kaheksa", "homme ütle Annale õhtusöök kell seitse",
         "ava Mail pärast lõunat kell kaks", "saada aruanne reedeks kell viieks",
+        "start the backup on 25.12 at nine", "start the backup on Christmas at nine", "play jazz on my birthday at nine", "play jazz on New Year's Eve at nine",
+        "tee varukoopia jõuludel kell üheksa", "mängi muusikat 5. jaanuari õhtul kell kaheksa", "tee varukoopia 1,5 tunni pärast", "saada aruanne ja ütle, et me tuleme kell üheksa",
         // Two times, or one that is only a limit.
         "at 9 open Mail and at 10 open Slack", "open Mail at 9 and Slack at 10", "every Friday at four do my weekly report and every Monday open Slack", "send the report before Friday at five",
         "send the report before lunch at nine", "tomorrow at 8 open Mail, then at nine open Slack",
         "kell üheksa ava Mail ja kell kümme ava Slack", "ava Mail kell üheksa ja Slack kell kümme", "saada aruanne enne reedet kell viis", "homme kell 8 ava Mail ja ülehomme ava Slack",
+        "at 9 open Mail and at 10 Slack", "every day at nine open Mail and at five", "at nine open Mail, then in 10 minutes close it", "kell üheksa ava Mail ja kell viis",
+        // One that has an end, or days it leaves out.
+        "every morning at nine open Mail until June", "every day at nine open Mail except on weekends", "every Friday at four do my weekly report starting next week",
+        "igal hommikul kell üheksa ava Mail kuni reedeni",
+        // What isn't to be done, and what comes back no more.
+        "do not open Mail at nine", "at nine do not open Mail", "stop opening Mail every morning", "lõpeta Maili avamine igal hommikul",
+        // Only the last of two sentences has the time.
+        "Open Mail. Open Slack at ten.", "Send the report. Turn off the music tomorrow at nine.", "Close it. Open Slack at ten.", "Ava Mail. Ava Slack kell kümme.",
+        // The time something came.
+        "open the link Anna sent me at nine", "play what Anna shared at nine", "ava link, mille Anna saatis kell üheksa",
     ])
     func halfATimeIsNone(text: String) {
         #expect(LaterFixture.parse(text) == nil, "\(text)")
@@ -324,6 +361,8 @@ enum LaterFixture {
         ("anna teada, kui allalaadimine ja kogu paigaldus on valmis", "allalaadimine ja kogu paigaldus on valmis"),
         ("anna märku, kui valmis video on üles laaditud", "valmis video on üles laaditud"),
         ("saada mulle teade, kui ehitus on valmis", "ehitus on valmis"),
+        ("anna teada kohe kui eksport on valmis", "eksport on valmis"),
+        ("anna teada, kui kõik allalaadimised lõppevad", "kõik allalaadimised lõppevad"),
     ])
     func askedToTellItOnlyTells(text: String, condition: String) {
         guard case .watch(let watch)? = LaterFixture.parse(text) else { Issue.record("not a watch: \(text)"); return }
@@ -339,9 +378,25 @@ enum LaterFixture {
         ("when the build is done, remind me to merge it", "the build is done", "merge it"),
         ("kui eksport on valmis, tuleta mulle meelde see Annale saata", "eksport on valmis", "see Annale saata"),
         ("kui ehitus on valmis tuleta meelde logi vaadata", "ehitus on valmis", "logi vaadata"),
+        ("remind me once the export is done that I have to call Anna", "the export is done", "I have to call Anna"),
     ])
     func aReminderIsToldAndNotDone(text: String, condition: String, reminder: String) {
         #expect(LaterFixture.parse(text) == .watch(WatchRequest(condition: condition, reminder: reminder, estonian: text.contains("kui"))))
+    }
+
+    /// A second sentence that isn't more to do isn't part of what is waited for.
+    @Test(arguments: ["Tell me when the build is done. What's the weather like?", "Open the log. Close the window when it's done.", "Anna teada, kui ehitus on valmis. Mis ilm homme on?"])
+    func aSentenceThatIsNotReadIsTheBrains(text: String) {
+        #expect(LaterFixture.parse(text) == nil, "\(text)")
+    }
+
+    /// What to do then has a time of its own: at once would be wrong.
+    @Test(arguments: [
+        "when the export is done, send it to Anna tomorrow at nine", "when the build is done, open the log in 10 minutes", "tell me when the export is done and open the folder tomorrow at nine",
+        "open the log tomorrow at nine when the build is done", "kui ehitus on valmis, ava logi homme kell üheksa",
+    ])
+    func aFollowUpWithItsOwnTimeIsTheBrains(text: String) {
+        #expect(LaterFixture.parse(text) == nil, "\(text)")
     }
 
     /// More to do, in so many words, is done as before.
@@ -354,6 +409,12 @@ enum LaterFixture {
         ("when the online order is ready, open the receipt", "the online order is ready", "open the receipt"),
         ("when the upload is done and sync finishes, open the log", "the upload is done and sync finishes", "open the log"),
         ("when all uploads finish close Safari", "all uploads finish", "close Safari"),
+        ("when the build is done, tell me and open the log", "the build is done", "open the log"),
+        ("Tell me when the PR is ready to merge. Merge it then.", "the PR is ready to merge", "Merge it then"),
+        ("tell me when everything is done and shut down the Mac", "everything is done", "shut down the Mac"),
+        ("when everything is done shut down the Mac", "everything is done", "shut down the Mac"),
+        ("when Anna replies, book a table for Friday at seven", "Anna replies", "book a table for Friday at seven"),
+        ("kui ehitus on valmis, anna teada ja ava logi", "ehitus on valmis", "ava logi"),
         ("when the build is finally done open the log", "the build is finally done", "open the log"),
         ("turn on the lights when the export is done", "the export is done", "turn on the lights"),
         ("anna teada, kui eksport on valmis, ja ava kaust", "eksport on valmis", "ava kaust"),
