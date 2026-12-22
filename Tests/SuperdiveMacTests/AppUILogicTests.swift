@@ -284,7 +284,11 @@ import Testing
     @Test func verbsMatchWholeWordsOfTheControlOnly() {
         let unsubscribe = Step(kind: .click, target: "the Unsubscribe link", risky: true)
         #expect(ReviewSummary.make(step: unsubscribe, plan: nil, index: nil, app: nil).approve == "Click")
-        for (target, approve) in [("Shut Down… in the Apple menu", "Shut Down"), ("the Restart button", "Restart"), ("Log Out Jane…", "Log Out")] {
+        for (target, approve) in [("Shut Down… in the Apple menu", "Shut Down"), ("the Restart button", "Restart"), ("Log Out Jane…", "Log Out"),
+                                  // A control keeps its Estonian name; what the card does is said as everywhere.
+                                  ("Kustuta", "Delete"), ("Eemalda in com.google.Chrome", "Delete"), ("Saada kiri", "Send"), ("Postita", "Post"), ("Jaga", "Post"),
+                                  ("Esita taotlus", "Submit"), ("Maksa 24,90 €", "Pay"), ("Taaskäivita", "Restart"), ("Logi välja", "Log Out"),
+                                  ("Saadetud", "Click"), ("Kustutatud", "Click"), ("Kinnita", "Click")] {
             #expect(ReviewSummary.make(step: Step(kind: .click, target: target), plan: nil, index: nil, app: nil).approve == approve)
         }
         let typed = Step(kind: .type, target: "the comment box", text: "please send me the report", risky: true)

@@ -126,6 +126,7 @@ public enum SafetyRules {
     public static func deletesSelection(label: String?, target: String?) -> Bool {
         hasLetterWord(in: label, matching: deleteSelectionWords)
             || hasLetterWord(in: target, matching: deleteSelectionWords)
+            || EstonianControls.acts(in: label).contains(.delete) || EstonianControls.acts(in: target).contains(.delete)
     }
 
     // MARK: Refusals
@@ -923,18 +924,21 @@ public enum SafetyRules {
     private static let nonPaymentControlWords: Set<Substring> = [
         "delete", "trash", "remove", "erase", "cancel", "back", "close", "dismiss", "edit", "change", "help",
         "terms", "privacy", "unsubscribe",
+        "kustuta", "eemalda", "tühista", "loobu", "tagasi", "sulge", "katkesta", "muuda", "abi", "tingimused", "privaatsus",
     ]
 
     /// Words for a button that may confirm a payment when on a payment/checkout page.
     private static let paymentConfirmWords: Set<Substring> = [
         "confirm", "submit", "complete", "continue", "order", "finish", "authorize", "proceed", "agree", "accept",
         "send", "go",
+        "kinnita", "kinnitan", "esita", "esitan", "jätka", "jätkan", "edasi", "lõpeta", "nõustu", "nõustun", "vormista", "saada",
     ]
 
     /// Window-title phrases that identify a checkout or payment page (outside mail/messaging apps and code files).
     static let paymentWindowPhrases = [
         "checkout", "check out", "payment", "pay with", "billing", "order summary", "complete purchase",
         "complete your order", "place your order", "stripe checkout", "paypal", "apple pay",
+        "maksmine", "makse", "kassa", "tellimuse vormistamine", "tellimuse kinnitamine", "vormista tellimus",
     ]
 
     private static let paymentWindowMatcher = PhraseMatcher(paymentWindowPhrases)
@@ -945,6 +949,8 @@ public enum SafetyRules {
         "payment method", "payment details", "order summary", "order total", "grand total", "amount due",
         "total due", "balance due", "place order", "complete purchase", "pay now", "pay with", "checkout",
         "check out", "apple pay", "shop pay",
+        "kaardi number", "kaardinumber", "krediitkaart", "deebetkaart", "pangakaart", "turvakood", "makseviis", "maksmisviis", "arveldusaadress",
+        "tellimuse kokkuvõte", "kokku tasuda", "tasuda kokku", "vormista tellimus",
     ]
 
     private static let paymentElementMatcher = PhraseMatcher(paymentElementPhrases)
@@ -952,11 +958,11 @@ public enum SafetyRules {
     /// Labels introducing the total amount to pay (never "subtotal").
     private static let totalCuePhrases = [
         "grand total", "order total", "total due", "amount due", "balance due", "due today", "you pay", "to pay",
-        "total",
+        "total", "kokku", "kogusumma", "tasuda",
     ]
 
     private static let totalCueMatcher = PhraseMatcher(totalCuePhrases)
-    private static let subtotalMatcher = PhraseMatcher(["subtotal", "sub total"])
+    private static let subtotalMatcher = PhraseMatcher(["subtotal", "sub total", "vahesumma"])
 
     private struct PhraseMatcher: Sendable {
         let singleWords: Set<Substring>
@@ -1018,6 +1024,7 @@ public enum SafetyRules {
             alnumTokens.append(contentsOf: t.split(whereSeparator: { !$0.isLetter && !$0.isNumber }))
         }
         if paymentControlMatcher.matches(alnumTokens) { return true }
+        if [label, target].contains(where: { EstonianControls.acts(in: $0).contains(where: \.pays) }) { return true }
 
         let hasPrice = (hasLabel && price(inSingle: label!) != nil)
             || (hasTarget && price(inSingle: target!) != nil)
@@ -1446,11 +1453,13 @@ public enum SafetyRules {
     /// Whether a control described by `label` (as read) or `target` (as planned, ahead of landmarks and not negated)
     /// sends, posts, submits, shares or transfers content.
     public static func sendsContent(label: String?, target: String?) -> Bool {
+        if EstonianControls.acts(in: label).contains(where: \.sendsContent) { return true }
         if let label, RiskWords.names(label, anyOf: sendControlWords) {
             if !Grounding.negated(Grounding.words(label)) { return true }
         }
         if let target {
             let head = Grounding.head(of: target)
+            if EstonianControls.acts(in: head).contains(where: \.sendsContent) { return true }
             if RiskWords.names(head, anyOf: sendControlWords) && !Grounding.negated(Grounding.words(head)) {
                 return true
             }
