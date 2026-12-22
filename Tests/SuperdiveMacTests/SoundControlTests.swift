@@ -65,16 +65,24 @@ private final class CapturedEvents: EventPoster, Sendable {
 
 /// One after another: the volume from before a mute is kept for the whole app (`SoundControl.beforeMute`).
 @Suite(.serialized) struct SoundControlTests {
+    private static let spotify = OpenOutput(pid: 1, bundleID: "com.spotify.client")
+
     private func control(_ output: FakeOutput?, playing: [Bool] = [], events: CapturedEvents = CapturedEvents(), mayPost: Bool = true) -> SoundControl {
-        let left = Mutex2(playing)
-        return SoundControl(output: { output }, isPlaying: { left.next() }, mayPost: { mayPost }, poster: events, playMemory: PlayMemory(), sleep: { _ in })
+        control(output, outputs: Answers(playing.map { $0 ? [Self.spotify] : [] }), events: events, mayPost: mayPost)
     }
 
-    /// Answers one after another, the last one for good.
-    private final class Mutex2: Sendable {
-        let answers: Mutex<[Bool]>
-        init(_ answers: [Bool]) { self.answers = Mutex(answers) }
-        func next() -> Bool { answers.withLock { $0.count > 1 ? $0.removeFirst() : $0.first ?? false } }
+    private func control(_ output: FakeOutput? = nil, outputs: Answers, events: CapturedEvents, mayPost: Bool = true,
+                         memory: PlayMemory = PlayMemory()) -> SoundControl {
+        SoundControl(output: { output }, outputs: { outputs.next() }, mayPost: { mayPost }, poster: events, playMemory: memory,
+                     sleep: { _ in }, afterwards: { _ in })
+    }
+
+    /// Who has an output open: one answer after another, the last one for good.
+    private final class Answers: Sendable {
+        let answers: Mutex<[[OpenOutput]]>
+        init(_ answers: [[OpenOutput]]) { self.answers = Mutex(answers) }
+        func next() -> [OpenOutput] { answers.withLock { $0.count > 1 ? $0.removeFirst() : $0.first ?? [] } }
+        func set(_ open: [OpenOutput]) { answers.withLock { $0 = [open] } }
     }
 
     private func refusal(_ body: () async throws -> MacOutcome) async -> String? {
@@ -148,7 +156,7 @@ private final class CapturedEvents: EventPoster, Sendable {
     /// Play and pause are one key, which would start the music of someone who asked for silence.
     @Test func thePlayKeyIsPressedOnlyWhenItDoesWhatWasAsked() async throws {
         let events = CapturedEvents()
-        #expect(try await control(nil, playing: [false], events: events).perform(.media(.pause)).said == "Nothing is playing.")
+        #expect(try await control(nil, playing: [false], events: events).perform(.media(.pause)).said == SoundControl.nothingPlays)
         let control = control(nil, playing: [true], events: events)
         #expect(try await control.perform(.media(.play)).said?.hasPrefix("Something seems to be playing already.") == true)
         #expect(events.keys.withLock { $0.isEmpty })
@@ -177,9 +185,86 @@ private final class CapturedEvents: EventPoster, Sendable {
         #expect(events.keys.withLock { $0.isEmpty })
     }
 
-    @Test func aCallIsNotMusic() {
-        #expect(SoundControl.isPlayer("com.spotify.client", micHolders: []))
-        #expect(!SoundControl.isPlayer("com.google.Chrome.helper", micHolders: ["com.google.Chrome.helper"]))
-        #expect(!SoundControl.isPlayer("us.zoom.xos", micHolders: []))
+    /// A player holds the output open for a while after a pause, and some always do. A second "pause" would start it.
+    @Test func pausingTwiceDoesNotStartTheMusic() async throws {
+        let events = CapturedEvents()
+        let open = Answers([[Self.spotify]])
+        let control = control(outputs: open, events: events)
+        #expect(try await control.perform(.media(.pause)) == MacOutcome())
+        for _ in 0..<3 { #expect(try await control.perform(.media(.pause)).said == SoundControl.pausedAlready) }
+        #expect(events.keys.withLock { $0.count } == 2, "one press, down and up")
+        // Another player started since: that one is paused.
+        open.set([Self.spotify, OpenOutput(pid: 2, bundleID: "com.google.Chrome.helper")])
+        #expect(try await control.perform(.media(.pause)) == MacOutcome())
+        #expect(try await control.perform(.media(.pause)).said == SoundControl.pausedAlready)
+        #expect(events.keys.withLock { $0.count } == 4)
+    }
+
+    /// Once Superdive has started it again, or skipped a song, it may be playing.
+    @Test(arguments: [SoundCommand.MediaKey.play, .next, .previous]) func aPauseAfterAnotherKeyIsPressed(key: SoundCommand.MediaKey) async throws {
+        let events = CapturedEvents()
+        let control = control(outputs: Answers([[Self.spotify]]), events: events)
+        for key in [.pause, key, .pause] { #expect(try await control.perform(.media(key)) == MacOutcome()) }
+        #expect(events.keys.withLock { $0.count } == 6)
+    }
+
+    /// The user starts it by hand, which Superdive doesn't hear of. What it can see is that the player closed its output and
+    /// opened one again, even when nobody asked it anything in between.
+    @Test func whatTheUserStartedByHandIsPausedAgain() async throws {
+        let events = CapturedEvents(), memory = PlayMemory()
+        let open = Answers([[Self.spotify]])
+        let watches = Mutex<[@Sendable () async -> Void]>([])
+        var control = control(outputs: open, events: events, memory: memory)
+        control.afterwards = { work in watches.withLock { $0.append(work) } }
+        _ = try await control.perform(.media(.pause))
+        let watch = try #require(watches.withLock { $0.first })
+        // At the second look the player has closed it.
+        open.answers.withLock { $0 = [[Self.spotify], []] }
+        await watch()
+        open.set([Self.spotify])
+        #expect(try await control.perform(.media(.pause)) == MacOutcome())
+        #expect(events.keys.withLock { $0.count } == 4)
+    }
+
+    /// It stops looking: when a later key replaced the pause, and at last when the player never closes its output.
+    @Test func theLookAfterAPauseEnds() async throws {
+        let memory = PlayMemory()
+        let looks = Mutex(0)
+        memory.pressed(.pause, players: [1])
+        await memory.watchPaused(outputs: { looks.withLock { $0 += 1 }; return [Self.spotify] }, sleep: { _ in })
+        #expect(looks.withLock { $0 } == PlayMemory.watchLooks)
+        #expect(memory.playing(among: [1]).isEmpty, "still counted as paused")
+        await memory.watchPaused(outputs: { looks.withLock { $0 += 1 }; return [Self.spotify] },
+                                 sleep: { _ in memory.pressed(.play, players: [1]) })
+        #expect(looks.withLock { $0 } == PlayMemory.watchLooks + 1)
+    }
+
+    /// Everything that has a sound output open and isn't known to play music: nothing is pressed, and the answer doesn't
+    /// claim silence unless that is so.
+    @Test(arguments: [
+        (OpenOutput(pid: 1, bundleID: "us.zoom.xos", records: true), SoundControl.nothingPlays),
+        (OpenOutput(pid: 1, bundleID: "com.tinyspeck.slackmacgap", records: true), SoundControl.nothingPlays),
+        (OpenOutput(pid: 1, bundleID: "com.apple.controlcenter"), SoundControl.nothingPlays),
+        // A Meet call and a song in the same browser look alike.
+        (OpenOutput(pid: 1, bundleID: "com.google.Chrome.helper", records: true), SoundControl.cannotTell),
+        (OpenOutput(pid: 1, bundleID: "com.rogueamoeba.soundsource"), SoundControl.cannotTell),
+        (OpenOutput(pid: 1, bundleID: nil), SoundControl.cannotTell),
+    ])
+    func whatMayNotBeMusicIsNotPaused(open: OpenOutput, answer: String) async throws {
+        let events = CapturedEvents()
+        #expect(try await control(outputs: Answers([[open]]), events: events).perform(.media(.pause)).said == answer)
+        #expect(events.keys.withLock { $0.isEmpty })
+        // Next to it, real music is paused as ever.
+        let both = Answers([[open, OpenOutput(pid: 2, bundleID: "com.spotify.client")]])
+        #expect(try await control(outputs: both, events: events).perform(.media(.pause)) == MacOutcome())
+        #expect(events.keys.withLock { $0.count } == 2)
+    }
+
+    /// The list of open outputs is read as the command runs. A kept one said "nothing is playing" for as long as it was old.
+    @Test func whoPlaysIsReadAfresh() throws {
+        let route = try AppSource("Sources/SuperdiveMac/Ears/OutputRoute.swift")
+        let body = try #require(route.body(of: "static func openOutputs() -> [OpenOutput]"))
+        #expect(!body.contains("Cache") && !body.contains("micHolders"), "\(body)")
+        #expect(body.contains("kAudioHardwarePropertyProcessObjectList"))
     }
 }
