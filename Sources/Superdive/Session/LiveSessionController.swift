@@ -8,6 +8,9 @@ import Synchronization
 import enum SuperdiveCore.Action
 import protocol SuperdiveCore.ActionGuard
 import enum SuperdiveCore.ActionSpeed
+import enum SuperdiveCore.AgentEnd
+import struct SuperdiveCore.AgentScope
+import struct SuperdiveCore.AgentTask
 import struct SuperdiveCore.AddressContext
 import enum SuperdiveCore.AddressPolicy
 import struct SuperdiveCore.AppInfo
@@ -143,6 +146,7 @@ final class LiveSessionController: SessionController {
     @ObservationIgnored private let continuation: AsyncStream<PilotEvent>.Continuation
 
     private(set) var request: String?
+    private(set) var asker: String?
     private(set) var confirmMode: ConfirmMode = .explicit
     private(set) var screenObserved = false
     private(set) var hasTask = false
@@ -210,6 +214,8 @@ final class LiveSessionController: SessionController {
     @ObservationIgnored private var relay = SessionRelay()
     /// The task in progress: it prepares, runs the request on the Pilot and cleans up. Nil when idle.
     @ObservationIgnored private var runner: Task<Void, Never>?
+    /// The coding agent's task that runs, or ran last; nil once the user starts one of their own.
+    @ObservationIgnored private var agentJob: AgentJob?
     /// Bumped for every runner; only the newest cleans up, so a correction's runner carries the task on.
     @ObservationIgnored private var runnerID = 0
     /// Stop was pressed and the runner is winding down: a request now starts a new task, not a correction.
@@ -675,6 +681,13 @@ final class LiveSessionController: SessionController {
             }
             if runT3CodeAlongside(t3Command) { return }
         }
+        // The user's own words are never a correction of a coding agent's task: they are a task of their own, and it
+        // goes first.
+        if agentTaskRunning {
+            takeOverFromAgent()
+            startTask(text, corrections: [], origin: origin, replacing: runner, sessionKind: resolvedSessionKind)
+            return
+        }
         if runner == nil, let ruleCommand = Grammar.parseStandingRule(text) {
             handleStandingRule(ruleCommand, requested: text)
             return
@@ -819,6 +832,8 @@ final class LiveSessionController: SessionController {
     /// Try again: the last task as it last ran, corrections included. Nothing while a task runs.
     func retry() {
         guard let original = request, runner == nil || stopping else { return }
+        // It knows its app and its exact steps, and waits for no answer any more.
+        if let asker { return show("That was \(asker)'s task. Ask it to try again.") }
         startTask(original, corrections: corrections, origin: taskOrigin, replacing: runner, sessionKind: .appRetry)
     }
 
@@ -929,6 +944,7 @@ final class LiveSessionController: SessionController {
 
     func stop() {
         lastStopAt = .now
+        if agentTaskRunning, agentJob?.end == nil { agentJob?.end = .userStopped }
         resumeOpenMicAfterDictation = false
         dictationRunActive = false
         stopSpeaking()
@@ -1032,7 +1048,7 @@ final class LiveSessionController: SessionController {
     func answerConfirm(_ approved: Bool) {
         // A racing countdown timer must never auto-approve a review the user already left behind `.paused`.
         if approved, reviewHeld { return }
-        let shown = review
+        let shown = review, countdown = countdownReview
         // Only the request whose card the HUD shows: a card left over from a request that has ended (declined with a
         // replaced run) can't answer a newer one.
         let number = shown?.number ?? countdownReview?.number
@@ -1047,6 +1063,9 @@ final class LiveSessionController: SessionController {
         if approved { allowTripBack() }
         guard let number, gate.isPending(request: number) else { return }
         if approved { relay.approved() }
+        if !approved, let step = (shown ?? countdown)?.step, shown?.foreground == nil, agentTaskRunning {
+            agentJob?.end = .declined(step.summary)
+        }
         gate.answer(approved, request: number)
         if reshown == number, let engine {
             // The card came back after Resume with the Pilot still paused: it goes on now.
@@ -1300,8 +1319,10 @@ final class LiveSessionController: SessionController {
     /// `preset`: steps the app already knows for it (showing a T3 Code thread), run without the Router or Brain.
     private func startTask(_ original: String, corrections: [String], origin: RequestOrigin,
                            replacing previous: Task<Void, Never>?, done: [String] = [],
-                           sessionKind: DiagnosticSessionKind = .appTyped, preset: Plan? = nil) {
+                           sessionKind: DiagnosticSessionKind = .appTyped, preset: Plan? = nil, agent: AgentJob? = nil) {
         request = original
+        agentJob = agent
+        asker = agent?.client
         self.corrections = corrections
         taskOrigin = origin
         isContinuationTask = false
@@ -1317,6 +1338,8 @@ final class LiveSessionController: SessionController {
     /// duplicating the original request verbatim), relying on the carried warm Brain session or recent-task recap.
     private func continueTask(_ followUp: String, origin: RequestOrigin) {
         request = followUp
+        agentJob = nil
+        asker = nil
         corrections = []
         taskOrigin = taskOrigin.combined(with: origin)
         isContinuationTask = true
@@ -1358,8 +1381,10 @@ final class LiveSessionController: SessionController {
         if let previous { await halt(previous) }
         await dropPlanAhead?.value
         await pendingForget?.value
+        let agent = origin == .agent ? agentJob : nil
         // Explicit memory commands never need screen capture, Jev or another app in front: run them straight on the store.
-        if !Task.isCancelled, !correcting, let memoryCommand = Grammar.memoryCommand(text) {
+        // Never for an agent: what Superdive remembers is the user's.
+        if !Task.isCancelled, !correcting, agent == nil, let memoryCommand = Grammar.memoryCommand(text) {
             await engine?.pilot.stop()
             guard id == runnerID else { return }
             if Task.isCancelled {
@@ -1396,7 +1421,7 @@ final class LiveSessionController: SessionController {
         var ran = false
         var ended: Outcome?
         let localOnly: Bool
-        if correcting || staysPaused || preset != nil {
+        if correcting || staysPaused || preset != nil || agent != nil {
             localOnly = false
         } else if Grammar.isRestyle(text) || Grammar.parse(text, apps: []) == .clearDrawings {
             localOnly = true
@@ -1404,15 +1429,16 @@ final class LiveSessionController: SessionController {
             localOnly = await Self.isMacCommand(text)
         }
         let eyeFree: Bool
-        if !correcting, !staysPaused, preset == nil, !localOnly {
+        if !correcting, !staysPaused, preset == nil, !localOnly, agent == nil {
             eyeFree = await Self.isEyeFreeGrammarCommand(text)
         } else {
             eyeFree = false
         }
         if !Task.isCancelled, let engine = await prepare(continuing: correcting, staysPaused: staysPaused,
-                                                         localOnly: localOnly, eyeFree: eyeFree),
+                                                         localOnly: localOnly, eyeFree: eyeFree, agent: agent?.scope),
            !Task.isCancelled {
             relay.runStarted()
+            agent?.runs.insert(relay.runs)
             ran = true
             engine.hands.refusal = pointOnly ? Self.pointOnlyRefusal : nil
             // A takeover before the run is the run's pause (`pausePending`), not a brake on its first action. The run's
@@ -1422,7 +1448,8 @@ final class LiveSessionController: SessionController {
             // A correction's run is for the task it corrects: one task for the next tasks' Brain (`Pilot.run`).
             let task = tasksStarted
             async let outcome = pilot.run(text, asked: asked, task: task, origin: origin,
-                                          isContinuation: isContinuation, sessionKind: sessionKind, preset: preset)
+                                          isContinuation: isContinuation, sessionKind: sessionKind, preset: preset,
+                                          agent: agent?.scope)
             await pauseIfTakenOver(pilot)
             ended = await outcome
         }
@@ -1543,8 +1570,10 @@ final class LiveSessionController: SessionController {
     /// key or external app in front. `eyeFree`: a
     /// deterministic 1-step Grammar command (`.openApp`, `.keys`, `.scroll`) that starts capture non-blockingly via
     /// `beginEarly()` instead of blocking on `eyes.begin()`.
+    /// `agent`: a coding agent's task. The Pilot itself puts its app where the task works, behind the user's windows when
+    /// it can, so nothing is brought to the front here.
     private func prepare(continuing: Bool, staysPaused: Bool = false, localOnly: Bool = false,
-                         eyeFree: Bool = false) async -> Engine? {
+                         eyeFree: Bool = false, agent: AgentScope? = nil) async -> Engine? {
         // Nothing acts on a locked Mac: say so, rather than fail later on blank frames.
         if ScreenLock.isLocked() {
             clearRecentTasks()
@@ -1569,7 +1598,7 @@ final class LiveSessionController: SessionController {
             switch settings.service.localVision.backend {
             case .localMLX:
                 fail("Download the local vision model first, or add a Jev key in Setup.", setup: false, fresh: !continuing)
-                onNeedsVisionDownload()
+                if agent == nil { onNeedsVisionDownload() }
             case .ollama:
                 fail("Set an Ollama server URL and model in Settings → Vision & Reflexes.", setup: false, fresh: !continuing)
             case .groq:
@@ -1589,7 +1618,8 @@ final class LiveSessionController: SessionController {
             engine = currentEngine(jevKey: jevKey, groqKey: groqKey)
         }
         let setup = Self.makePilotSetup(service: engine.config.service, pilot: settings.pilot, app: settings.app)
-        let needsBringBack = !(staysPaused && taskApp != nil)
+        if let app = agent?.app { taskApp = NSRunningApplication(processIdentifier: app.pid) }
+        let needsBringBack = !(staysPaused && taskApp != nil) && agent?.app == nil
         let pilot = engine.pilot
         let eyes = engine.eyes
         async let setupDone: Void = setup.apply(to: pilot)
@@ -1635,8 +1665,9 @@ final class LiveSessionController: SessionController {
         }
         screenObserved = true
         do {
-            // From Escape twice alone (while the request was spoken) to full takeover.
-            monitor.escapeOnly = false
+            // From Escape twice alone (while the request was spoken) to full takeover. An agent's task doesn't know yet
+            // whether it works in front: until then the user, busy with something else, isn't taking anything over.
+            monitor.escapeOnly = agent?.app != nil
             updateMonitor()
             try monitor.start()
         } catch {
@@ -1672,7 +1703,11 @@ final class LiveSessionController: SessionController {
     /// with it. Its request and corrections stay, for Try again.
     private func finish(_ outcome: Outcome? = nil) {
         // Only a task that ended by itself can be carried on by a sentence said just after (not one stopped or declined).
-        voice.taskEnded(outcome, stopping: stopping)
+        voice.taskEnded(outcome, stopping: stopping || agentTaskRunning)
+        if let agentJob, !agentJob.over {
+            agentJob.outcome = outcome ?? agentJob.outcome
+            agentJob.over = true
+        }
         runner = nil
         stopping = false
         hasTask = false
@@ -1722,12 +1757,14 @@ final class LiveSessionController: SessionController {
 
     private func fail(_ reason: String, setup: Bool, fresh: Bool) {
         report(.failed(reason), fresh: fresh)
-        if setup { onNeedsSetup() }
+        // A coding agent is told; Setup doesn't open over what the user is doing.
+        if setup, !agentTaskRunning { onNeedsSetup() }
     }
 
     /// Ends a task the Pilot never ran, in the order the HUD reads: the state, then the outcome. A fresh task passes
     /// through idle first, so the HUD shows it as new even when the last task's result is still up or was dismissed.
     private func report(_ outcome: Outcome, fresh: Bool) {
+        if agentTaskRunning { agentJob?.outcome = outcome }
         if fresh { continuation.yield(.state(.idle)) }
         switch outcome {
         case .done: continuation.yield(.state(.done))
@@ -1735,6 +1772,88 @@ final class LiveSessionController: SessionController {
         case .stopped: continuation.yield(.state(.stopped))
         }
         continuation.yield(.outcome(outcome))
+    }
+
+    // MARK: Coding agents
+
+    /// A coding agent's task, from `runAgentTask` until it is over.
+    @MainActor private final class AgentJob {
+        let client: String
+        let scope: AgentScope
+        let onEvent: @Sendable (PilotEvent) -> Void
+        /// The Pilot runs that are its own (`SessionRelay.eventRun`): events of the task before it may still be on
+        /// their way when it starts.
+        var runs: Set<Int> = []
+        var outcome: Outcome?
+        /// Why it ended, when it didn't end by itself.
+        var end: AgentEnd?
+        var heardOutcome = false
+        var over = false
+
+        init(client: String, scope: AgentScope, onEvent: @escaping @Sendable (PilotEvent) -> Void) {
+            self.client = client
+            self.scope = scope
+            self.onEvent = onEvent
+        }
+    }
+
+    /// The task under way is a coding agent's.
+    var agentTaskRunning: Bool { agentJob.map { !$0.over } ?? false }
+
+    /// Runs a coding agent's task to its end, as the user's own would run but never in place of one: `.busy` when the
+    /// user has a task. Cancelling the caller stops it. What it did is told through `onEvent`.
+    func runAgentTask(_ task: AgentTask, in app: AppInfo?, from client: String,
+                      onEvent: @escaping @Sendable (PilotEvent) -> Void) async -> AgentEnd {
+        guard runner == nil, !planningAhead else { return .busy }
+        let job = AgentJob(client: client, scope: AgentScope(app: app, stepsOnly: task.plan != nil), onEvent: onEvent)
+        startTask(task.words, corrections: [], origin: .agent, replacing: nil, sessionKind: .agent, preset: task.plan, agent: job)
+        await withTaskCancellationHandler {
+            while agentJob === job, !job.over, let runner { await runner.value }
+        } onCancel: {
+            Task { @MainActor [weak self] in self?.cancelAgentTask(job) }
+        }
+        if job.end == .userTookOver { return .userTookOver }
+        // Its last events may still be on their way through `forward`.
+        for _ in 0..<50 where !job.runs.isEmpty && !job.heardOutcome { try? await Task.sleep(for: .milliseconds(10)) }
+        if let end = job.end { return end }
+        switch job.outcome {
+        case .done(let reply)?: return .ended(.done(reply))
+        // The agent called it off just as it ended: that is why, not the user.
+        case _ where Task.isCancelled: return .cancelled
+        // Only the user stops a task that nobody else called off (Escape twice reaches the Pilot before this thread).
+        case .stopped?, nil: return .userStopped
+        case let outcome?: return .ended(outcome)
+        }
+    }
+
+    /// The agent called its task off, or went away. The user's microphone and text field are left alone.
+    private func cancelAgentTask(_ job: AgentJob) {
+        guard agentJob === job, !job.over, !stopping, let runner else { return }
+        job.end = job.end ?? .cancelled
+        endReview()
+        resetAutoResume()
+        clearNotice()
+        engine?.services.brake.stopped()
+        stopping = true
+        hasTask = false
+        Task { await halt(runner) }
+    }
+
+    /// The user asked for something of their own while a coding agent's task runs. What that run still says no longer
+    /// reaches the HUD, which moves on to the user's task.
+    private func takeOverFromAgent() {
+        agentJob?.end = agentJob?.end ?? .userTookOver
+        relay.replaceRun()
+        clearReview()
+        watch.reset()
+        monitor.clearPassiveInput()
+        pausePending = false
+        resetAutoResume()
+        correcting = false
+        pausedByLock = false
+        pausedOnRequest = false
+        clearNotice()
+        updateMonitor()
     }
 
     // MARK: Reviews and takeover
@@ -2103,6 +2222,11 @@ final class LiveSessionController: SessionController {
 
     /// Forwards one Pilot event to the HUD, after doing what it means for capture, takeover and the review card.
     private func forward(_ event: PilotEvent) async {
+        let isAgents = agentJob?.runs.contains(relay.eventRun) == true
+        if isAgents, let agentJob {
+            agentJob.onEvent(event)
+            if case .outcome = event { agentJob.heardOutcome = true }
+        }
         // The relay sees every event: it counts outcomes, reviews and the steps done.
         let replaced = relay.fromReplacedRun
         let relayed = relay.passes(event)
@@ -2182,15 +2306,18 @@ final class LiveSessionController: SessionController {
                 overlay.showSubtitle(preview, kind: .status, autoHide: .seconds(4))
             }
         case .reply(let text):
-            if passes { presentReply(text, deduplicateInRun: true) }
+            // Said to the agent, not to the user: the HUD shows it, but it isn't spoken.
+            if passes, !isAgents { presentReply(text, deduplicateInRun: true) }
         case .outcome(.done(let reply?)):
-            if passes, !reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if passes, !isAgents, !reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 presentReply(reply, deduplicateInRun: true)
             }
         default:
             break
         }
         updateMonitor()
+        // Where an agent's task works is known now, and so what counts as taking it over.
+        if case .venue = event, isAgents { monitor.escapeOnly = false }
         if passes { continuation.yield(relay.outgoing(event)) }
     }
 
@@ -3482,6 +3609,12 @@ extension LiveSessionController: SpokenRouterHost {
     func runSpoken(_ run: SpokenRun, origin: RequestOrigin) {
         let plannedAhead = planningAhead
         planningAhead = false
+        if agentTaskRunning {
+            switch run {
+            case .newTask(let words), .correct(let words), .correctPaused(let words), .continueLast(let words):
+                return submit(words, origin: origin, sessionKind: .appVoice)
+            }
+        }
         switch run {
         case .newTask(let words):
             submit(words, origin: origin, sessionKind: .appVoice)
@@ -3557,7 +3690,8 @@ extension LiveSessionController: SpokenRouterHost {
         case .stillWorking:
             show(VoiceRouting.stillWorkingNotice, for: Self.confirmationDuration)
         case .nudge:
-            nudge(origin: origin)
+            // An agent's exact steps have no Brain to nudge.
+            if agentTaskRunning { show(VoiceRouting.stillWorkingNotice, for: Self.confirmationDuration) } else { nudge(origin: origin) }
         case .holdForReview:
             show(reviewWaiting ? VoiceRouting.reviewWaitingNotice : HUDCopy.pausedReviewWaiting)
         }

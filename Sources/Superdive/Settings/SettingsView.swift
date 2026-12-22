@@ -32,6 +32,8 @@ struct SettingsView: View {
     var speechState = LocalSpeechUIState()
     /// Automatic updates. Nil in the demo and outside an app bundle.
     var updater: Updater? = nil
+    /// Who is connected through `superdive mcp`, for Coding agents.
+    var codingAgentsState = CodingAgentsState()
     @Environment(\.colorSchemeContrast) private var contrast
     @State private var advanced = false
     @State private var newRuleSound: SoundKind = .fingerSnap
@@ -50,6 +52,7 @@ struct SettingsView: View {
             repeatedTasksSection
             brainSection
             t3CodeSection
+            CodingAgentsSettingsSection(settings: $settings.app.codingAgents, state: codingAgentsState)
             remoteRelaySection
             speedSection
             jevSection

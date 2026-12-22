@@ -218,6 +218,35 @@ Your bearer token is stored only in macOS Keychain. Once paired, you can choose 
 
 Every command but "open t3 thread" talks to the server only, so it works while a task is running without disturbing it: the answer shows as a notice and is spoken. "T three" and "tea three code", as speech-to-text sometimes writes T3, work too. A command that names no thread goes to your **Default thread**, and without one to your most recently active thread. Threads an agent started (subagents and delegated tasks) are never picked unless you name them, so set a **Default thread** if you work in one thread most of the time.
 
+## Coding agents
+
+Claude Code, Codex, Cursor and other coding agents can use Superdive to test the apps they build: click through them, type, and check what a window shows. It is off until you turn it on.
+
+1. Turn on **Settings… › Coding agents › Let coding agents use Superdive**.
+2. Click the button for your agent. **Claude Code** copies a command to paste in Terminal. **Codex** copies a few lines for `~/.codex/config.toml`. **JSON** copies a config for Cursor and other apps that read `mcpServers`.
+3. Start your agent again, then ask it something like "build the app, open it, and check with Superdive that Save is disabled until I type a name".
+
+The same section shows which agents are connected now. If Superdive isn't running when an agent needs it, it starts in the background, without opening a window.
+
+| The agent can | What happens |
+|---|---|
+| `do` | Does a task you or the agent put in plain words, and says how it ended |
+| `steps` | Runs an exact list of clicks, typing, keys and waits, with no Brain. It stops at the first step that fails and says which one and why |
+| `check` | Says whether statements such as "the Save button is disabled" are true, false or unsure, all from one picture |
+| `see` | Gets a picture of one app's window and the names of its controls |
+| `status`, `stop` | Sees whether Superdive is free, and stops its own task |
+
+What to expect:
+
+- **You see who asks.** The HUD shows the agent's name before everything it does ("Claude Code: Click the Save button"), and so does a review card.
+- **You go first.** While your own task runs, or while you talk or type to Superdive, an agent waits, and after 30 seconds it is told that Superdive is busy. If you ask for something while an agent's task runs, that task stops and yours starts.
+- **Your work stays in front.** An agent's task works behind your windows when its app allows it. Apps that don't, such as Electron apps, come to the front.
+- **Sending, deleting, paying and posting wait for your click**, also with **Never ask** or a countdown chosen for your own tasks. An agent's task that waits for you for 5 minutes, on a card or paused, stops.
+- **Stop and Escape twice** stop an agent's task as any other, and the agent is told that you stopped it.
+- **Private apps are off limits.** Agents never see or use terminals, password managers, System Settings and the other [sensitive apps](safety.md#sensitive-apps).
+
+To end it, turn the switch off: running tasks of agents stop and their connections close.
+
 ## Vision & Reflexes
 
 The Reflexes are the fast checks that find controls and confirm each step. Pick their engine in **Settings… › Vision & Reflexes › Engine**:
@@ -247,6 +276,7 @@ Open **Settings…** from the menu bar. Changes are saved as you make them.
 | Repeated tasks | **Reuse steps for repeated tasks** (on by default) and **Forget saved steps** |
 | Brain | Claude Code, Codex or Antigravity; the model; the effort (not used by Antigravity); **Speed tier** (`Standard`, `Fast` or `Ultrafast` for Codex; `Standard` or `Fast` for Claude Code — uses a higher speed/priority tier when available on your account; not used by Antigravity) |
 | T3 Code | Direct T3 Code server pairing via pairing URL, authorization code or **Scan QR on Screen** (token kept in Keychain), plus default project and thread selection |
+| Coding agents | Off by default. **Let coding agents use Superdive**, who is connected, and setup to copy for Claude Code, Codex and others (see [Coding agents](#coding-agents)) |
 | CarPlay & iPhone Remote | Off by default (no port open). Turn on to pair [Superdive Car](../SuperdiveCar/README.md) with a single-use QR code that expires after 10 minutes; paired device tokens are kept in the Keychain; **Revoke Paired Devices** removes them |
 | Speed | Speed preset (Default, Fastest or Custom); Action speed (Deliberate, Balanced or Fast; Balanced by default); Pointer (Superdive, Sky or Mac pointer; Superdive by default, see [Taking over and stopping](#taking-over-and-stopping)). Applies to the next task |
 | Vision & Reflexes | The engine (Jev by default, Groq, Local MLX or Ollama, see [above](#vision--reflexes)) and its model, key or server; Tier 0 Apple Vision OCR (on by default); the Instant Local Fast Planner; screen frames per second (60 by default); local model downloads, warm-up and deletion |

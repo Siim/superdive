@@ -26,7 +26,7 @@ import Testing
         #expect(controller.text.contains("diagnostics: (any DiagnosticSink)? = DiagnosticLog.shared"))
         #expect(controller.text.contains("diagnostics: diagnostics"))
         #expect(controller.text.contains("pilot.run(text, asked: asked, task: task, origin: origin,"))
-        #expect(controller.text.contains("isContinuation: isContinuation, sessionKind: sessionKind, preset: preset)"))
+        #expect(controller.text.contains("isContinuation: isContinuation, sessionKind: sessionKind, preset: preset,"))
         for kind in [".appTyped", ".appVoice", ".appCorrection", ".appContinuation", ".appRetry"] {
             #expect(controller.text.contains(kind), "LiveSessionController missing session kind \(kind)")
         }

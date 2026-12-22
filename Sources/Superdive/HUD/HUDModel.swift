@@ -588,9 +588,12 @@ final class HUDModel {
 
     /// The review card currently active: either a risky-step review or an explicit bring-forward request.
     var activeReview: ReviewSummary? {
-        if let review { return review }
-        guard let request = session.foregroundRequest else { return nil }
-        return ReviewSummary.bringForward(step: request.step, app: request.app, reason: request.reason)
+        guard var card = review ?? session.foregroundRequest.map({
+            ReviewSummary.bringForward(step: $0.step, app: $0.app, reason: $0.reason)
+        }) else { return nil }
+        // Whose step it is weighs most in the answer.
+        if let asker = session.asker { card.rows.insert(ReviewSummary.Row(label: "Asked by", value: asker), at: 0) }
+        return card
     }
 
     var outcomeText: String {
@@ -612,12 +615,26 @@ final class HUDModel {
     /// The task's Jev tokens so far, as its decisions report them.
     var usage: Usage { stats.usage ?? Usage() }
 
-    var request: String? { session.request ?? lastRequest }
+    /// What the task is for, with who asked when it was a coding agent: "Claude Code: click the Save button".
+    var request: String? { (session.request ?? lastRequest).map(byAsker) }
+
+    private func byAsker(_ text: String) -> String { session.asker.map { HUDCopy.asked(by: $0, text) } ?? text }
 
     /// The line on the strip.
     var stripText: String { stripText(for: phase) }
 
     private func stripText(for phase: HUDPhase) -> String {
+        let text = ownStripText(for: phase)
+        // A notice is Superdive's own word to the user, and so is what is on the strip between tasks.
+        switch phase {
+        case .planning, .acting, .waiting, .needsYou, .teach, .done, .failed, .stopped:
+            return text.isEmpty || session.notice != nil ? text : byAsker(text)
+        case .hidden, .composing, .idle, .listening, .paused:
+            return text
+        }
+    }
+
+    private func ownStripText(for phase: HUDPhase) -> String {
         switch phase {
         case .hidden, .composing:
             return ""

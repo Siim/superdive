@@ -12,6 +12,8 @@ protocol SessionController: AnyObject {
 
     /// The request being worked on (typed, or the committed transcript). Nil before the first one.
     var request: String? { get }
+    /// Who asked for `request` when it wasn't the user: a coding agent's name ("Claude Code"), cleaned. Nil otherwise.
+    var asker: String? { get }
     /// How the pending `.confirm` must be answered. Read when `.confirm` arrives.
     var confirmMode: ConfirmMode { get }
 
@@ -128,6 +130,7 @@ extension SessionController {
     var tasksStarted: Int { 0 }
     var checkingSentences: Bool { false }
 
+    var asker: String? { nil }
     var reviewPlace: ReviewPlace? { nil }
     var foregroundRequest: ForegroundRequest? { nil }
     var micStaysOpen: Bool { false }

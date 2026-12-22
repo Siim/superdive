@@ -22,6 +22,7 @@ import struct SuperdiveCore.TargetWindow
 final class HUDTestSession: SessionController {
     @ObservationIgnored let events: AsyncStream<PilotEvent> = AsyncStream { _ in }
     var request: String?
+    var asker: String?
     var confirmMode: ConfirmMode = .explicit
     var micLevel: Double = 0
     var partialTranscript = ""

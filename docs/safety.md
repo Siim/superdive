@@ -8,7 +8,7 @@ See also the [user guide](user-guide.md) and the [privacy note](privacy.md).
 
 Superdive will:
 
-- Act only on a finished request: a sentence Scribe has committed, or text you typed and sent. Words still being transcribed are shown but never acted on.
+- Act only on a finished request: a sentence Scribe has committed, or text you typed and sent. Words still being transcribed are shown but never acted on. With **Settings › Coding agents** on, also on what a coding agent asks for: see [Coding agents](#coding-agents).
 - Act in the foreground, with the visible pointer and keyboard, one action at a time. While it moves the pointer, the pointer is drawn as Superdive's own (Settings › Speed › Pointer), and yours is back the moment you move the mouse. When a step says what should show, the screen is checked for it before the next one. A typing step that doesn't say what should show has the field's value checked for the text instead, where it can be read and either the text has no line break or it is typed into Apple Mail's compose body. The few actions it may try once more are under [Limits](#limits).
 - Pause the moment you move the mouse, click, scroll or press any key but a single Escape (while it is still thinking and hasn't begun to act, moving the mouse alone doesn't pause it), and stay paused until you press Resume (or, with "Go on by itself after I let go of the mouse" on, until its countdown ends). One Escape only arms the stop: a second within 1.0 seconds stops the task.
 - Look at the screen again before it continues after a pause, and bring back the app the task was working in first.
@@ -25,7 +25,7 @@ Superdive won't:
 - Act while one of its own windows (Setup, Settings or the HUD) is in front. Its keys and clicks would land there, so the task fails or stays paused instead.
 - Resume by itself after you took over, unless you turn on "Go on by itself after I let go of the mouse" (Settings › Staying in control, off by default).
 - Pinch, zoom or hold keys down. It clicks (left, right, double), types, presses key combinations, scrolls, drags and opens apps.
-- Act in the background unless you turn on background mode (Settings › Background mode, off by default), or act on a remote Mac. It watches one display: the one under the front window.
+- Act in the background unless you turn on background mode (Settings › Background mode, off by default) or a coding agent you let in asks for the task, or act on a remote Mac. It watches one display: the one under the front window.
 
 Two rules are instructions to the Brain, not checks in code, so a model can get them wrong:
 
@@ -58,10 +58,11 @@ By default, first-plan risky steps use **Count down, then go ahead** (Settings �
 - for a risky step that first appeared in a re-plan, was changed mid-turn, or came from a branch the screen chose;
 - for an off-scope step flagged by the plan-drift check;
 - in a task that carries recent-task context;
+- in a coding agent's task;
 - in a task you corrected;
 - while you are in control (paused).
 
-**Never ask (fully automatic)** is the third choice in Settings › Staying in control. It is off unless you pick it. With it, no review card or bring-forward card is shown for any step, including payments, new recipients, multi-item deletes, sensitive apps, editor terminals, off-scope steps and background steps: Superdive acts at once. What still holds: the outright refusals under [What Superdive will and won't do](#what-superdive-will-and-wont-do), never touching password fields, pausing when you take over, and Stop or Escape twice. Use it only while you watch the screen.
+**Never ask (fully automatic)** is the third choice in Settings › Staying in control. It is off unless you pick it. With it, no review card or bring-forward card is shown for any step, including payments, new recipients, multi-item deletes, sensitive apps, editor terminals, off-scope steps and background steps: Superdive acts at once. It doesn't cover a coding agent's tasks, which always ask. What still holds: the outright refusals under [What Superdive will and won't do](#what-superdive-will-and-wont-do), never touching password fields, pausing when you take over, and Stop or Escape twice. Use it only while you watch the screen.
 
 A review card is capped to the screen: a long title (such as a whole script to type into Terminal) is shortened, long rows scroll inside the card, and **Cancel** and the action button always stay visible.
 
@@ -88,6 +89,17 @@ Every click, scroll, key press and typed text in these apps needs an explicit OK
 | WezTerm | `com.github.wez.wezterm` |
 
 Helpers inside these apps count too: anything under `com.apple.Passwords.`, for example its menu-bar item. The list is saved with Superdive's settings, but Settings has no editor for it yet.
+
+## Coding agents
+
+With **Settings › Coding agents** on (off by default), coding agents such as Claude Code and Codex can ask Superdive to do things in apps and to look at windows, through the Model Context Protocol.
+
+- **Who can connect.** Off, nothing listens. On, Superdive listens on a socket file in its own folder (`~/Library/Application Support/Superdive/agents.sock`, permissions `0600`) and checks that whoever connects runs as you. Any program you run could connect while it is on, not only the agents you set up. Nothing listens on the network.
+- **Risky steps always wait for your click**, whatever **Staying in control** says for your own tasks: no countdown and no **Never ask**. The card says which agent asked. An agent gives its own name, so take it as a label, not as proof.
+- **You go first.** An agent's task never starts while one of yours runs, and yours replaces an agent's. Stop, Escape twice and taking over work as always.
+- **Sensitive apps are refused**, not only asked about: an agent can't get a picture of one, check one, open one or have Superdive work in one, and a task that ends up in one stops before the Brain sees it. Superdive's own windows are refused too.
+- **It gets nothing of yours.** An agent's task doesn't get your earlier tasks, saved facts or computer audio. It can't change what Superdive remembers, or use its calendar, sound, window and web commands.
+- **What it can see.** `see` and `check` look at one window of the app the agent names. A task that has to work in front uses the whole display, as your own tasks do, and the agent gets the Brain's reply. Superdive can't tell a good request from a bad one: an agent may have read instructions meant to mislead it.
 
 ## Taking over and stopping
 
@@ -126,6 +138,7 @@ When a step says what should show, the screen is checked for it before the next 
 | ElevenLabs Scribe, with your ElevenLabs key | Microphone audio (16 kHz mono), plus up to 100 installed app names to help recognise them. A gate on your Mac sends only stretches of speech, each with the 0.4 s before it and up to 2 s after it. | With the open mic (the default) and the wake phrase, while the mic is on: until you mute it, the screen locks, or 60 s pass with nothing said to Superdive (time a task is acting doesn't count). The wake phrase is found in the transcript, so speech without it is sent too. With push to talk, only while listening after you press Talk. |
 | ElevenLabs Scribe, with your ElevenLabs key | Your computer's audio, Superdive's own excluded | The whole time Settings › Listen to computer audio is on |
 | The Brain (Claude Code, Codex or Antigravity), through your signed-in account | Your request and corrections as text, your custom instructions, relevant saved facts when Settings › Memory is on, the front app's name, the front window's title, the name and place of the field with the keyboard focus (never its value), the pointer position and the control under it (never a password field or Superdive's own windows), up to 500 characters of selected text in the focused field (never from a password field, during secure input, or in a sensitive app), the names, positions and on-screen text of up to 120 controls in the front window, what has been done so far, the last 3 tasks that ended in the past 10 minutes (what you asked, how it ended, its reply, the app and window, the steps that worked, and the last pointed target; only a wordless marker for a task you stopped or declined, which ends any earlier follow-up chain; only what you asked and whether it worked for a task in a sensitive app; a task and its corrections count as one; forgotten on screen lock, sleep, mic mute, Brain/model/key change, or **Forget recent tasks**), why it is re-planning, and what the computer said in the last 5 minutes when listening to computer audio is on. Claude Code and Codex also get a screenshot (Antigravity doesn't). | Each time it plans: the first plan, re-plans, continuations, and planning ahead while you talk |
+| The coding agent you let in (Claude Code, Codex and others), and so the service behind it | For `see`: a picture of one window as a JPEG, up to 1568 px on the long side, with its title and the names and places of up to 150 controls (never what is in a password field). For `check`: each statement with a probability, and the window's title. For a task: how it ended, its steps and the Brain's reply | Only as the answer to that agent's own call, with Settings › Coding agents on. A `check` also sends the window's picture and the statements to your vision engine, as a task does |
 | GitHub, through your browser | A new-issue link holding Superdive's and macOS's versions, your settings (custom instructions only as a length, memory only as on/off and a fact count) and the last events, as kinds of events plus timings and counts, never words | Only when you choose **Send Feedback…**. GitHub gets the link when the page opens; nothing is filed until you submit it. |
 | GitHub, directly | A request for the list of versions, and the download when there is a new one. GitHub sees your IP address and Superdive's version, nothing else | Once a day while Settings › Updates › Look for new versions is on (the default), and when you choose **Check for Updates…** |
 
@@ -135,7 +148,7 @@ Each provider handles what it receives under your own account and its terms: you
 
 ## What stays on your Mac, and for how long
 
-- **Screen frames** are kept in memory only, and only the newest. Capture runs only while a task runs (or while planning ahead for words you are saying) and stops when the task pauses or ends.
+- **Screen frames** are kept in memory only, and only the newest. Capture runs only while a task runs (or while planning ahead for words you are saying) and stops when the task pauses or ends. A coding agent's `see` or `check` takes single pictures of one window for that call. Superdive keeps none; what the agent keeps is up to the agent.
 - **Audio** is streamed and not kept. The computer-audio transcript is kept in memory for 5 minutes, and turning the setting off forgets Superdive's copy. Text from it that already went to the Brain stays wherever the Brain keeps it (see Antigravity below).
 - **One exception touches disk.** Whenever Superdive has to run Codex through `codex exec` (a Codex without `app-server`, or a plan for which the check for `app-server` failed or timed out), the screenshot is written to a private temporary folder (folder 0700, file 0600), because `codex exec` reads images only from files, and deleted when Codex returns. Through `codex app-server`, and with Claude Code, the screenshot is sent inline and Superdive doesn't write it.
 - **Brain processes** run in an empty private temporary folder (0700), removed when that process ends: after each call for `codex exec` and Antigravity, at the end of the task for a Claude Code session (or when an unused warm spare is replaced), and when Superdive quits (or the server restarts) for the shared Codex `app-server`. Claude Code runs with `--no-session-persistence`; Codex threads are ephemeral and Codex's history is off for Superdive's process.

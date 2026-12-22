@@ -1,6 +1,7 @@
 import Foundation
 import Observation
 import enum SuperdiveCore.ActionSpeed
+import struct SuperdiveCore.CodingAgentSettings
 import class SuperdiveCore.Pilot
 import struct SuperdiveCore.PilotSettings
 import struct SuperdiveCore.ServiceSettings
@@ -72,6 +73,8 @@ struct AppPreferences: Codable, Equatable, Sendable {
     var t3Code = T3CodeSettings()
     /// Opt-in Mac Remote Relay preferences for CarPlay and iPhone control (off by default; tokens live only in Keychain).
     var remoteRelay = RemoteRelaySettings()
+    /// Whether coding agents may use Superdive (`superdive mcp`). Off by default.
+    var codingAgents = CodingAgentSettings()
 
     static let customInstructionsLimit = 1000
 
@@ -83,7 +86,7 @@ struct AppPreferences: Codable, Equatable, Sendable {
         case autoResume, autoResumeSeconds, voiceMode, filterSideTalk, voiceLanguage, secondaryVoiceLanguage
         case speechEngine, localSpeechModelID
         case customInstructions, showInDock, panelAnchor, panelPosition, textStyle
-        case voiceReply, subtitlesEnabled, t3Code, remoteRelay
+        case voiceReply, subtitlesEnabled, t3Code, remoteRelay, codingAgents
     }
 
     init() {}
@@ -131,6 +134,7 @@ struct AppPreferences: Codable, Equatable, Sendable {
         subtitlesEnabled = (try? container.decodeIfPresent(Bool.self, forKey: .subtitlesEnabled)) ?? defaults.subtitlesEnabled
         t3Code = (try? container.decodeIfPresent(T3CodeSettings.self, forKey: .t3Code)) ?? defaults.t3Code
         remoteRelay = (try? container.decodeIfPresent(RemoteRelaySettings.self, forKey: .remoteRelay)) ?? defaults.remoteRelay
+        codingAgents = (try? container.decodeIfPresent(CodingAgentSettings.self, forKey: .codingAgents)) ?? defaults.codingAgents
     }
 
     func encode(to encoder: any Encoder) throws {
@@ -159,6 +163,7 @@ struct AppPreferences: Codable, Equatable, Sendable {
         try container.encode(subtitlesEnabled, forKey: .subtitlesEnabled)
         try container.encode(t3Code, forKey: .t3Code)
         try container.encode(remoteRelay, forKey: .remoteRelay)
+        try container.encode(codingAgents, forKey: .codingAgents)
     }
 
     /// Resolves the speech-to-text engine to use right now: honors an explicit `.local` choice, and automatically
@@ -217,7 +222,7 @@ final class SettingsStore {
     enum Keys {
         static let pilot = "superdive.pilotSettings"
         static let service = "superdive.serviceSettings"
-        static let app = "superdive.appPreferences"
+        static let app = CodingAgentSettings.preferencesKey
         static let soundTriggers = "superdive.soundTriggerSettings"
         static let migratedSkydiveCapsV1 = "superdive.migratedSkydiveCapsV1"
     }
