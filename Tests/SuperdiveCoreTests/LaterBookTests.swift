@@ -289,7 +289,7 @@ private func book(_ when: LaterWhen, created: Date = now) -> (book: LaterBook, i
 
 /// A schedule's risky step never goes ahead on a countdown nobody may be watching, whatever Settings say.
 @Suite struct LaterReviewTests {
-    @Test(arguments: [ApprovalMode.countdown(seconds: 5), .automatic, .explicit], [RequestOrigin.later, .agent])
+    @Test(arguments: [ApprovalMode.countdown(seconds: 5), .automatic, .explicit], [RequestOrigin.later, .laterOverheard, .agent])
     func riskyStepsWaitForTheUser(approval: ApprovalMode, origin: RequestOrigin) async {
         let rig = PilotRig(reflexes: readyReflexes(), plans: [Plan(steps: [Step(kind: .key, keys: "cmd+return", risky: true)])]) { $0.approval = approval }
         _ = await rig.pilot.run("send the report", origin: origin)
@@ -307,5 +307,60 @@ private func book(_ when: LaterWhen, created: Date = now) -> (book: LaterBook, i
         #expect(RequestOrigin.later.combined(with: .typed) == .later)
         #expect(RequestOrigin.later.combined(with: .openMic).alwaysAsks && !RequestOrigin.later.combined(with: .openMic).isTrusted)
         #expect(RequestOrigin.typed.combined(with: .later).alwaysAsks)
+    }
+
+    /// It is never taken for a coding agent's, which would get none of the user's apps and nothing of what came before.
+    @Test func anOverheardScheduleStaysTheUsers() {
+        let all: [RequestOrigin] = [.typed, .pushToTalk, .openMic, .cli, .agent, .later, .laterOverheard]
+        for other in all where other != .agent {
+            for (a, b) in [(RequestOrigin.later, other), (other, .later), (.laterOverheard, other), (other, .laterOverheard)] {
+                let both = a.combined(with: b)
+                #expect(both.isLater && both.alwaysAsks, "\(a) with \(b)")
+                #expect(both.isTrusted == (a.isTrusted && b.isTrusted), "\(a) with \(b)")
+            }
+        }
+        for other in all { #expect(other.combined(with: .agent) == .agent && RequestOrigin.agent.combined(with: other) == .agent) }
+        #expect(RequestOrigin.openMic.combined(with: .typed) == .openMic && RequestOrigin.typed.combined(with: .pushToTalk) == .typed)
+    }
+
+    private final class Sound: MacControl {
+        let commands = Locked<[MacCommand]>([])
+        func perform(_ command: MacCommand) async throws -> MacOutcome {
+            commands.mutate { $0.append(command) }
+            return MacOutcome(said: "Done.")
+        }
+    }
+
+    /// "And email it to Anna" right after the scheduled report, by the open mic: the Brain hears of the report, and may use
+    /// what is the user's.
+    @Test func aFollowUpKnowsWhatItFollows() async throws {
+        let rig = PilotRig(plans: [Plan(reply: "Exported the report.", steps: []), Plan(steps: [Step(kind: .mac, text: "volume 30")])]), mac = Sound()
+        let pilot = Pilot(ports: PilotPorts(eyes: rig.eyes, accessibility: rig.ax, reflexes: rig.reflexes, brain: rig.brain, hands: rig.hands,
+                                            guardian: rig.guardian, apps: FakeApps(), mac: mac))
+        _ = await pilot.run("open Numbers and export the weekly report", task: 1, origin: .later)
+        let outcome = await pilot.run("and email it to Anna, quietly", task: 2, origin: RequestOrigin.later.combined(with: .openMic), isContinuation: true)
+        guard case .done = outcome else { return #expect(Bool(false), "\(outcome)") }
+        let request = try #require(rig.brain.requests.get().last)
+        #expect(request.recent.map(\.request) == ["open Numbers and export the weekly report"])
+        #expect(mac.commands.get().count == 1, "the sound is the user's, and so is the task")
+    }
+
+    /// A schedule's words that reach the user's own task (they never should) take "Never ask" away from it.
+    @Test(arguments: [(RequestOrigin.later, [ConfirmMode.explicit]), (.typed, [])])
+    func neverAskIsForTheUsersOwnWords(added: RequestOrigin, asked: [ConfirmMode]) async {
+        let ran = Gate(), goOn = Gate()
+        let rig = PilotRig(reflexes: readyReflexes(), plans: [Plan(steps: [Step(kind: .openApp, app: "Notes"), Step(kind: .key, keys: "cmd+n")]),
+                                                              Plan(steps: [Step(kind: .key, keys: "cmd+return", risky: true)])]) { $0.approval = .automatic }
+        rig.eyes.onSettle.set {
+            guard !ran.isOpen else { return }
+            ran.open()
+            await goOn.wait()
+        }
+        let task = Task { await rig.run("open Notes and start a new one", origin: .typed) }
+        await ran.wait()
+        #expect(await rig.pilot.steer("send the report", origin: added))
+        goOn.open()
+        _ = await task.value
+        #expect(rig.guardian.modes.get() == asked)
     }
 }
