@@ -20,6 +20,7 @@ import enum SuperdiveCore.SuperdiveError
 import class SuperdiveCore.T3CodeClient
 import struct SuperdiveCore.T3CodePairingLink
 import struct SuperdiveCore.T3CodeProject
+import enum SuperdiveCore.T3CodeReplyText
 import struct SuperdiveCore.T3CodeSettings
 import struct SuperdiveCore.T3CodeSnapshot
 import struct SuperdiveCore.T3CodeThread
@@ -454,8 +455,8 @@ public final class CarAppController {
         }
 
         // 3. Pending Mac safety review verbal approval / decline.
-        if macStatus?.pendingReview != nil, let reviewAction = Self.parseReviewDecision(cleaned) {
-            return await handleVerbalReviewDecision(reviewAction, prompt: cleaned, source: source)
+        if let review = macStatus?.pendingReview, let reviewAction = Self.parseReviewDecision(cleaned) {
+            return await handleVerbalReviewDecision(reviewAction, review: review, prompt: cleaned, source: source)
         }
 
         // 4. Deterministic stop / pause / resume control commands.
@@ -514,7 +515,8 @@ public final class CarAppController {
 
     // MARK: - Mac & T3 Direct Actions
 
-    public func sendMacControl(_ action: RemoteControlAction) async {
+    /// `review`: the card that was on this screen when the user answered. The Mac does nothing for any other card.
+    public func sendMacControl(_ action: RemoteControlAction, review: RemotePendingReview? = nil) async {
         guard let credentials = resolveMacCredentials() else {
             let message = "Mac Superdive isn't paired yet. Pair your Mac in Settings."
             macConnected = false
@@ -535,6 +537,7 @@ public final class CarAppController {
         do {
             let status = try await remoteClient.sendControl(
                 action,
+                review: review?.id,
                 serverURL: credentials.serverURL,
                 bearerToken: credentials.token
             )
@@ -551,13 +554,20 @@ public final class CarAppController {
                 speakReply: action != .muteVoice
             )
         } catch {
-            let message = Self.userMessage(for: error)
-            macConnected = false
-            macError = message
+            let message = await macControlFailed(error)
             subtitleKind = .status
             subtitleText = message
             notifyStateChanged()
         }
+    }
+
+    /// What to tell the user when the Mac didn't do it. A Mac that says no is still there ("another card is waiting
+    /// now"), so this looks again: what waits now shows at once, and the connection is what that look finds.
+    private func macControlFailed(_ error: any Error) async -> String {
+        let message = Self.userMessage(for: error)
+        await refreshMacStatus()
+        if !macConnected { macError = message }
+        return message
     }
 
     public func interruptT3Thread(_ threadID: String) async {
@@ -1051,6 +1061,7 @@ public final class CarAppController {
 
     private func handleVerbalReviewDecision(
         _ action: RemoteControlAction,
+        review: RemotePendingReview,
         prompt: String,
         source: String
     ) async -> String {
@@ -1075,6 +1086,7 @@ public final class CarAppController {
         do {
             let status = try await remoteClient.sendControl(
                 action,
+                review: review.id,
                 serverURL: credentials.serverURL,
                 bearerToken: credentials.token
             )
@@ -1099,9 +1111,7 @@ public final class CarAppController {
                 languageOverride: estonian ? "et" : nil
             )
         } catch {
-            let message = Self.userMessage(for: error)
-            macConnected = false
-            macError = message
+            let message = await macControlFailed(error)
             return finalizeExchange(
                 prompt: prompt,
                 reply: message,
@@ -1225,9 +1235,7 @@ public final class CarAppController {
                 speakReply: true
             )
         } catch {
-            let message = Self.userMessage(for: error)
-            macConnected = false
-            macError = message
+            let message = await macControlFailed(error)
             return finalizeExchange(
                 prompt: prompt,
                 reply: message,
@@ -1424,6 +1432,27 @@ public final class CarAppController {
                     bearerToken: credentials.token
                 )
                 reply = "Opened T3 Code thread \(thread.title)."
+
+            case .threadStatus(let target):
+                guard let thread = Self.resolveT3Thread(
+                    named: target,
+                    in: snapshot,
+                    settings: settings.t3Code,
+                    preferActive: false
+                ) else {
+                    if let target, !target.isEmpty {
+                        reply = "Couldn't find a T3 Code thread matching \"\(target)\"."
+                    } else {
+                        reply = "No T3 Code threads found."
+                    }
+                    break
+                }
+                let latest = try await t3Client.latestReply(
+                    threadID: thread.id,
+                    serverURL: credentials.serverURL,
+                    bearerToken: credentials.token
+                )
+                reply = T3CodeReplyText.status(of: thread, reply: latest)
             }
 
             return finalizeExchange(

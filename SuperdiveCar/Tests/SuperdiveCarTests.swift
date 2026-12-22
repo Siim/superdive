@@ -305,6 +305,8 @@ struct SuperdiveCarTests {
                 #expect(request.httpMethod == "POST")
                 #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer t3_durable_bearer_999")
                 return (200, Data(#"{"ticket":"ws_ticket_car_01"}"#.utf8))
+            case "/api/orchestration/threads/thr-latest/bounded":
+                return (200, Data(#"{"projection":{"messages":[{"role":"assistant","text":"The dashboard is built.","createdAt":"2026-12-16T12:00:00Z"}]}}"#.utf8))
             default:
                 return (404, Data(#"{"error":"unexpected path"}"#.utf8))
             }
@@ -376,6 +378,10 @@ struct SuperdiveCarTests {
         #expect(sent.count == 1)
         #expect(sent.first?.threadID == "thr-latest")
         #expect(sent.first?.text == "fix tests")
+
+        let status = await controller.submitCommand("what did t3 say?", source: "carplay")
+        #expect(status.contains("CarPlay companion"))
+        #expect(status.contains("The dashboard is built."))
         #expect(macHTTP.requests.isEmpty)
     }
 
@@ -408,6 +414,7 @@ struct SuperdiveCarTests {
                 frontmostApp: "Mail",
                 activeRequest: "Send email to Alex",
                 pendingReview: RemotePendingReview(
+                    id: "a-1",
                     summary: "Send email to Alex",
                     app: "Mail",
                     warning: "External recipient",
@@ -422,6 +429,7 @@ struct SuperdiveCarTests {
                 frontmostApp: "Finder",
                 activeRequest: "Delete build cache",
                 pendingReview: RemotePendingReview(
+                    id: "a-2",
                     summary: "Delete 3 files",
                     app: "Finder",
                     isExplicit: true
@@ -431,7 +439,7 @@ struct SuperdiveCarTests {
         ])
 
         let recordedCommands = Mutex<[RemoteCommandRequest]>([])
-        let recordedControls = Mutex<[RemoteControlAction]>([])
+        let recordedControls = Mutex<[RemoteControlRequest]>([])
 
         let macHTTP = RecordingHTTPTransport { request in
             switch (request.httpMethod, request.url?.path) {
@@ -470,7 +478,7 @@ struct SuperdiveCarTests {
             case ("POST", "/api/control"):
                 #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer mac_bearer_secret_77")
                 let ctrlReq = try decodeISO8601JSON(RemoteControlRequest.self, from: request.httpBody)
-                recordedControls.withLock { $0.append(ctrlReq.action) }
+                recordedControls.withLock { $0.append(ctrlReq) }
                 let nextState = ctrlReq.action == .approve ? "running" : "idle"
                 let cleared = RemoteMacStatus(
                     machineName: "Siim's MacBook Pro",
@@ -541,9 +549,58 @@ struct SuperdiveCarTests {
         #expect(controller.macStatus?.pendingReview == nil)
         #expect(controller.history.first?.targetLabel == "Mac Review")
 
-        #expect(recordedControls.withLock { $0 } == [.approve, .decline])
+        // Each answer names the card that was on the phone.
+        #expect(recordedControls.withLock { $0 } == [
+            RemoteControlRequest(action: .approve, review: "a-1"), RemoteControlRequest(action: .decline, review: "a-2"),
+        ])
         #expect(t3HTTP.requests.isEmpty)
         #expect(t3WS.attempts.isEmpty)
+    }
+
+    /// A Mac that says no is still there: the phone says it in the Mac's words, stays connected and shows what waits now.
+    @Test(arguments: [true, false]) func aRefusedAnswerKeepsTheConnectionAndShowsTheCardThatWaitsNow(aloud: Bool) async throws {
+        let no = "Another review card is waiting on your Mac now."
+        let shown = RemotePendingReview(id: "a-1", summary: "Send email to Alex")
+        let waiting = Mutex(shown)
+        let answers = Mutex<[RemoteControlRequest]>([])
+        let http = RecordingHTTPTransport { request in
+            switch request.url?.path {
+            case "/api/pair":
+                return (200, try encodeISO8601JSON(RemotePairResponse(bearerToken: "secret", machineName: "Mac")))
+            case "/api/status":
+                return (200, try encodeISO8601JSON(RemoteMacStatus(machineName: "Mac", state: "review", pendingReview: waiting.withLock { $0 })))
+            case "/api/control":
+                let answer = try decodeISO8601JSON(RemoteControlRequest.self, from: request.httpBody)
+                answers.withLock { $0.append(answer) }
+                return (409, try encodeISO8601JSON(["error": no]))
+            default:
+                return (404, Data())
+            }
+        }
+        let (settings, suiteName) = makeIsolatedSettings()
+        defer { removeIsolatedDefaults(suiteName: suiteName) }
+        let controller = CarAppController(
+            settings: settings, keychain: .inMemory(),
+            t3Client: T3CodeClient(http: RecordingHTTPTransport.failing(label: "T3"), webSocket: RecordingT3WebSocketTransport.failing()),
+            remoteClient: RemoteRelayClient(transport: http)
+        )
+        _ = try await controller.pairMacRemote(raw: "superdive://pair?url=http%3A%2F%2F100.64.0.10%3A3842&token=tok").get()
+        await controller.refreshMacStatus()
+        #expect(controller.macStatus?.pendingReview == shown)
+
+        // The Mac has gone on to another card, and the phone hasn't looked since.
+        waiting.withLock { $0 = RemotePendingReview(id: "a-2", summary: "Delete 3 files") }
+        let said: String
+        if aloud {
+            said = await controller.submitCommand("approve", source: "carplay")
+        } else {
+            await controller.sendMacControl(.approve, review: shown)
+            said = controller.subtitleText
+        }
+        #expect(said.contains(no))
+        #expect(answers.withLock { $0 } == [RemoteControlRequest(action: .approve, review: "a-1")])
+        #expect(controller.macConnected)
+        #expect(controller.macStatus?.pendingReview?.id == "a-2")
     }
 
     // MARK: 5. Deep Link Handling (`superdive://pair?...` and `t3code://pair?...`)

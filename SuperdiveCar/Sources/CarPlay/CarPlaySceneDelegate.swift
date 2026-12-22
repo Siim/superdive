@@ -617,14 +617,14 @@ final class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegat
         let approveAction = CPAlertAction(title: "Approve", style: .default) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.dismissModalIfPresent()
-                await self?.controller.sendMacControl(.approve)
+                await self?.controller.sendMacControl(.approve, review: review)
             }
         }
 
         let declineAction = CPAlertAction(title: "Decline", style: .destructive) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.dismissModalIfPresent()
-                await self?.controller.sendMacControl(.decline)
+                await self?.controller.sendMacControl(.decline, review: review)
             }
         }
 
