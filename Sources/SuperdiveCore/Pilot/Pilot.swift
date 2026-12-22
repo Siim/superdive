@@ -26,6 +26,8 @@ public struct PilotPorts: Sendable {
     public var recipes: (any RecipeStoring)?
     /// Carries out `mac` steps (a website, the volume, a window's place, the calendar). Nil re-plans them on the screen.
     public var mac: (any MacControl)?
+    /// macOS's question before it restarts, shuts down or logs out. Nil leaves it to the screen.
+    public var sessionDialog: (any SessionDialog)?
     /// The apps the user hides from Superdive. The other ports leave them out; the Pilot asks when a task needs one.
     public var hiddenApps: HiddenApps
     /// Optional guard checked before mid-sentence speculative pointer pre-glide (`Action.move(to:)`).
@@ -38,7 +40,7 @@ public struct PilotPorts: Sendable {
                 diagnostics: (any DiagnosticSink)? = nil,
                 classifyApp: (@Sendable (AppInfo, [String]) -> AppClass)? = nil, stage: (any Stage)? = nil,
                 ocr: (any ScreenOCR)? = nil, recipes: (any RecipeStoring)? = nil, mac: (any MacControl)? = nil,
-                hiddenApps: HiddenApps = HiddenApps(),
+                sessionDialog: (any SessionDialog)? = nil, hiddenApps: HiddenApps = HiddenApps(),
                 canMovePointerSpeculatively: (@Sendable () -> Bool)? = nil) {
         self.eyes = eyes
         self.accessibility = accessibility
@@ -55,6 +57,7 @@ public struct PilotPorts: Sendable {
         self.ocr = ocr
         self.recipes = recipes
         self.mac = mac
+        self.sessionDialog = sessionDialog
         self.hiddenApps = hiddenApps
         self.canMovePointerSpeculatively = canMovePointerSpeculatively
     }
@@ -109,8 +112,8 @@ public actor Pilot {
     private var excludedSince: ContinuousClock.Instant?
     private var waiters: [CheckedContinuation<Void, Never>] = []
     /// True while the HUD text field owns keyboard focus (`setHUDFocused`). Under `KeepFocusMode.automatic`,
-    /// `type` and `key` steps wait on `focusWaiters` rather than firing into the HUD or pausing the task. All of a
-    /// coding agent's steps do (`shouldHoldKeyboardFocus`).
+    /// `type` and `key` steps, and those that bring another app to the front, wait on `focusWaiters` rather than firing into
+    /// the HUD or pausing the task. All of a coding agent's steps do (`shouldHoldKeyboardFocus`).
     private var hudFocused = false
     private var focusWaiters: [CheckedContinuation<Void, Never>] = []
     private var waitingForHUDFocus = false
@@ -367,6 +370,14 @@ public actor Pilot {
     private var foregroundDeclined = false
     /// Hidden apps the user said no to showing this task (`handleHiddenApp`).
     private var declinedHidden: Set<HiddenApp> = []
+
+    /// What the user said yes to in this task, and Superdive did: macOS's question about the same thing needs no card of its
+    /// own.
+    private var approvedEnd: SessionEnd?
+    /// macOS's question may be on screen, not answered yet. It goes ahead by itself after a minute.
+    private var sessionDialogMayBeUp = false
+    /// macOS has its answer: what the plan still does about it is done.
+    private var sessionEnded = false
     /// What the last run's task was allowed to see, for a correction of that task.
     private var lastAllowed: (task: Int, apps: [HiddenApp])?
     /// Set by `resume()`, cleared once checked: a fast pause/resume still notices a background target brought forward.
@@ -684,9 +695,11 @@ public actor Pilot {
     /// While `hudFocused` is true, `type` and `key` steps wait at `waitForKeyboardFocus()` instead of posting
     /// synthetic keyboard events (which would cross into the HUD, inherit the user's held modifiers via `postToPid`,
     /// drop `⌘` key equivalents, or skip Undo/dirty-state via `AXValue` — see `docs/background-mode.md`).
-    /// Non-keyboard steps (`observe`, `plan`, `open_app`, `click`, `scroll`, `wait`, `point`, `drag`, `say`)
-    /// keep running without pausing. Once `steer(_:)` submits or `setHUDFocused(false)` releases focus, held
-    /// keyboard steps either abort cleanly for the steering re-plan or wake and verify focus before flushing.
+    /// So does what brings another app to the front, which takes the keyboard with it: `open_app`, a page, a folder, a
+    /// click in another app's window or on the Dock (`takesTheKeyboard`). Other steps (`observe`, `plan`, a `click` in the
+    /// app in front, `scroll`, `wait`, `point`, `say`) keep running without pausing. Once `steer(_:)` submits or
+    /// `setHUDFocused(false)` releases focus, held steps either abort cleanly for the steering re-plan or wake and verify
+    /// focus before flushing.
     /// A coding agent's task holds every step and every card: what the user types meanwhile is their own.
     public func setHUDFocused(_ focused: Bool) {
         guard hudFocused != focused else { return }
@@ -921,7 +934,8 @@ public actor Pilot {
         // Grammar-recognized prefix: only side-effect-free commands (`open_app`) act ahead, without opening a Brain.
         if let command = Grammar.parse(trimmed, apps: apps) {
             let step = command.step
-            guard SpeculationPrefix.isSideEffectFree(step), actsAhead else { return }
+            guard SpeculationPrefix.isSideEffectFree(step), actsAhead,
+                  SpeculationPrefix.mayOpen(step.app ?? "", ahead: trimmed, apps: apps) else { return }
             // Speculative execution requires active screen capture.
             guard let (observation, place) = try? await brainObservation(after: nil, detail: .glance) else { return }
             guard !superseded() else { return }
@@ -973,7 +987,7 @@ public actor Pilot {
             let alreadyOpened = carriedOver.contains {
                 $0.step.kind == .openApp && Self.sameApp($0.step.app ?? "", leadingApp)
             }
-            if !alreadyOpened, actsAhead {
+            if !alreadyOpened, actsAhead, SpeculationPrefix.mayOpen(leadingApp, ahead: trimmed, apps: apps) {
                 // Speculative execution requires active screen capture.
                 guard let observation = try? await ports.eyes.observe(after: nil, detail: .glance) else { return }
                 guard !superseded() else { return }
@@ -1374,6 +1388,8 @@ public actor Pilot {
     /// Whether `step` may execute speculatively right now without asking the Guard or touching sensitive UI.
     private func canExecuteSpeculatively(_ step: Step, front: AppInfo?) -> Bool {
         guard actsAhead, SpeculationPrefix.isSideEffectFree(step) else { return false }
+        // The user has the HUD's field open: an app that opens takes the keyboard from it.
+        guard !shouldHoldKeyboardFocus else { return false }
         guard !isSensitive(front, owners: []) else { return false }
         guard !SafetyRules.isSystemPrompt([front?.bundleID]) else { return false }
         guard !ports.accessibility.isSecureInputActive() else { return false }
@@ -1396,6 +1412,10 @@ public actor Pilot {
             guard !Task.isCancelled, !entry.stopped else { return }
             guard case .step(let step) = item else { return }
             guard SpeculationPrefix.isSideEffectFree(step) else { return }
+            // The Brain has only half a sentence too: "write a note" may go on "to Anna in Slack".
+            let apps = await ports.apps.appNames()
+            guard let named = AppMatcher.match(step.app ?? "", in: apps),
+                  SpeculationPrefix.mayOpen(named, ahead: entry.originalText, apps: apps) else { return }
             let ok = await runSpeculativeStep(step, entryID: entryID, verifyCapture: true)
             guard ok else { return }
             index += 1
@@ -1986,6 +2006,9 @@ public actor Pilot {
         declinedForegroundReasons = []
         foregroundDeclined = false
         declinedHidden = []
+        approvedEnd = nil
+        sessionDialogMayBeUp = false
+        sessionEnded = false
         // Nothing carries over from another task; a correction of this one may see what the user already allowed it.
         ports.hiddenApps.endAllowances()
         if let task, let lastAllowed, lastAllowed.task == task {
@@ -2040,6 +2063,8 @@ public actor Pilot {
             await clearWarmSession()
         }
         let outcome = await plan(request, isCorrection: isCorrection, isContinuation: isContinuation, preset: preset)
+        // Declined, stopped or corrected on the way: macOS would do it all the same in a minute.
+        if case .stopped = outcome { await withdrawSessionDialog() }
         taskRunning = false
         cancelReminder()
         // Hidden while it ran, and maybe seen before that: nothing of it is kept, as nothing from before it is
@@ -2398,7 +2423,8 @@ public actor Pilot {
     /// Launches/focuses a safe leading app (`Grammar.leadingOpenAppPrefix`) before Turn 1 screenshot capture on
     /// foreground compound requests, so the Brain sees the target app already frontmost and skips a full round-trip.
     private func preOpenLeadingAppInForeground(_ app: String) async {
-        guard venue == .foreground, !paused, !Task.isCancelled else { return }
+        // While the user types to Superdive it waits its turn as a step (`fire`).
+        guard venue == .foreground, !paused, !Task.isCancelled, !shouldHoldKeyboardFocus else { return }
         guard !SafetyRules.isSystemPromptName(app) else { return }
         guard ScopeGuard.sensitiveCanonical(forAppName: app, sensitiveApps: allSensitiveApps) == nil else { return }
         guard !accessibility.isSecureInputActive() else { return }
@@ -4066,11 +4092,16 @@ public actor Pilot {
                                            explicitOnly: explicitOnly)
                 break
             } catch let need as NeedsForeground {
-                switch try await handleNeedsForeground(step: step, reason: need.reason) {
-                case .switchedToForeground:
-                    continue
-                case .stop(let stepResult):
-                    result = stepResult
+                do {
+                    switch try await handleNeedsForeground(step: step, reason: need.reason) {
+                    case .switchedToForeground:
+                        continue
+                    case .stop(let stepResult):
+                        result = stepResult
+                    }
+                } catch is Steered {
+                    // What the user was typing as the app was to come forward was a correction.
+                    result = .steered
                 }
                 break
             } catch let hidden as HiddenAppInTheWay {
@@ -4103,8 +4134,48 @@ public actor Pilot {
             }
         }
         if result == .done || result == .skipped { pendingSendStep = nil }
+        if result == .steered || result == .declined { await withdrawSessionDialog() }
         if result == .done || lastAction != before { executed += 1 }
         return result
+    }
+
+    /// The step the user said yes to restarts, shuts down or logs out, and it has been done: macOS asks once more, and that
+    /// is part of the same step. True once the question has its answer; false when none came, and then nothing is known.
+    private func confirmSessionDialog(_ end: SessionEnd) async throws -> Bool {
+        approvedEnd = end
+        guard let dialog = ports.sessionDialog else { return false }
+        sessionDialogMayBeUp = true
+        let deadline = spentTime + settings.verifyTimeout
+        repeat {
+            // A takeover or a correction meanwhile is the user having second thoughts.
+            try await waitIfPaused()
+            if !pendingSteers.isEmpty { throw Steered() }
+            if await dialog.asks() == end, await dialog.answer(true) {
+                sessionDialogMayBeUp = false
+                sessionEnded = true
+                emit(.note("Answered macOS's question: \(end.button)"))
+                return true
+            }
+            try await Task.sleep(for: min(.milliseconds(100), settings.verifyTimeout / 4))
+        } while spentTime < deadline
+        return false
+    }
+
+    /// After the step that restarts, shuts down or logs out: whether nothing more needs doing or checking. `isAnswer`: the
+    /// step pressed the button in macOS's question itself.
+    private func finished(_ end: SessionEnd, isAnswer: Bool) async throws -> Bool {
+        guard isAnswer else { return try await confirmSessionDialog(end) }
+        sessionDialogMayBeUp = false
+        sessionEnded = true
+        return true
+    }
+
+    /// Cancels macOS's question when it may be on screen, for a user who said no after all.
+    private func withdrawSessionDialog() async {
+        guard sessionDialogMayBeUp, let dialog = ports.sessionDialog else { return }
+        sessionDialogMayBeUp = false
+        approvedEnd = nil
+        if await dialog.answer(false) { emit(.note("Cancelled macOS's question")) }
     }
 
     /// Asks `guardian.allowForeground` when a background step needs its app in front.
@@ -4121,6 +4192,7 @@ public actor Pilot {
         }
         emit(.note("Needs \(target.app.name) in front: \(reason)"))
         if neverAsks {
+            try await letUserFinishTyping()
             guard await bringForward(target, on: stage) else {
                 return .stop(.failed("\(target.app.name) didn't come to the front."))
             }
@@ -4144,7 +4216,7 @@ public actor Pilot {
         try Task.checkCancellation()
         emit(.state(.acting))
         if allowed {
-            try await letUserType()
+            try await letUserFinishTyping()
             guard await bringForward(target, on: stage) else {
                 return .stop(.failed("\(target.app.name) didn't come to the front."))
             }
@@ -4573,11 +4645,7 @@ public actor Pilot {
             return .declined
         }
         try await waitIfPaused()
-        // The user is typing in the HUD: what comes to the front would get the rest of their words, and the Return that was
-        // to send them. A correction among those words means it never comes (`Steered`).
-        if command.takesTheKeyboard {
-            while try await waitForKeyboardFocus() { try await waitIfPaused() }
-        }
+        if command.takesTheKeyboard { try await letUserFinishTyping() }
         // Before it answers: a refusal may name their calendars too.
         if command.readsTheUsersOwn { readTheUsersOwn = true }
         do {
@@ -4608,6 +4676,8 @@ public actor Pilot {
         if SafetyRules.isSend(chord, app: taskApp?.bundleID) {
             pendingSendStep = Self.keySendStep(step, chord: chord, app: taskApp)
         }
+        // "Press Return to confirm", planned with the restart that is confirmed already.
+        if sessionEnded, SessionEnd.of(chord) != nil || SessionEnd.answers(chord) { return .skipped }
         try await waitForKeyboardFocus()
         if let problem = try await readyUnaimed(focusMatters: true, display: step.display) { return problem }
         var mark = checkMark
@@ -4690,7 +4760,16 @@ public actor Pilot {
                 ? SensitiveDataScanner.unique(typedSensitive + (await focusedSensitiveFindings()))
                 : []
             let hasSensitive = !sensitiveFindings.isEmpty
-            let flagged = step.risky || sends || wipes || payment
+            // Logging out by key, or the Return that answers macOS's question about it.
+            var end = SessionEnd.of(chord)
+            var isAnswer = false
+            if end == nil, SessionEnd.answers(chord), [front?.bundleID, focus].contains(SessionEnd.asker) {
+                end = await ports.sessionDialog?.asks()
+                isAnswer = true
+                sessionDialogMayBeUp = true
+            }
+            let isApproved = isAnswer && end != nil && end == approvedEnd
+            let flagged = step.risky && !isApproved || sends || wipes || payment || isAnswer && !isApproved
                 || [front?.bundleID, focus].contains { SafetyRules.isRisky(chord, app: $0) }
             let many = deletes && !SafetyRules.editsText(focused)
                 ? await manyItemsSelected(in: front, unreadMayBeMany: flagged) : nil
@@ -4701,6 +4780,7 @@ public actor Pilot {
             let risky = flagged || many != nil || hasSensitive || drift != nil
             let editorTerminal = SafetyRules.isEditorTerminal(focused)
             let explicitly = many != nil || payment || newRecipient || editorTerminal || hasSensitive || drift != nil
+                || (end != nil || isAnswer) && !isApproved
             let sensitive = explicitly || isSensitive(front, owners: [place.owner])
             let sendApp = chord.key == "return" && !loadsAddress && !mailComposeReturn
                 ? await isSendApp(app: front, owners: [place.owner]) : false
@@ -4709,7 +4789,8 @@ public actor Pilot {
             pendingSendStep = sendRecord
             if clearance.needsAsking(risky: risky, sensitive: sensitive, many: many, recipient: recipient,
                                      sensitiveFindings: sensitiveFindings) {
-                let asked = hasSensitive ? Self.highlightingSensitive(step, findings: sensitiveFindings) : step
+                var asked = hasSensitive ? Self.highlightingSensitive(step, findings: sensitiveFindings) : step
+                asked.sessionEnd = end
                 if hasSensitive { emit(.note(Self.sensitiveNote(sensitiveFindings))) }
                 guard try await approve(asked, risky: risky, app: front, owners: [place.owner],
                                         sensitiveContext: editorTerminal || hasSensitive, explicitly: explicitly,
@@ -4749,6 +4830,7 @@ public actor Pilot {
             if risky { firedRisky = true }
             if isSend && !payment { rememberApprovedRecipient(recipient) }
             let firedSendIndex = sendRecord != nil ? sentSteps.indices.last : nil
+            if let end, try await finished(end, isAnswer: isAnswer) { return .done }
             let result = try await verifyDone(step, nextStepIndex: nextStepIndex, refire: nil)
             if result == .done, step.doneWhen != nil, let firedSendIndex {
                 sentSteps[firedSendIndex].status = .verified
@@ -4811,6 +4893,8 @@ public actor Pilot {
 
     private func targetStep(_ step: Step, nextStepIndex: Int?, userDirected: Bool, explicitOnly: Bool) async throws -> StepResult {
         guard let target = step.target else { return .replan("The step had no target.") }
+        // "Click Restart in the dialog", planned with the command whose dialog has its answer already.
+        if sessionEnded, step.kind != .point, SessionEnd.of(label: nil, target: target) != nil { return .skipped }
         if case .background(let window) = venue, step.kind == .click, let path = MenuPath.parse(target),
            let result = try await backgroundMenuCommand(step, target: target, path: path, window: window,
                                                         nextStepIndex: nextStepIndex, userDirected: userDirected,
@@ -4894,15 +4978,22 @@ public actor Pilot {
             let drift = ScopeGuard.check(step, scope: requestScope, label: label, app: app, owners: owners,
                                          initialApp: initialApp, sensitiveApps: allSensitiveApps,
                                          userDirected: userDirected)
-            let flagged = step.risky || RiskWords.isRisky(label)
-                || (located.verdict.risk ?? 0) >= settings.riskThreshold || drift != nil
+            // Restarting, shutting down and logging out always wait for an answer. macOS's own question about what the user
+            // has said yes to just now is part of the same thing.
+            let end = SessionEnd.of(label: label, target: target, onPage: located.element?.inWebArea ?? SendApps.isBrowser(app?.name))
+            let isAnswer = end != nil && apps.contains(SessionEnd.asker)
+            if isAnswer { sessionDialogMayBeUp = true }
+            let isApproved = isAnswer && end == approvedEnd
+            let flagged = !isApproved && (step.risky || end != nil || RiskWords.isRisky(label)
+                || (located.verdict.risk ?? 0) >= settings.riskThreshold) || drift != nil
             // Deleting several selected items needs an explicit OK, on a card that says how many, whatever the plan and
             // Jev made of the control (a Move to Trash with no label to read): it is risky by rule.
-            let deletes = SafetyRules.deletesSelection(label: label, target: target)
+            let named = MenuPath.command(in: target)
+            let deletes = SafetyRules.deletesSelection(label: label, target: named)
             let many = deletes ? await manyItemsSelected(in: app, unreadMayBeMany: true) : nil
             // Sending or sharing content that carries sensitive data (in step text, typed earlier in this task, or in
             // the focused field) always forces an explicit review highlighting the match.
-            let isSend = SafetyRules.sendsContent(label: label, target: target)
+            let isSend = SafetyRules.sendsContent(label: label, target: named)
             var rawFindings = step.text.map { SafetyRules.sensitiveData(in: $0).map(\.finding) } ?? []
             if isSend {
                 rawFindings.append(contentsOf: typedSensitive)
@@ -4912,7 +5003,7 @@ public actor Pilot {
             }
             let sensitiveFindings = SensitiveDataScanner.unique(rawFindings)
             let hasSensitive = !sensitiveFindings.isEmpty
-            let directPayment = SafetyRules.isPaymentControl(label: label, target: target)
+            let directPayment = SafetyRules.isPaymentControl(label: label, target: named)
             let payment: Bool
             if directPayment {
                 payment = true
@@ -4931,7 +5022,7 @@ public actor Pilot {
             let recipient = sends ? await accessibility.recipientFieldValue() : nil
             let newRecipient = sends ? isNewRecipient(recipient) : false
             let risky = flagged || many != nil || payment || hasSensitive
-            let explicitly = many != nil || payment || newRecipient || hasSensitive || drift != nil
+            let explicitly = many != nil || payment || newRecipient || hasSensitive || drift != nil || end != nil && !isApproved
             let trackSend = Self.sends(target) || (label.map(Self.sends) ?? false)
                 || (risky && RiskWords.describesSendResult(step.doneWhen))
             let sendRecord = trackSend ? Self.clickSendStep(step, target: target, label: label, app: app) : nil
@@ -4957,6 +5048,7 @@ public actor Pilot {
                     let landing = await landing(at: located.point)
                     // The card says it deletes, and how many, whatever the control's label says ("Move to Bin").
                     var asked = Self.asFound(step, label: label, owners: owners, app: app)
+                    asked.sessionEnd = end
                     if let many { asked.target = "\(asked.target ?? target) (\(many.deleting))" }
                     if hasSensitive {
                         asked = Self.highlightingSensitive(asked, findings: sensitiveFindings)
@@ -5049,6 +5141,7 @@ public actor Pilot {
                    ground: located.groundTime, act: lastActDuration)
             diagnosticsRun?.recordAction(stepKind: step.kind, stepIndex: currentStepIndex, act: lastActDuration,
                                          risky: risky || Self.sends(target), appClass: classify(app ?? taskApp))
+            if let end, try await finished(end, isAnswer: isAnswer) { return .done }
             let refire = before.map { Refire(located: located, action: other, focus: $0) }
             let result = try await verifyDone(step, nextStepIndex: nextStepIndex, refire: refire)
             if result == .done, step.doneWhen != nil, let firedSendIndex {
@@ -5401,7 +5494,10 @@ public actor Pilot {
                 let deletes = SafetyRules.deletesSelection(label: label, target: item.target)
                 let many = deletes ? await manyItemsSelected(in: currentApp ?? app, unreadMayBeMany: true) : nil
                 let payment = SafetyRules.isPaymentControl(label: label, target: item.target)
-                let risky = flagged || many != nil || payment
+                let end = SessionEnd.of(label: label, target: item.target, onPage: item.located.element?.inWebArea ?? SendApps.isBrowser(app?.name))
+                let isAnswer = end != nil && liveApps.contains(SessionEnd.asker)
+                if isAnswer { sessionDialogMayBeUp = true }
+                let risky = flagged || many != nil || payment || end != nil
                 let sensitive = isSensitive(currentApp ?? app, owners: liveOwners)
 
                 if paused || mark != pauseCount {
@@ -5420,8 +5516,9 @@ public actor Pilot {
                     singleCheck.risky = risky
                     var single = Self.asFound(singleCheck, label: label, owners: guardOwners, app: currentApp ?? app)
                     if let many { single.target = "\(single.target ?? item.target) (\(many.deleting))" }
+                    single.sessionEnd = end
                     guard try await approve(single, risky: risky, app: currentApp ?? app, owners: guardOwners,
-                                            explicitly: many != nil || payment || drift != nil,
+                                            explicitly: many != nil || payment || drift != nil || end != nil,
                                             hand: payment ? .payment : many != nil ? .severalItems : nil, drift: drift,
                                             explicitOnly: explicitOnly,
                                             previewRegion: item.located.element?.frame ?? item.located.box) else {
@@ -5474,6 +5571,8 @@ public actor Pilot {
                        ground: item.located.groundTime, act: lastActDuration)
                 diagnosticsRun?.recordAction(stepKind: .click, stepIndex: currentStepIndex, act: lastActDuration,
                                              risky: risky || Self.sends(item.target), appClass: classify(currentApp ?? app ?? taskApp))
+                // The screen is on its way out: the rest of the batch has nothing to click.
+                if let end, try await finished(end, isAnswer: isAnswer) { return .done }
             }
 
             if retryWholeBatch { continue }
@@ -5502,6 +5601,10 @@ public actor Pilot {
             let app = window.app
             let owners = [found.element.ownerBundleID]
             let label = found.command.path.last
+            // The rules go by the command's own name: a menu called Format or Share makes nothing in it risky.
+            let named = MenuPath.command(in: target)
+            var own = step
+            own.target = named
             // Its shortcut says what it does in every language (⇧⌘D sends in Mail).
             let chord = found.command.keyEquivalent
             if SafetyRules.isSystemPrompt([app.bundleID] + owners) { throw SuperdiveError.refused(SafetyRules.promptMessage) }
@@ -5524,22 +5627,22 @@ public actor Pilot {
                                               usage: verdict.usage, passed: isOn, appClass: classify(app))
                 if isOn { return .skipped }
             }
-            let drift = ScopeGuard.check(step, scope: requestScope, label: label, app: app, owners: owners,
+            let drift = ScopeGuard.check(own, scope: requestScope, label: label, app: app, owners: owners,
                                          initialApp: initialApp, sensitiveApps: allSensitiveApps, userDirected: userDirected)
-            let flagged = step.risky || RiskWords.isRisky(found.element.label) || drift != nil
+            let flagged = step.risky || RiskWords.isRisky(label) || drift != nil
                 || chord.map { SafetyRules.isRisky($0, app: app.bundleID) } ?? false
-            let deletes = SafetyRules.deletesSelection(label: label, target: target)
+            let deletes = SafetyRules.deletesSelection(label: label, target: named)
             let many = deletes ? await manyItemsSelected(in: app, unreadMayBeMany: true) : nil
             var rawFindings = step.text.map { SafetyRules.sensitiveData(in: $0).map(\.finding) } ?? []
-            if SafetyRules.sendsContent(label: label, target: target) {
+            if SafetyRules.sendsContent(label: label, target: named) {
                 rawFindings += typedSensitive + (await focusedSensitiveFindings())
             } else if step.risky {
                 rawFindings += typedSensitive
             }
             let sensitiveFindings = SensitiveDataScanner.unique(rawFindings)
             let title = await accessibility.focusedWindowTitle()
-            var payment = SafetyRules.isPaymentControl(label: label, target: target)
-            if !payment, SafetyRules.mayConfirmPayment(step: step, label: label, flagged: flagged) {
+            var payment = SafetyRules.isPaymentControl(label: label, target: named)
+            if !payment, SafetyRules.mayConfirmPayment(step: own, label: label, flagged: flagged) {
                 payment = SafetyRules.isPaymentPage(window: title, elements: await paymentElements(for: app), app: app.name)
             }
             let sends = !payment && (RiskWords.sends(label) || Self.sends(target)
@@ -7770,7 +7873,7 @@ public actor Pilot {
     /// Post button below the composer", never "the Like button under the post"), and not its opposite ("the Don't Send
     /// button").
     static func sends(_ target: String) -> Bool {
-        let head = Grounding.head(of: target)
+        let head = Grounding.head(of: MenuPath.command(in: target))
         return RiskWords.sends(head) && !Grounding.negated(Grounding.words(head))
     }
 
@@ -7928,14 +8031,16 @@ public actor Pilot {
     }
 
     private func fire(_ action: Action, pauseMark: Int, begun: Bool = false, cursorHint: CGRect? = nil) async throws {
-        // A coding agent's click, scroll or app coming forward takes the keyboard from the user too.
-        let keyboard = Self.isKeyboardAction(action) || agentScope != nil
+        // A coding agent's click, scroll or app coming forward takes the keyboard from the user too, and so does another app
+        // that a click of the user's own task brings to the front.
+        var keyboard = Self.isKeyboardAction(action) || agentScope != nil
         repeat {
             if accessibility.isSecureInputActive(), !paused {
                 pause(cause: .passwordField)
                 emit(.note(Self.secureInputNote))
             }
             try await waitIfPaused()
+            if !keyboard, shouldHoldKeyboardFocus { keyboard = await takesTheKeyboard(action) }
             if keyboard, try await waitForKeyboardFocus() {
                 // HUD held keyboard focus and released it without a steering correction; re-verify before firing.
                 if !begun {
@@ -8776,8 +8881,36 @@ public actor Pilot {
         if agentScope != nil { try await waitForKeyboardFocus() }
     }
 
-    /// Holds `type`/`key` steps, and `mac` steps that bring an app to the front, while the HUD field owns keyboard focus
-    /// under `KeepFocusMode.automatic`.
+    /// The user is typing in the HUD: what comes to the front would get the rest of their words, and the Return that was to
+    /// send them. A correction among those words means it never comes (`Steered`).
+    private func letUserFinishTyping() async throws {
+        while try await waitForKeyboardFocus() { try await waitIfPaused() }
+    }
+
+    /// Whether `action` brings another app to the front, and the keyboard with it: opening one, or pressing something that
+    /// isn't the front app's (another app's window, a Dock icon, a file on the desktop). Asked only while the user types to
+    /// Superdive, so a step costs nothing more otherwise. Behind the user's windows nothing comes forward without a card.
+    private func takesTheKeyboard(_ action: Action) async -> Bool {
+        guard venue == .foreground else { return false }
+        let point: CGPoint, element: UIElement?
+        switch action {
+        case .openApp: return true
+        case .click(let at, _, _): (point, element) = (at, nil)
+        case .press(let pressed, _): (point, element) = (pressed.frame.center, pressed)
+        case .drag(let path):
+            guard let start = path.first else { return false }
+            (point, element) = (start, nil)
+        case .type, .keys, .scroll, .move: return false
+        }
+        let front = await accessibility.frontmostApp()
+        let own = [front?.bundleID, front?.ownerBundleID].compactMap { $0 }
+        guard !own.isEmpty else { return false }
+        let owners = [element?.ownerBundleID, await accessibility.windowOwner(at: point), await accessibility.actionableElement(at: point)?.ownerBundleID]
+        return owners.contains { owner in owner.map { !own.contains($0) } ?? false }
+    }
+
+    /// Holds `type`/`key` steps, and steps that bring an app to the front, while the HUD field owns keyboard focus under
+    /// `KeepFocusMode.automatic`.
     /// Returns true if the step waited on focus, throws `Steered` if a steering correction arrived while held
     /// (so stale keyboard steps never fire), or `CancellationError` if stopped. Never enters `.paused`.
     @discardableResult

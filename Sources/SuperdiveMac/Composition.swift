@@ -231,7 +231,7 @@ public final class Services: Sendable {
                                 hands: hands ?? self.hands, guardian: guardian, apps: apps, overhearing: overhearing,
                                 memory: memory, diagnostics: diagnostics, classifyApp: Self.classifyApp, stage: stage,
                                 ocr: service.localVision.visionOCREnabled ? ocr : nil, recipes: recipes, mac: mac,
-                                hiddenApps: hiddenApps,
+                                sessionDialog: MacSessionDialog(), hiddenApps: hiddenApps,
                                 canMovePointerSpeculatively: canMovePointerSpeculatively),
               settings: service.effectivePilotSettings(from: settings))
     }

@@ -234,6 +234,127 @@ public enum SpokenTime {
         "jaanuaril", "veebruaril", "märtsil", "aprillil", "mail", "juunil", "juulil", "augustil", "septembril", "oktoobril", "novembril", "detsembril",
     ]
 
+    // MARK: A control and a time
+
+    /// Whether the words after "click" or "vajuta" name a control and also say when to click it: "publish | next Friday at
+    /// nine", "send | when it has loaded", "homme kell üheksa | saada". Clicked now, that may be days early, so what only may
+    /// be a time counts too. A day or a week with nothing else is a control's own name, also with "tab" or "button" after it
+    /// ("next week", "the Friday tab"), and so is what stands in quotes.
+    static func saysWhenToClick(_ text: Substring) -> Bool {
+        if let first = text.first, let last = text.last, text.count > 1, "\"“„«".contains(first), "\"“”»".contains(last) { return false }
+        var words = Word.split(String(text)).map(\.key)
+        let count = words.count
+        words = Array(words.drop(while: { articles.contains($0) }))
+        guard words.count > 1, words.contains(where: { clickHints.contains($0) || $0.first?.isNumber == true }) else { return false }
+        let hasArticle = words.count < count
+        dropWhatDescribes(&words, isAThing: hasArticle)
+        let hasHour = words.contains(where: hourWords.contains)
+        guard words.indices.contains(where: { isAName(words, at: $0) }) else {
+            // Nothing but a time: "tomorrow at nine", "in ten minutes". "Next week" and "10:30" are on buttons, and "next
+            // Friday" would find the one that says Next.
+            guard words.count > 1 else { return false }
+            return ["next", "järgmine", "järgmise", "järgmisel"].contains(words[0]) && Days.named[words[1]] != nil
+                || hasHour && (reads(words[...]) || words.dropFirst().contains(where: hourWords.contains))
+        }
+        // "Remind me tomorrow", "watch later": the button is about that time. "The meeting at nine" has it as its own.
+        if !hasHour, timedButtons.contains(words[0]) || zip(words, words.dropFirst()).contains(where: { ["later", "hiljem"].contains($1) && beforeLater.contains($0) }) { return false }
+        if appointments.contains(words[0]) { return false }
+
+        for index in words.indices where !nowWords.contains(words[index]) && !(determiners.contains(words[index]) && index + 1 == words.count) {
+            let isAfterAName = words[..<index].indices.contains { isAName(words, at: $0) }
+            if isAfterAName {
+                if startsAClause(words, at: index) || reads(words[index...]) || saysWhen(words, at: index), !isAPlace(words, at: index) { return true }
+            } else if !hasArticle, index == 0, startsWithATime(words) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// "Homme kell üheksa | saada", "at nine | send", "kui see on valmis | avalda", and not "today | view".
+    private static func startsWithATime(_ words: [String]) -> Bool {
+        if openingClauses.contains(words[0]), words.count > 2 { return true }
+        func leavesAName(_ count: Int) -> Bool { words.indices.dropFirst(count).contains { isAName(words, at: $0) && !controlNouns.contains(words[$0]) } }
+        if always.contains(words[0]), !["before", "after"].contains(words[0]), leavesAName(1) { return true }
+        return stride(from: min(words.count - 1, maxWords), through: 2, by: -1).contains { leavesAName($0) && reads(words[..<$0]) }
+    }
+
+    private static func startsAClause(_ words: [String], at index: Int) -> Bool {
+        guard index + 1 < words.count else { return false }
+        let next = words[index + 1]
+        if words[index] == "as" { return ["soon", "long"].contains(next) }
+        if words[index] == "in", index + 2 < words.count { return ["a", "just"].contains(next) && ["bit", "moment", "while", "sec", "second", "minute", "few"].contains(words[index + 2]) }
+        // "Next once more", "Adobe After Effects"
+        return clauses.contains(words[index]) && !["more", "again", "effects"].contains(next)
+    }
+
+    /// "Lehe lõpus" and "the link at the end" are where it is.
+    private static func isAPlace(_ words: [String], at index: Int) -> Bool {
+        if ["lõpus", "lõpuks", "alguses", "alguseks"].contains(words[index]) { return index == 0 || !isPeriod(words[index - 1]) && words[index - 1] != "tööpäeva" }
+        return words[index] == "end" && index + 1 == words.count
+    }
+
+    /// "The report | from last Friday", "save | for later": what it is, not when to click it. `isAThing`: "the plan | for
+    /// Friday", and not "publish for Friday".
+    private static func dropWhatDescribes(_ words: inout [String], isAThing: Bool) {
+        var index = 1
+        while index + 1 < words.count {
+            guard describing.contains(words[index]) else { index += 1; continue }
+            let start = ["last", "past", "this", "next", "the"].contains(words[index + 1]) && index + 2 < words.count ? index + 2 : index + 1
+            let end = stride(from: min(words.count, start + maxWords), to: start, by: -1).first { reads(words[start..<$0]) }
+                ?? (always.contains(words[start]) || isPeriod(words[start]) ? start + 1 : nil)
+            guard let end, words[index] != "for" || (isAThing || ["later", "today", "tomorrow", "now"].contains(words[start]))
+                    && !words[start..<end].contains(where: { hourWords.contains($0) || isNumeric($0) }) else { index += 1; continue }
+            words.removeSubrange(index..<end)
+        }
+    }
+
+    /// Whether the word names something, rather than being part of a time: "next" is a button in "next on Monday", and part of
+    /// one in "next week".
+    private static func isAName(_ words: [String], at index: Int) -> Bool {
+        let word = words[index]
+        let before = index > 0 ? words[index - 1] : "", next = index + 1 < words.count ? words[index + 1] : nil
+        if articles.contains(word) || always.contains(word) || nowWords.contains(word) || prepositions.contains(word) || clockLeads.contains(word) || isNumeric(word) || Days.named[word] != nil {
+            return false
+        }
+        if determiners.contains(word) { return next.map { !isPeriod($0) } ?? true }
+        if months.contains(word) { return !isDayNumber(before) && next.map(isDayNumber) != true }
+        if isPeriod(word) { return !(determiners.contains(before) || isNumeric(before) || always.contains(before) || articles.contains(before) || isPeriod(before)) }
+        return true
+    }
+
+    /// Whether `words` are a time, or say when in a way that may be two.
+    private static func reads(_ words: ArraySlice<String>) -> Bool {
+        guard !words.isEmpty, words.count <= maxWords else { return false }
+        if case .none = read(words, now: .now, calendar: .current) { return false }
+        return true
+    }
+
+    private static let articles: Set<String> = ["the", "a", "an", "my", "on"]
+    private static let determiners: Set<String> = ["next", "this", "coming", "last", "past", "previous", "every", "each", "iga", "järgmine", "järgmise", "eelmine", "eelmise", "see"]
+    /// "Buy now" and "not now" are buttons, and now is when they are clicked. What is over is no time to click either.
+    private static let nowWords: Set<String> = ["now", "nüüd", "praegu", "kohe", "yesterday", "eile"]
+    private static let clauses: Set<String> = [
+        "when", "whenever", "once", "until", "till", "while", "if", "unless", "before", "after", "kui", "kuni", "enne", "pärast", "peale", "niipea", "juhul",
+    ]
+    private static let openingClauses: Set<String> = ["when", "if", "unless", "kui", "niipea"]
+    private static let describing: Set<String> = ["from", "of", "about", "since", "for"]
+    /// With one of these a time is one to do something at, also when nothing else is named.
+    private static let hourWords: Set<String> = ["at", "in", "by", "kell", "kella", "o'clock", "pärast"]
+    private static let timedButtons: Set<String> = ["remind", "snooze", "ask", "tuleta", "meenuta"]
+    private static let beforeLater: Set<String> = ["watch", "read", "maybe", "again", "me", "vaata", "loe"]
+    private static let appointments: Set<String> = [
+        "meeting", "event", "appointment", "slot", "booking", "reservation", "koosolek", "koosolekut", "koosolekule", "kohtumine", "kohtumist", "kohtumisele", "sündmus", "sündmust", "sündmusele", "üritus", "üritust", "üritusele",
+    ]
+    private static let controlNouns: Set<String> = [
+        "button", "tab", "view", "link", "option", "column", "row", "cell", "slot", "section", "menu", "item", "filter", "field", "icon", "card", "checkbox",
+        "nupp", "nuppu", "nupule", "vaade", "vaadet", "vaatele", "vaheleht", "vahelehte", "vahelehele", "sakk", "sakki", "sakile", "linki", "lingile", "kaart", "kaarti", "kaardile",
+        "rida", "reale", "veerg", "veergu", "veerule", "valik", "valikut", "valikule", "ikoon", "ikooni", "ikoonile", "menüü", "menüüd", "väli", "välja", "väljale", "kirje", "kirjet", "kirjele",
+    ]
+    /// Without one of these, or a digit, there is no time: a name costs one look at each word.
+    private static let clickHints: Set<String> = always.union(clauses).union(determiners).union(hourWords).union(cadences).union(englishUnits).union(holidays)
+        .union(Days.named.keys).union(PartOfDay.named.keys).union(PartOfDay.habitual.keys).union(["as", "end", "midnight", "midday", "weekend", "new", "on"]).subtracting(nowWords)
+
     // MARK: Reading
 
     private static let maxWords = 12

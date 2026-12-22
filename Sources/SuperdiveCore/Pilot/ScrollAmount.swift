@@ -42,10 +42,10 @@ public enum ScrollAmount {
     static func phrase(_ text: String) -> Command? {
         guard let said = Said(text) else { return nil }
         if let direction = said.direction { return .scroll(direction, pages: said.pages) }
-        // "Scroll again" and "scroll back a bit" go by the last scroll (`again`). Without one, only "back two pages" says
-        // which way: up, to what was read before.
+        // "Scroll again" and "scroll back a bit" go by the last scroll (`again`), which is asked first. Without one, "back two
+        // pages" is up, to what was read before, and "back a bit" may be either way. "More" is down: people read on.
         if said.isBack { return said.pages.map { .scroll(.up, pages: $0) } }
-        return said.isAgain ? nil : .scroll(.down, pages: said.pages)
+        return .scroll(.down, pages: said.pages)
     }
 
     /// The scroll `text` asks for just after `last`: the same again, a bit more of it, or a bit back.

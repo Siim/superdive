@@ -2649,11 +2649,16 @@ final class LiveSessionController: SessionController {
         }
     }
 
+    /// The app that opens takes the keyboard with it.
+    private static func opensAnApp(_ action: Action) -> Bool {
+        if case .openApp = action { true } else { false }
+    }
+
     /// Right before each of the Pilot's actions. A click, scroll or key the user gave during their turn in a teach or
     /// point step didn't pause the task (takeover was passive); an action the Pilot decided on a look at the screen taken
     /// before that input would be blind to it, so it is held back (false), and the Pilot looks at the screen again before
     /// it tries again (`ActionHeld`). That costs a look, not a pause: the user only did their turn. Under
-    /// `KeepFocusMode.automatic`, any `.type`/`.keys` action arriving while the HUD field holds focus is also held back
+    /// `KeepFocusMode.automatic`, any `.type`/`.keys`/`.openApp` action arriving while the HUD field holds focus is also held back
     /// after syncing `Pilot.setHUDFocused(true)` so keystrokes never cross into the HUD, and so is anything a coding
     /// agent's task does then, as a click takes the keyboard from the HUD too. Otherwise the HUD moves out of the way and
     /// the action goes ahead.
@@ -2666,7 +2671,7 @@ final class LiveSessionController: SessionController {
         // Locked since the last look (the notification may come late): the brake stops the action before its first
         // event, and the task pauses.
         if ScreenLock.isLocked() { screenLocked() }
-        if hudFocusHeld, agentTaskRunning || (settings.pilot.keepFocus == .automatic && Self.isKeyboardAction(action)) {
+        if hudFocusHeld, agentTaskRunning || (settings.pilot.keepFocus == .automatic && (Self.isKeyboardAction(action) || Self.opensAnApp(action))) {
             if let pilot = engine?.pilot { await pilot.setHUDFocused(true) }
             return false
         }

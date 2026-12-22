@@ -27,6 +27,8 @@ struct SoundControl: Sendable {
     var mayPost: @Sendable () -> Bool = { Permissions.status(.postEvents) == .granted }
     var poster: any EventPoster = HIDEventPoster()
     var playMemory = PlayMemory.shared
+    /// What players tell every app about themselves (`PlayerAnnouncements`).
+    var announcements: PlayerAnnouncements = .live
     var sleep: @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
     /// Goes on after the command is done.
     var afterwards: @Sendable (@escaping @Sendable () async -> Void) -> Void = { work in
@@ -119,29 +121,34 @@ struct SoundControl: Sendable {
     // MARK: Music
 
     static let nothingPlays = "Nothing is playing on this Mac."
-    static let pausedAlready = "Superdive paused it already. If you still hear it, pause it in its own app."
+    static let pausedAlready = "Superdive paused it already. If you still hear it in a few seconds, say it again."
+    /// The player says itself that it is silent.
+    static let isPaused = "It's paused already."
     static let cannotTell = "Something has the sound open, but Superdive can't tell whether it is music, so it didn't press pause."
 
     /// The play key is a switch, so it is pressed only when it does what was asked: "pause the music" in a quiet room
     /// must not start it. Where macOS doesn't say enough to know (`HeardFrom`), it isn't pressed, and the user hears why.
     private func press(_ key: SoundCommand.MediaKey) async throws -> MacOutcome {
         guard mayPost() else { throw SuperdiveError.permission(Permission.accessibility.title) }
+        playMemory.listen(announcements)
         let heard = HeardFrom(outputs())
-        let playing = playMemory.playing(among: heard.players)
+        let playing = playMemory.playing(among: heard.players, apps: heard.apps)
         switch key {
         case .pause where playing.isEmpty:
-            // Said twice, or a player that keeps its output open after the pause.
-            if !heard.players.isEmpty { return MacOutcome(said: Self.pausedAlready) }
-            return MacOutcome(said: heard.isUnsure ? Self.cannotTell : Self.nothingPlays)
+            if heard.players.isEmpty { return MacOutcome(said: heard.isUnsure ? Self.cannotTell : Self.nothingPlays) }
+            if playMemory.areSilent(heard.players, apps: heard.apps) { return MacOutcome(said: Self.isPaused) }
+            // Said twice, or a player that keeps its output open after the pause. One the user has started again by hand looks
+            // the same, and only they hear it: who says it again hears music.
+            guard playMemory.mayPause() else { return MacOutcome(said: Self.pausedAlready) }
         case .play where !playing.isEmpty && !playMemory.mayPlay():
             return MacOutcome(said: "Something seems to be playing already. Say it again to press play anyway.")
         default: break
         }
-        for down in [true, false] {
-            guard let event = Self.event(for: key, down: down) else { throw SuperdiveError.refused("The music didn't answer.") }
-            poster.post(event)
-        }
+        let events = [true, false].compactMap { Self.event(for: key, down: $0) }
+        guard events.count == 2 else { throw SuperdiveError.refused("The music didn't answer.") }
+        // First, so that what the player answers counts as said after the key.
         playMemory.pressed(key, players: heard.players)
+        for event in events { poster.post(event) }
         if key == .pause {
             let playMemory = playMemory, outputs = outputs, sleep = sleep
             afterwards { await playMemory.watchPaused(outputs: outputs, sleep: sleep) }
@@ -191,6 +198,8 @@ struct OpenOutput: Sendable, Equatable {
 struct HeardFrom: Equatable {
     /// The apps that may be playing, by process.
     var players: Set<Int32> = []
+    /// Their bundle IDs, lowercased.
+    var apps: [Int32: String] = [:]
     /// Something has an output open that may or may not be music.
     var isUnsure = false
 
@@ -206,6 +215,7 @@ struct HeardFrom: Equatable {
                 isUnsure = true
             } else {
                 players.insert(output.pid)
+                apps[output.pid] = id
             }
         }
     }
@@ -224,6 +234,28 @@ struct HeardFrom: Equatable {
     ]
 }
 
+/// Music and Spotify tell every app on the Mac when they start and stop playing. It is the only thing that says for certain
+/// whether one of them plays, also when the user started it by hand.
+struct PlayerAnnouncements: Sendable {
+    /// Calls the handler with the player's bundle ID, lowercased, and whether it plays now, from here on.
+    var listen: @Sendable (@escaping @Sendable (String, Bool) -> Void) -> Void
+
+    /// The notifications they post, and whose they are. Music still posts under its old name too.
+    static let names = [
+        "com.apple.Music.playerInfo": "com.apple.music", "com.apple.iTunes.playerInfo": "com.apple.music",
+        "com.spotify.client.PlaybackStateChanged": "com.spotify.client",
+    ]
+
+    static let live = PlayerAnnouncements { hear in
+        for (name, player) in names {
+            DistributedNotificationCenter.default().addObserver(forName: Notification.Name(name), object: nil, queue: nil) { note in
+                guard let state = note.userInfo?["Player State"] as? String else { return }
+                hear(player, state == "Playing")
+            }
+        }
+    }
+}
+
 /// What Superdive last did with the play key, for what the open outputs don't say (`HeardFrom`).
 final class PlayMemory: Sendable {
     static let shared = PlayMemory()
@@ -234,37 +266,90 @@ final class PlayMemory: Sendable {
         var paused: Set<Int32> = []
         /// When the user was told that something seems to play already.
         var doubted: ContinuousClock.Instant?
+        /// When a pause was turned down because Superdive had paused it already.
+        var insisted: ContinuousClock.Instant?
+        /// When Superdive last pressed pause.
+        var pausedAt: ContinuousClock.Instant?
+        /// What players have said of themselves since Superdive's last key: whether they play (`PlayerAnnouncements`).
+        var announced: [String: Bool] = [:]
         /// Moves with every key pressed, so that a watch for an earlier pause ends.
         var presses = 0
+
+        /// What the player `app` belongs to has said: a helper of Spotify's plays for Spotify. Nil when it said nothing.
+        func says(_ app: String?) -> Bool? {
+            guard let app else { return nil }
+            return announced.first { app == $0.key || app.hasPrefix($0.key + ".") }?.value
+        }
     }
 
     private let state = Mutex(State())
+    private let isListening = Mutex(false)
+    private let now: @Sendable () -> ContinuousClock.Instant
+
+    init(now: @escaping @Sendable () -> ContinuousClock.Instant = { .now }) { self.now = now }
+
+    /// Hears what players say of themselves, from the first music command on.
+    func listen(_ announcements: PlayerAnnouncements) {
+        let isFirst = isListening.withLock { isListening in
+            defer { isListening = true }
+            return !isListening
+        }
+        guard isFirst else { return }
+        announcements.listen { [weak self] player, plays in self?.announced(player, plays: plays) }
+    }
+
+    func announced(_ player: String, plays: Bool) { state.withLock { $0.announced[player] = plays } }
 
     /// How often, and for how long after a pause, it looks who has closed their output. What is still open then belongs to
     /// something that never closes it.
     static let watchInterval: Duration = .seconds(2)
     static let watchLooks = 300
 
-    /// Those of `players`, the ones with an output open now, that may be playing.
-    func playing(among players: Set<Int32>) -> Set<Int32> {
+    /// Those of `players`, the ones with an output open now, that may be playing. `apps`: their bundle IDs.
+    func playing(among players: Set<Int32>, apps: [Int32: String] = [:]) -> Set<Int32> {
         state.withLock { state in
             state.paused.formIntersection(players)
-            return players.subtracting(state.paused)
+            return players.filter { state.says(apps[$0]) ?? !state.paused.contains($0) }
         }
     }
 
+    /// Whether every one of `players` has said itself that it doesn't play.
+    func areSilent(_ players: Set<Int32>, apps: [Int32: String]) -> Bool {
+        state.withLock { state in players.allSatisfy { state.says(apps[$0]) == false } }
+    }
+
+    /// How long asking again counts as insisting, and how long after a pause music may still be heard: speakers over the
+    /// network play on for a few seconds, and "pause" said then must not start it.
+    static let insistence: Duration = .seconds(20)
+    static let lateSound: Duration = .seconds(5)
+
     /// Whether to press play although something seems to play: when asked twice.
     func mayPlay() -> Bool {
-        state.withLock { state in
-            if let doubted = state.doubted, doubted.duration(to: .now) < .seconds(20) { return true }
-            state.doubted = .now
+        let now = now()
+        return state.withLock { state in
+            if let doubted = state.doubted, doubted.duration(to: now) < Self.insistence { return true }
+            state.doubted = now
             return false
+        }
+    }
+
+    /// Whether to press pause although Superdive paused everything already: when asked again after it said so, and long
+    /// enough after the pause that what is heard isn't its end.
+    func mayPause() -> Bool {
+        let now = now()
+        return state.withLock { state in
+            guard let insisted = state.insisted, insisted.duration(to: now) < Self.insistence else {
+                state.insisted = now
+                return false
+            }
+            return state.pausedAt.map { $0.duration(to: now) >= Self.lateSound } ?? true
         }
     }
 
     /// `players`: the ones with an output open as `key` was pressed.
     func pressed(_ key: SoundCommand.MediaKey, players: Set<Int32>) {
-        state.withLock { $0 = State(paused: key == .pause ? players : [], presses: $0.presses + 1) }
+        let now = now()
+        state.withLock { $0 = State(paused: key == .pause ? players : [], pausedAt: key == .pause ? now : nil, presses: $0.presses + 1) }
     }
 
     /// Notices a paused player closing its output while no command looks, so that it counts again once the user has
