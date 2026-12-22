@@ -19,8 +19,10 @@ import enum SuperdiveCore.PilotEvent
 import enum SuperdiveCore.Recurrence
 import enum SuperdiveCore.RequestOrigin
 import struct SuperdiveCore.Schedule
+import enum SuperdiveCore.SpokenControl
 import enum SuperdiveCore.SpokenTime
 import struct SuperdiveCore.TargetWindow
+import enum SuperdiveCore.WakePhrase
 import struct SuperdiveCore.Watch
 import enum SuperdiveCore.WatchEnd
 import protocol SuperdiveCore.WatchEyes
@@ -48,7 +50,7 @@ struct LaterPorts {
     var tasksStarted: () -> Int = { 0 }
     /// Shows a line on the HUD for a few seconds.
     var tell: (String) -> Void = { _ in }
-    /// Says it aloud when spoken replies are on.
+    /// Says it aloud when spoken replies are on. It may go to the voice service: no file names, no hidden app's name.
     var say: (String) -> Void = { _ in }
     /// A macOS notification, with a button that shows the app. False when macOS doesn't take it.
     var post: (_ title: String, _ text: String, _ app: (name: String, pid: Int32)?) async -> Bool = { _, _, _ in false }
@@ -65,7 +67,7 @@ struct LaterPorts {
     var downloads: any DownloadsListing
     var login: () -> LoginItem.State = { .unavailable }
     var setLogin: (Bool) -> LoginItem.State = { _ in .unavailable }
-    /// Keeps the display on while something started by itself runs.
+    /// Keeps the display on while something started by itself works.
     var keepDisplayOn: (Bool) -> Void = { _ in }
     /// Keeps App Nap away while something is watched.
     var stayAwake: (Bool) -> Void = { _ in }
@@ -89,8 +91,8 @@ struct LaterBanner: Equatable {
 /// a countdown on the HUD.
 ///
 /// What is due is written down as dealt with before it starts (`LaterBook.handled`), so nothing runs twice, whatever
-/// happens in between. Nothing ends in silence: each result is a notification, a line on the HUD or both, and stays in the
-/// menu and Settings (`LaterBook.records`).
+/// happens in between. Nothing ends in silence: each result is a notification, a line on the HUD or both. That it was done,
+/// or why it wasn't, stays in the menu and Settings (`LaterBook.records`).
 @MainActor
 @Observable
 final class LaterCenter {
@@ -106,13 +108,19 @@ final class LaterCenter {
     @ObservationIgnored private var revision = 0
     @ObservationIgnored private var loading: Task<Void, Never>?
     @ObservationIgnored private var isLoaded = false
-    /// Written down, and about to be submitted.
-    @ObservationIgnored private var isStarting = false
+    /// Written down, and about to be submitted. Observed, as Escape still skips it.
+    private var starting: Starting?
     @ObservationIgnored private var running: Running?
     @ObservationIgnored private var loop: Task<Void, Never>?
     @ObservationIgnored private var minuteLoop: Task<Void, Never>?
     @ObservationIgnored private var watchRuns: [Watch.ID: Task<Void, Never>] = [:]
     @ObservationIgnored private var loginOffer: Task<Void, Never>?
+
+    private struct Starting {
+        /// As it was before its due time was dealt with.
+        var schedule: Schedule
+        var isSkipped = false
+    }
 
     private struct Running {
         var title: String
@@ -121,6 +129,16 @@ final class LaterCenter {
         var task: Int
         /// Looks at a session without a task, while no outcome came.
         var idleLooks = 0
+        /// The card it waits on.
+        var card: Card?
+    }
+
+    /// A question to the user that a scheduled task can't go on without.
+    private struct Card {
+        /// What it is about, when it is a risky step's.
+        var step: String?
+        /// The user was away, and was told once.
+        var isTold = false
     }
 
     /// The shortest interval: each one takes the HUD for ten seconds, and the Mac for as long as it runs.
@@ -138,7 +156,9 @@ final class LaterCenter {
     /// A watch looks at a window now: the menu-bar dot is on.
     var looksAtScreen: Bool { book.watches.contains(where: \.looksAtScreen) }
     /// Superdive mustn't close for an update now.
-    var isBusy: Bool { banner != nil || running != nil || isStarting }
+    var isBusy: Bool { banner != nil || running != nil || starting != nil }
+    /// A schedule counts down, waits to, or is just being started: "stop" and "no" are for it, as no task runs yet.
+    var isAboutToStart: Bool { starting != nil || banner.map { $0.kind != .offersLogin } ?? false }
     /// "Watching Final Cut Pro, 12 min"; nil when nothing is watched.
     var watchingLine: String? { book.watches.first.map { line(for: $0) + (book.watches.count > 1 ? " +\(book.watches.count - 1)" : "") } }
 
@@ -171,6 +191,13 @@ final class LaterCenter {
         changed()
     }
 
+    /// What is kept about how the last ones went goes: "Clear results", "forget everything", and an app hidden from now on.
+    func forgetResults() {
+        guard !book.records.isEmpty else { return }
+        book.clearRecords()
+        changed()
+    }
+
     func setWatchHours(_ hours: Int) {
         book.watchHours = hours
         changed()
@@ -195,17 +222,17 @@ final class LaterCenter {
             book = read.book
             isLoaded = true
             if read.lost {
-                await announce("Superdive", "Your schedules couldn't be read. They are in later-unreadable.json; set them again.", estonian: false)
+                await announce("Superdive", "Your schedules couldn't be read. They are in later-unreadable.json; set them again.", about: UUID())
             }
             if let started = book.started {
                 // Superdive quit, or the Mac went down, in the middle of it.
                 book.started = nil
-                await announce(started.title, copy(started.estonian).interrupted, estonian: started.estonian)
+                await announce(started.title, copy(started.estonian).interrupted, about: started.about)
             }
             for watch in book.watches {
                 if case .window(_, _, let pid, let windowID) = watch.place, !ports.isWindowThere(windowID, pid) {
                     book.remove(watch: watch.id)
-                    await announce(title(of: watch), copy(watch.estonian).watchLost(watch), estonian: watch.estonian)
+                    await announce(title(of: watch), copy(watch.estonian).watchLost(watch), about: watch.id)
                 } else {
                     run(watch, resumed: true)
                 }
@@ -230,10 +257,13 @@ final class LaterCenter {
     /// other request.
     func take(_ text: String, origin: RequestOrigin, taskRunning: Bool) -> (() async -> String)? {
         // Its own requests run now; a schedule never makes another.
-        guard origin != .later else { return nil }
-        if let banner, banner.kind != .offersLogin, let answer = Self.answer(text) {
-            return { [weak self] in
-                if answer { self?.startNow() } else { self?.skip() }
+        guard !origin.isLater else { return nil }
+        if isAboutToStart, let answer = Self.answer(text) {
+            // Now, not when the reply is asked for: the countdown could run out in between.
+            let said = answer ? nil : skip()
+            if answer { startNow() }
+            return { [ports] in
+                if let said { ports.say(said) }
                 return ""
             }
         }
@@ -249,13 +279,32 @@ final class LaterCenter {
         }
     }
 
-    /// Said while the countdown shows: true to start now, false to skip.
+    /// Said while the countdown shows: true to start now, false to skip. The whole sentence only: "no, open Mail" and "stop
+    /// the music" are requests. Whatever stops or pauses a task skips, as there is no task to do it to yet.
     static func answer(_ text: String) -> Bool? {
-        let said = text.lowercased().trimmingCharacters(in: .punctuationCharacters.union(.whitespacesAndNewlines))
-        if ["skip", "skip it", "skip that", "not now", "no", "jäta vahele", "jäta see vahele", "mitte praegu", "ei"].contains(said) { return false }
-        if ["start now", "start it now", "do it now", "start", "go", "alusta", "alusta kohe", "tee kohe"].contains(said) { return true }
-        return nil
+        let text = WakePhrase.request(in: text) ?? text
+        if let control = SpokenControl.parse(text), control != .resume { return false }
+        let words = VoiceRouting.words(text.replacingOccurrences(of: "\u{2019}", with: "'")).filter { !courtesies.contains($0) }
+        let said = words.joined(separator: " ")
+        if starts.contains(said) { return true }
+        if skips.contains(said) { return false }
+        // "No, skip it", "no no", "ei praegu".
+        guard let first = words.first, noes.contains(first) else { return nil }
+        let rest = words.drop(while: noes.contains).joined(separator: " ")
+        return rest.isEmpty || skips.contains(rest) || afterNo.contains(rest) ? false : nil
     }
+
+    private static let starts: Set<String> = ["start now", "start it now", "do it now", "start", "go", "alusta", "alusta kohe", "tee kohe"]
+    private static let noes: Set<String> = ["no", "nope", "ei"]
+    private static let skips: Set<String> = [
+        "skip", "skip it", "skip that", "skip this", "skip this one", "skip this time", "skip it this time", "skip for now", "skip it for now",
+        "not now", "not yet", "not today", "not this time", "don't", "don't start", "don't start it", "don't do it", "don't run it", "leave it",
+        "jäta vahele", "jäta see vahele", "jäta seekord vahele", "jäta see seekord vahele", "jäta ära", "jäta see ära",
+        "mitte praegu", "praegu mitte", "mitte veel", "mitte täna", "mitte seekord", "ära", "ära alusta", "ära alusta seda", "ära käivita",
+        "ära tee seda", "pole vaja",
+    ]
+    private static let afterNo: Set<String> = ["praegu", "ole vaja", "way"]
+    private static let courtesies: Set<String> = ["please", "okay", "ok", "oh", "hey", "superdive", "thanks", "thank", "you", "palun", "okei", "kuule", "aitäh"]
 
     private func reply(to command: LaterCommand) async -> String {
         let now = ports.now(), calendar = ports.calendar()
@@ -305,13 +354,16 @@ final class LaterCenter {
     /// Looks at what is due. Called at the next due time, when the Mac wakes or its clock changes, and a few times a second
     /// while something waits to start.
     func tick() {
-        guard isLoaded, !isStarting else { return }
+        guard isLoaded, starting == nil else { return }
         let now = ports.now(), calendar = ports.calendar()
         if running != nil, !ports.hasTask() {
             // Its outcome comes just before or after the task goes; without one it is over all the same.
             running?.idleLooks += 1
             if let looks = running?.idleLooks, looks > 6 { return finished(nil) }
         }
+        // The user may have left with the card already up.
+        tellOfCard()
+        if book.countFromNow(ifAheadOf: now, calendar: calendar) { Task { await save() } }
         let due = book.due(now: now, calendar: calendar).map { LaterQueue.Item(id: $0.schedule.id, due: $0.at) }
         switch queue.tick(now: now, due: due, hold: running != nil ? .task : ports.hold()) {
         case .nothing:
@@ -323,7 +375,7 @@ final class LaterCenter {
                 book.handled(item.id, due: item.due, calendar: calendar)
                 let next = schedule.when.repeats ? book.schedules.first { $0.id == item.id }?.next(after: now, calendar: calendar) : nil
                 let text = copy(schedule.estonian).skippedLate(due: item.due, hold: hold, next: next, now: now)
-                Task { await announce(LaterCopy.title(schedule.request), text, estonian: schedule.estonian) }
+                Task { await announce(LaterCopy.title(schedule.request), text, about: schedule.id) }
             }
             return changed()
         }
@@ -334,35 +386,59 @@ final class LaterCenter {
     /// Start now on the HUD, or "start now".
     func startNow() { if let item = queue.take() { start(item) } }
 
-    /// Skip on the HUD, "skip", or Escape.
-    func skip() {
-        guard let item = queue.take(), let schedule = book.schedules.first(where: { $0.id == item.id }) else { return }
+    /// Skip on the HUD, "skip", "stop" or "no", or Escape. Returns what it told the user; nil when nothing was about to start.
+    @discardableResult
+    func skip() -> String? {
         let now = ports.now(), calendar = ports.calendar()
-        book.handled(item.id, due: item.due, calendar: calendar)
-        let next = book.schedules.first { $0.id == item.id }?.next(after: now, calendar: calendar)
+        let schedule: Schedule
+        if let starting {
+            // Written down already: only the start itself is left out.
+            guard !starting.isSkipped else { return nil }
+            self.starting?.isSkipped = true
+            book.started = nil
+            schedule = starting.schedule
+        } else {
+            guard let item = queue.take(), let shown = book.schedules.first(where: { $0.id == item.id }) else { return nil }
+            book.handled(item.id, due: item.due, calendar: calendar)
+            schedule = shown
+        }
+        let next = book.schedules.first { $0.id == schedule.id }?.next(after: now, calendar: calendar)
         let text = copy(schedule.estonian).skippedByUser(next: next, now: now)
-        book.record(LaterRecord(title: LaterCopy.title(schedule.request), text: text, at: now))
+        book.record(LaterRecord(about: schedule.id, title: LaterCopy.title(schedule.request), text: text, at: now))
         ports.tell(text)
         changed()
+        return text
     }
 
+    /// The user said it: the answer is said too.
+    func skipAloud() { if let text = skip() { ports.say(text) } }
+
     /// One Escape while it counts down. While it waits for the user to stop typing, their Escape is for what they type in.
-    var escapeSkips: Bool { banner?.kind == .countdown }
+    var escapeSkips: Bool { banner?.kind == .countdown || starting != nil }
 
     private func start(_ item: LaterQueue.Item) {
         guard let schedule = book.schedules.first(where: { $0.id == item.id }) else { return changed() }
         let title = LaterCopy.title(schedule.request)
-        isStarting = true
+        starting = Starting(schedule: schedule)
         book.handled(item.id, due: item.due, calendar: ports.calendar())
-        book.started = LaterBook.Started(title: title, at: ports.now(), estonian: schedule.estonian)
+        book.started = LaterBook.Started(about: schedule.id, title: title, at: ports.now(), estonian: schedule.estonian)
         refreshBanner()
         Task {
             // On disk first: whatever happens from here on, this due time never comes up again.
             let isSaved = await save()
-            isStarting = false
+            let isSkipped = starting?.isSkipped == true
+            starting = nil
+            if isSkipped { return changed() }
             guard isSaved else {
                 book.started = nil
-                await announce(title, copy(schedule.estonian).notSaved, estonian: schedule.estonian)
+                await announce(title, copy(schedule.estonian).notSaved, about: schedule.id)
+                return changed()
+            }
+            // Saving took a moment, in which the user may have started something. It waits for that: joined to it, its
+            // words would be a correction of their task.
+            if ports.hasTask() || [.task, .locked].contains(ports.hold()) {
+                book.started = nil
+                book.putBack(schedule)
                 return changed()
             }
             running = Running(title: title, estonian: schedule.estonian, task: ports.tasksStarted() + 1)
@@ -376,27 +452,53 @@ final class LaterCenter {
 
     /// The session's events, for the task a schedule started.
     func apply(_ event: PilotEvent) {
-        guard let running else { return }
+        guard running != nil else { return }
         switch event {
         case .outcome(let outcome):
             finished(outcome)
-        case .confirm(let step) where ports.isAway():
-            let text = copy(running.estonian).needsOK(step.summary)
-            Task { _ = await ports.post(running.title, text, nil) }
+        case .confirm(let step):
+            waits(on: Card(step: step.summary))
+        case .state(.confirming):
+            // Asking for a hidden app, or for one to come to the front, has no `.confirm` before it. Its card may name the
+            // hidden app; what is told here doesn't.
+            waits(on: running?.card ?? Card())
+        case .confirmWithdrawn:
+            running?.card = nil
+        case .state(.paused):
+            // A card left behind for a while still waits.
+            ports.keepDisplayOn(false)
+        case .state(.routing), .state(.planning), .state(.acting), .state(.waiting):
+            running?.card = nil
+            ports.keepDisplayOn(true)
         default:
             break
         }
+    }
+
+    /// Only the user can go on from here. The display may go off and the Mac lock itself meanwhile, as it would without
+    /// Superdive.
+    private func waits(on card: Card) {
+        running?.card = card
+        ports.keepDisplayOn(false)
+        tellOfCard()
+    }
+
+    /// A user who is away is told once of each card.
+    private func tellOfCard() {
+        guard let running, let card = running.card, !card.isTold, ports.isAway() else { return }
+        self.running?.card?.isTold = true
+        let text = copy(running.estonian).needsOK(card.step)
+        Task { _ = await ports.post(running.title, text, nil) }
     }
 
     private func finished(_ outcome: Outcome?) {
         guard let done = running else { return }
         running = nil
         ports.keepDisplayOn(false)
-        book.started = nil
-        let text = copy(done.estonian).ended(outcome)
-        book.record(LaterRecord(title: done.title, text: text, at: ports.now()))
+        let copy = copy(done.estonian)
+        book.ended(copy.kept(outcome), at: ports.now())
         // The HUD shows how it went to anyone who is there.
-        if ports.isAway() { Task { _ = await ports.post(done.title, text, nil) } }
+        if ports.isAway() { Task { _ = await ports.post(done.title, copy.ended(outcome), nil) } }
         changed()
     }
 
@@ -468,20 +570,23 @@ final class LaterCenter {
 
     private func heard(_ news: WatchNews, about watch: Watch) async {
         guard book.watches.contains(where: { $0.id == watch.id }) else { return }
-        await announce(title(of: watch), copy(watch.estonian).watchNews(watch, news), estonian: watch.estonian, app: app(of: watch))
+        await announce(title(of: watch), copy(watch.estonian).watchNews(watch, news), about: watch.id, app: app(of: watch))
     }
 
     private func ended(_ watch: Watch, _ end: WatchEnd, file: String?) async {
         guard book.watches.contains(where: { $0.id == watch.id }) else { return }
         self.end(watch)
         let now = ports.now()
-        let text = copy(watch.estonian).watchEnded(watch, end, file: file, now: now)
+        let copy = copy(watch.estonian)
         if case .happened = end, let followUp = watch.followUp {
             // It goes the way of everything else that is due: one at a time, with a countdown, asking before it sends.
-            book.add(Schedule(request: followUp, context: copy(watch.estonian).context(for: watch), when: .moment(now), estonian: watch.estonian, createdAt: now))
+            book.add(Schedule(request: followUp, context: copy.context(for: watch), when: .moment(now), estonian: watch.estonian, createdAt: now))
         }
         changed()
-        await announce(title(of: watch), text, estonian: watch.estonian, app: app(of: watch))
+        // The file's name is for the screen. An app the user hides now isn't named anywhere.
+        let isHidden = end == .appHidden
+        await announce(isHidden ? "Superdive" : title(of: watch), copy.watchEnded(watch, end, now: now), shown: copy.watchEnded(watch, end, file: file, now: now),
+                       about: watch.id, app: isHidden ? nil : app(of: watch))
     }
 
     private func title(of watch: Watch) -> String {
@@ -497,12 +602,14 @@ final class LaterCenter {
     // MARK: Telling
 
     /// Says something the user isn't looking at the HUD for: a notification, or a line on the HUD when macOS doesn't take
-    /// one. Kept for the menu and Settings either way.
-    private func announce(_ title: String, _ text: String, estonian: Bool, app: (name: String, pid: Int32)? = nil) async {
-        book.record(LaterRecord(title: title, text: text, at: ports.now()))
+    /// one. Kept for the menu and Settings either way, and said aloud, but not to a locked Mac. `shown`: what only the
+    /// screen says, when that is more. `about`: the schedule or watch it is about.
+    private func announce(_ title: String, _ text: String, shown: String? = nil, about: UUID, app: (name: String, pid: Int32)? = nil) async {
+        book.record(LaterRecord(about: about, title: title, text: text, at: ports.now()))
         changed()
-        if !(await ports.post(title, text, app)) { ports.tell(text) }
-        ports.say(text)
+        let shown = shown ?? text
+        if !(await ports.post(title, shown, app)) { ports.tell(shown) }
+        if !ports.isLocked() { ports.say(text) }
     }
 
     private func offerLogin() {
@@ -525,7 +632,7 @@ final class LaterCenter {
 
     private func refreshBanner() {
         var next: LaterBanner?
-        if let showing = queue.showing, !isStarting, let schedule = book.schedules.first(where: { $0.id == showing.item.id }) {
+        if let showing = queue.showing, starting == nil, let schedule = book.schedules.first(where: { $0.id == showing.item.id }) {
             let title = LaterCopy.title(schedule.request), copy = copy(schedule.estonian)
             switch showing.hold {
             case nil:
@@ -537,7 +644,7 @@ final class LaterCenter {
                 break
             }
         }
-        if next == nil, loginOffer != nil, running == nil, !isStarting { next = LaterBanner(kind: .offersLogin, text: "Schedules run only while Superdive is open.") }
+        if next == nil, loginOffer != nil, running == nil, starting == nil { next = LaterBanner(kind: .offersLogin, text: "Schedules run only while Superdive is open.") }
         if banner != next { banner = next }
     }
 

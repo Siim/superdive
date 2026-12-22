@@ -103,6 +103,88 @@ private func book(_ when: LaterWhen, created: Date = now) -> (book: LaterBook, i
         #expect(book.nextDue(now: now - 86400 + 5 * 3600, calendar: tallinn) == now - 86400 + 5.5 * 3600)
     }
 
+    /// Counting from a later and later now, an interval would never come due until the old time has passed again.
+    @Test func aClockSetBackHoldsNoIntervalUp() {
+        var (book, id) = book(.every(.interval(minutes: 30)))
+        book.handled(id, due: now + 5 * 3600, calendar: tallinn)
+        let back = now + 3 * 3600
+        let first = book.countFromNow(ifAheadOf: back, calendar: tallinn)
+        #expect(first && book.nextDue(now: back, calendar: tallinn) == back + 1800)
+        let second = book.countFromNow(ifAheadOf: back + 600, calendar: tallinn)
+        #expect(!second, "once")
+        #expect(book.due(now: back + 1799, calendar: tallinn).isEmpty)
+        #expect(book.due(now: back + 1800, calendar: tallinn).map(\.at) == [back + 1800])
+    }
+
+    /// Asked with a clock that was hours fast: neither the first run nor what is left of "in 20 minutes" waits those hours.
+    @Test func whatWasAskedWithAFastClockCountsFromTheRightOne() {
+        let back = now - 5 * 3600
+        for (when, due) in [(LaterWhen.every(.interval(minutes: 30)), back + 1800), (.moment(now + 1200), back + 1200), (.moment(now), back)] {
+            var book = book(when).book
+            let changed = book.countFromNow(ifAheadOf: back, calendar: tallinn)
+            #expect(changed && book.nextDue(now: back, calendar: tallinn) == due)
+            #expect(book.due(now: due, calendar: tallinn).map(\.at) == [due])
+        }
+        // A time of day is what the clock says, whichever way it was set.
+        for when in [Self.daily, .clock(WallTime(date(12, 23, 8), calendar: tallinn))] {
+            var book = book(when).book
+            let before = book
+            let changed = book.countFromNow(ifAheadOf: back, calendar: tallinn)
+            #expect(!changed && book == before)
+        }
+    }
+
+    @Test func whatDidNotStartIsDueAgain() {
+        for when in [Self.daily, .clock(WallTime(date(12, 23, 9), calendar: tallinn))] {
+            var (book, id) = book(when)
+            let schedule = book.schedules[0]
+            book.handled(id, due: date(12, 23, 9), calendar: tallinn)
+            #expect(book.due(now: date(12, 23, 9), calendar: tallinn).isEmpty)
+            book.putBack(schedule)
+            #expect(book.due(now: date(12, 23, 9), calendar: tallinn).map(\.at) == [date(12, 23, 9)])
+        }
+        var (book, id) = book(Self.daily)
+        let schedule = book.schedules[0]
+        book.handled(id, due: date(12, 23, 9), calendar: tallinn)
+        book.setOn(false, id, now: date(12, 23, 9), calendar: tallinn)
+        book.putBack(schedule)
+        #expect(!book.schedules[0].isOn, "turned off meanwhile")
+        book.remove(id)
+        book.putBack(schedule)
+        #expect(book.schedules.isEmpty, "deleted meanwhile")
+    }
+
+    // MARK: What is kept about how it went
+
+    @Test func deletingAScheduleDeletesHowItWent() {
+        var (book, id) = book(Self.daily)
+        let other = UUID()
+        book.record(LaterRecord(about: id, title: "Open Calendar", text: "Done.", at: now))
+        book.record(LaterRecord(about: other, title: "Report", text: "Done.", at: now))
+        book.remove(id)
+        #expect(book.records.map(\.about) == [other])
+        book.clearRecords()
+        #expect(book.records.isEmpty)
+    }
+
+    /// Deleted while it runs: nothing about it is written when it ends.
+    @Test func deletedWhileItRunsNothingIsKept() {
+        var (book, id) = book(Self.daily)
+        book.started = LaterBook.Started(about: id, title: "Open Calendar", at: now, estonian: false)
+        var deleted = book
+        book.ended("Done.", at: now)
+        #expect(book.started == nil && book.records == [LaterRecord(about: id, title: "Open Calendar", text: "Done.", at: now)])
+        deleted.remove(id)
+        deleted.ended("Done.", at: now)
+        #expect(deleted.started == nil && deleted.records.isEmpty)
+    }
+
+    /// Results from before they were told apart held whole replies. They aren't read, and so are gone with the next save.
+    @Test func resultsThatHeldRepliesAreDropped() throws {
+        let old = Data(#"{"schedules":[],"watches":[],"records":[{"title":"Calendar","text":"One thing today: Oncology at 9:00.","at":0}]}"#.utf8)
+        #expect(try JSONDecoder().decode(LaterBook.self, from: old).records.isEmpty)
+    }
+
     @Test func turnedOnAgainItGoesOnWithTheNextTime() {
         var (book, id) = book(Self.daily)
         book.setOn(false, id, now: now, calendar: tallinn)
@@ -123,7 +205,7 @@ private func book(_ when: LaterWhen, created: Date = now) -> (book: LaterBook, i
         var (book, id) = book(Self.daily)
         book.handled(id, due: date(12, 23, 9), calendar: tallinn)
         book.add(Watch(condition: "the export finishes", place: .window(app: "Xcode", bundleID: "com.apple.dt.Xcode", pid: 9, windowID: 4), startedAt: now, until: now + 7200))
-        book.record(LaterRecord(title: "Report", text: "Done.", at: now))
+        book.record(LaterRecord(about: id, title: "Report", text: "Done.", at: now))
         #expect(await LaterStore(fileURL: url).save(book, revision: 1))
         let read = await LaterStore(fileURL: url).load()
         #expect(read.book == book && !read.lost)
@@ -285,6 +367,43 @@ private func book(_ when: LaterWhen, created: Date = now) -> (book: LaterBook, i
                       ("my order is ready", "Your order is ready."), ("all tests pass", "All tests have passed."), ("I get a reply from Anna", "You got a reply from Anna."),
                       ("eksport on valmis", "Eksport on valmis."), ("Anna vastab", "Anna vastas.")])
     func whatHappenedIsSaidAsAFact(condition: String, fact: String) { #expect(copy().fact(condition) == fact) }
+
+    /// The user who is away gets the answer. What is kept says only that it was done, or why it wasn't.
+    @Test func anAnswerIsToldButNotKept() {
+        let answer = Outcome.done("Three things today: Oncology at 9:00.")
+        #expect(copy().ended(answer) == "Three things today: Oncology at 9:00.")
+        #expect(copy().kept(answer) == "Done." && copy(estonian: true).kept(answer) == "Tehtud.")
+        #expect(copy().kept(.failed("Couldn't find Numbers.")) == "Couldn't find Numbers.")
+        #expect(copy().kept(.stopped("")) == "Stopped." && copy().kept(nil) == "Ended.")
+        #expect(!copy().kept(.failed("The card 4111 1111 1111 1111 was refused.")).contains("4111 1111 1111 1111"))
+        #expect(copy().kept(.failed(String(repeating: "x", count: 900))).count == 241)
+    }
+
+    @Test func aDownloadsNameIsOnlyInWhatIsShown() {
+        for (estonian, condition) in [(false, "the download finishes"), (true, "allalaadimine lõppeb")] {
+            let watch = Watch(condition: condition, place: .downloads, estonian: estonian, startedAt: now, until: now + 7200)
+            for already in [false, true] {
+                let copy = copy(estonian: estonian), end = WatchEnd.happened(already: already)
+                #expect(copy.watchEnded(watch, end, file: "Offer Jane Doe.pdf", now: now).contains("Offer Jane Doe.pdf"))
+                #expect(copy.watchEnded(watch, end, now: now).hasSuffix(estonian ? "Allalaadimine lõppes." : "The download has finished."))
+            }
+        }
+    }
+
+    /// Nobody looked at the end, so it isn't said that nothing happened.
+    @Test func whatWasNotSeenIsNotDenied() {
+        let watch = Watch(condition: "the export finishes", place: .window(app: "Final Cut Pro", bundleID: nil, pid: 1, windowID: 1), startedAt: now, until: now + 7200)
+        #expect(copy().watchEnded(watch, .expired, now: now) == "Stopped watching Final Cut Pro after 2 hours. It hasn't happened: the export finishes.")
+        #expect(copy().watchEnded(watch, .unseen, now: now)
+            == "Stopped watching Final Cut Pro after 2 hours. Superdive couldn't look at the end, so it may have happened: the export finishes.")
+        #expect(!copy(estonian: true).watchEnded(watch, .unseen, now: now).contains("Seda ei juhtunud"))
+        #expect(copy().watchEnded(watch, .appSensitive, now: now) == "Stopped watching Final Cut Pro: it is on the list of sensitive apps now.")
+    }
+
+    @Test func aCardWithoutAStepIsToldWithoutOne() {
+        #expect(copy().needsOK("Click Send") == "Waits for your OK: Click Send")
+        #expect(copy().needsOK(nil) == "Waits for your OK." && copy(estonian: true).needsOK(nil) == "Ootab sinu luba.")
+    }
 }
 
 /// A schedule's risky step never goes ahead on a countdown nobody may be watching, whatever Settings say.

@@ -61,6 +61,8 @@ private final class FakeHost: SpokenRouterHost {
     /// The card on screen, when voice can answer it.
     var spokenReview: SpokenReview? { didSet { reviewWaiting = spokenReview != nil } }
     var speakersUnprotected = false
+    /// A schedule counts down.
+    var scheduleStarts = false
     /// When Superdive last stopped talking.
     var spokeUntil: ContinuousClock.Instant?
     var answers: [String] = []
@@ -80,6 +82,10 @@ private final class FakeHost: SpokenRouterHost {
         spokenReview = nil
     }
     func stopCountdown() { calls.append("stopCountdown") }
+    func skipSchedule() {
+        calls.append("skipSchedule")
+        scheduleStarts = false
+    }
 
     func stopTask() { calls.append("stopTask") }
     func pauseTask() { calls.append("pauseTask") }
@@ -263,6 +269,69 @@ private func until(_ condition: () async -> Bool) async {
         #expect(host.calls.contains("prepare open safari and go to apple.com"))
         await say("open safari and go to apple.com")
         #expect(host.runs == [.newTask("open safari and go to apple.com")])
+    }
+
+    // MARK: A schedule that counts down
+
+    /// No task runs yet, so there is nothing to stop but the schedule: at once, in every mode, with a Jev key and without.
+    @Test func stopAndNoSkipAScheduleThatCountsDown() async {
+        let words = ["Stop.", "Cancel", "Wait", "No.", "Not now.", "Skip", "Superdive, stop", "peata", "tühista", "oota", "ei", "mitte praegu", "jäta vahele"]
+        for mode in [VoiceMode.openMic, .wakePhrase, .pushToTalk] {
+            for word in words {
+                host.scheduleStarts = true
+                host.calls = []
+                await say(word, mode: mode)
+                #expect(host.calls.contains("skipSchedule") && host.calls.contains("addressed"), "\(word) in \(mode)")
+            }
+        }
+        #expect(host.runs.isEmpty)
+        #expect(await jev.asked.isEmpty, "nobody has to say whom it was meant for")
+        host.calls = []
+        for word in ["Stop.", "Cancel"] { await say(word) }
+        #expect(!host.calls.contains("skipSchedule"), "nothing counts down any more")
+    }
+
+    /// Everything else goes where it always goes, and the schedule waits for it by itself.
+    @Test func otherWordsDuringACountdownAreNoAnswer() async {
+        host.scheduleStarts = true
+        await say("Open Notes.")
+        #expect(host.runs == [.newTask("Open Notes.")])
+        host.taskDone()
+        for sentence in ["What time is dinner?", "stop the car", "no, the other one", "wait for me outside", "ei, teine"] { await say(sentence) }
+        #expect(!host.calls.contains("skipSchedule") && host.runs.count == 1)
+        // With a task running, "stop" is for the task.
+        host.taskRunning = true
+        host.noTask = false
+        await say("Stop.")
+        #expect(host.calls.contains("stopTask") && !host.calls.contains("skipSchedule"))
+    }
+
+    /// A film on the speakers says "no" all the time. "Stop" counts whoever says it, as it does for a task.
+    @Test func aNoThatMayBeTheSpeakersIsNotTaken() async {
+        host.scheduleStarts = true
+        host.speakersMayEcho = true
+        await say("No.")
+        #expect(!host.calls.contains("skipSchedule") && host.calls.contains("notice \(VoiceRouting.speakersNotice)"))
+        await say("Superdive, no")
+        #expect(host.calls.contains("skipSchedule"))
+        for (word, explicit, mode) in [("Stop.", false, VoiceMode.openMic), ("No.", true, .openMic), ("No.", false, .pushToTalk)] {
+            host.scheduleStarts = true
+            host.calls = []
+            await say(word, explicit: explicit, mode: mode)
+            #expect(host.calls.contains("skipSchedule"), "\(word) \(mode)")
+        }
+    }
+
+    /// "Open Notes." is still with Jev when "stop" comes: neither runs.
+    @Test func stopDuringACountdownDropsWhatIsStillChecked() async {
+        await jev.hold()
+        host.scheduleStarts = true
+        router.heard("Open Notes.", explicit: false, mode: .openMic)
+        router.heard("Stop.", explicit: false, mode: .openMic)
+        await jev.release()
+        await router.settled()
+        try? await Task.sleep(for: .milliseconds(20))
+        #expect(host.calls.contains("skipSchedule") && host.runs.isEmpty)
     }
 
     // MARK: "Resume" to a paused task

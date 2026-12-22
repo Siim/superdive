@@ -76,6 +76,10 @@ protocol SpokenRouterHost: AnyObject {
     /// (`VoiceRouting.ActiveRepeat`).
     func nudgeTask(origin: RequestOrigin)
     func runSpoken(_ run: SpokenRun, origin: RequestOrigin)
+    /// A schedule counts down to its start, or is just being started: there is no task to stop yet.
+    var scheduleStarts: Bool { get }
+    /// Skips that schedule, and says so.
+    func skipSchedule()
     /// The answer to the review card with the Guard's `request` number; nothing for one that no longer waits.
     func answerReview(_ approved: Bool, request: Int)
     /// The waiting card doesn't go ahead by itself any more: its countdown ends, and it waits for an answer.
@@ -99,6 +103,8 @@ extension SpokenRouterHost {
     var lastAnswer: VoiceRouting.ShownAnswer? { nil }
     var spokenReview: SpokenReview? { nil }
     var speakersUnprotected: Bool { speakersMayEcho }
+    var scheduleStarts: Bool { false }
+    func skipSchedule() {}
     func superdiveSpoke(since began: ContinuousClock.Instant) -> Bool { false }
     func answerReview(_ approved: Bool, request: Int) {}
     func stopCountdown() {}
@@ -113,6 +119,7 @@ extension SpokenRouterHost {
 ///   sentences keep their order; a sentence sent with Talk again runs without the check, but still after the sentences
 ///   being checked before it. So is a bare "resume" or "go ahead" to a paused task (`checkResume`), unless it names
 ///   Superdive.
+/// - While a schedule counts down, "stop", "wait" and "no" skip it at once, in every mode (`skipsSchedule`).
 /// - Without a Jev key there is nobody to ask: the open mic takes what starts with the name, stop, wait and resume during
 ///   a task, and what directly follows an answer or question it showed (`takeUnjudged`). The HUD says why, once.
 /// - A sentence that runs becomes a new task, a correction (paused or not), or the last task carried on
@@ -166,6 +173,7 @@ final class SpokenRouter {
         // Committed right after Stop: said before it (Ears dropped what was still in flight; this was on its way).
         if spoken.saidBeforeStop(committedAt: now()) { return host.dropUnusedPlanAhead() }
         if answersReview(sentence, explicit: explicit, mode: mode, said: said) { return }
+        if skipsSchedule(sentence, explicit: explicit, mode: mode) { return }
         let origin = VoiceRouting.origin(for: mode)
         if mode == .openMic, WakePhrase.isNameAlone(sentence), let words = takeIgnored(), !host.speakersMayEcho {
             host.dropUnusedPlanAhead()
@@ -238,6 +246,21 @@ final class SpokenRouter {
         host?.heardAddressed()
         lastCommand = now()
         host?.resumeTask()
+    }
+
+    /// "Stop", "wait" or "no" while a schedule is about to start and no task runs: it is skipped, as "stop" ends a task, at
+    /// once and without the name or Jev. "No" and "skip" that may be the speakers' go on to the notice that says so.
+    private func skipsSchedule(_ sentence: String, explicit: Bool, mode: VoiceMode) -> Bool {
+        guard let host, !host.taskRunning, host.scheduleStarts, spoken.draft.isEmpty, LaterCenter.answer(sentence) == false else { return false }
+        let named = WakePhrase.request(in: sentence)
+        let stops = SpokenControl.parse(named ?? sentence) != nil
+        if host.speakersMayEcho, !stops, named == nil, !explicit, mode != .pushToTalk { return false }
+        // A sentence said just before it and still being checked doesn't run either, as without a schedule.
+        if stops, spoken.checking { cancelChecks() }
+        wordsLost()
+        host.heardAddressed()
+        host.skipSchedule()
+        return true
     }
 
     /// Reads a sentence as the answer to the review card that waits, before anything else is made of it. False when it is
