@@ -104,7 +104,9 @@ Simple commands skip the Brain and finish in about one Jev round trip:
 | "click Compose", "double-click the file", "right-click the photo" | Finds the control on screen and clicks it |
 | "type: see you at five" | Types exactly those words into the focused field |
 | "press command N", "hit return" | Presses the keys |
-| "scroll down", "scroll to the top" | Scrolls the front window |
+| "scroll down", "scroll to the top", "scroll down half a page", "scroll up two pages", "keri pool lehte alla" | Scrolls the front window. A page keeps the last lines in view. For 15 seconds after a scroll, "again", "a bit more" and "back a bit" ("veel", "natuke tagasi") go on from there |
+| "louder", "volume 30 percent", "mute the sound", "pause the music", "next song" | Changes the sound (see [Sound and music](#sound-and-music)) |
+| "Safari left, Notes right", "make it full size", "put them back" | Arranges windows (see [Arranging windows](#arranging-windows)) |
 | "where is Export?", "show me the Wi-Fi menu" | Circles it on screen with a label, without clicking |
 | "remember my work email is …", "forget my work email", "clear memory" | Saves, removes or resets facts in local memory (opt-in in Settings › Memory) |
 | "make the text bigger", "make the text yellow on black", "subtiitrid suuremaks", "taasta subtiitrid" | Adjusts floating subtitle and reply text size or colours (English or Estonian) |
@@ -159,6 +161,36 @@ Superdive reads and adds to the calendar and reminders on your Mac directly. No 
 The first time you ask, macOS asks whether Superdive may use your calendar, and separately your reminders. It asks for full access because Superdive reads back what it added. With **Add Only Access** it can still add events, but says "Saved" instead of "Added", since it can't look, and can't say what they overlap or choose a calendar. If you refuse, Superdive tells you where to change it, and tasks the Brain plans use the Calendar and Reminders apps on screen instead.
 
 To turn it off, switch Superdive off in System Settings › Privacy & Security › **Calendars** and **Reminders**.
+
+### Sound and music
+
+macOS does these itself, so they take no clicks, no screen and no Brain. Say them in English or Estonian:
+
+| Say or type | What happens |
+| "volume 30 percent", "half volume", "heli 30 protsenti" | Sets the volume |
+| "louder", "a bit quieter", "volume up 10 percent", "valjemaks", "natuke vaiksemaks" | Changes it by 10 points, by 5 with "a bit", by 25 with "much", or by as much as you say |
+| "mute the sound", "unmute the sound", "vaigista heli", "lülita heli sisse" | Turns the Mac's sound off and on |
+| "pause the music", "play the music", "pane muusika pausile" | Pauses or starts whatever plays: Music, Spotify, a video |
+| "next song", "previous song", "järgmine lugu", "eelmine lugu" | Skips forward or back |
+
+Superdive reads the volume back and says where it ended up. Many displays and docks have no volume the Mac can change; then it says so, and you use the buttons on the display. Say "the sound" or "the music": "mute" on its own is not about the Mac's sound, and "stop", "wait" and "keep going" are for the task.
+
+There is no quick command for the screen's brightness or for dark mode. Ask for them and the Brain tries it in System Settings, like any other task.
+
+### Arranging windows
+
+| Say or type | What happens |
+| "Safari left, Notes right", "Safari ja Notes kõrvuti", "Safari vasakule, Notes paremale" | Puts them side by side. Three apps with a "middle" get a third each |
+| "move this to the right half", "put it in the top left corner", "pane see paremasse serva" | Moves the window in front to a half, a third, two thirds or a quarter of the screen |
+| "make it full size", "tee see täissuuruseks" | Fills the screen, with the menu bar and the Dock still there (not macOS full screen) |
+| "centre it", "pane see aken keskele" | Puts it in the middle, as big as it is |
+| "move this to the other screen", "liiguta see teisele ekraanile" | Moves it to your next display |
+| "swap these", "swap Safari and Notes", "vaheta need" | The two windows in front, or the two apps you name, change places |
+| "put them back", "put the windows back", "pane aknad tagasi" | Undoes the last arranging |
+
+An app you name that isn't running is opened first. Your pointer doesn't move. When an app doesn't let its window get that small, or won't be moved, Superdive says so. A window in macOS full screen stays where it is. "Move this to the left" alone may be about a picture on the page, so for the window say "this window", or "the left half". "Put them back" means the windows only right after you arranged them; "put the windows back" always does. Superdive forgets the old places when it quits.
+
+Both kinds of command also work while a task is running: the task goes on undisturbed, and doesn't take them as a correction. The window the task works in stays where it is until the task is done.
 
 ### Teach mode
 

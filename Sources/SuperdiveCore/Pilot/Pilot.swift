@@ -234,6 +234,8 @@ public actor Pilot {
     private var branchSaid: String?
     /// Feedback from a `restyle` step (applied summary or WCAG contrast rejection).
     private var restyleReply: (message: String, rejected: Bool)?
+    /// The last thing done, when it was a scroll, and when: "again" repeats it (`scrollAgain`).
+    private var lastScroll: (command: Command, at: ContinuousClock.Instant)?
     /// What a `mac` step came to, for the reply and the Brain's next turn.
     private var macOutcome: MacOutcome?
     /// Who asked for the running task (`neverAsks`).
@@ -2068,12 +2070,20 @@ public actor Pilot {
         await ports.recipes?.removeAll()
     }
 
+    /// The scroll "again", "a bit more" or "back a bit" asks for: only just after one, with nothing done in between.
+    public func scrollAgain(_ request: String) -> Command? {
+        guard let lastScroll, lastScroll.at.duration(to: now()) < ScrollAmount.againWindow else { return nil }
+        return ScrollAmount.again(Grammar.normalize(request), after: lastScroll.command)
+    }
+
     private func plan(_ request: String, isCorrection: Bool, isContinuation: Bool, preset: Plan?) async -> Outcome {
         do {
             emit(.state(.routing))
             let apps = await ports.apps.appNames()
             let (task, deep) = Self.deepRequest(request)
             let normalized = Grammar.normalize(request)
+            let scrolledBefore = scrollAgain(request)
+            lastScroll = nil
             taskInstalledApps = Self.prioritizedInstalledApps(for: task, from: apps)
             isRepeatedRequest = isCorrection || detectRepeatedRequest(task)
             if settings.backgroundMode, let stage = ports.stage {
@@ -2095,7 +2105,7 @@ public actor Pilot {
                 emit(.note("Fast path"))
                 first = TurnFeed.finished(preset, emit: emitter)
                 userDirected = true
-            } else if !isContinuation, let command = Grammar.parse(request, apps: apps) {
+            } else if !isContinuation, let command = Grammar.parse(request, apps: apps) ?? scrolledBefore {
                 recipeRun = nil
                 if await adoptSingleStepSpeculation(for: request, step: command.step) {
                     return .done(nil)
@@ -3993,7 +4003,7 @@ public actor Pilot {
             let mark = checkMark
             let front = await accessibility.frontmostApp()
             // A risky step, or a sensitive app's window or focus where it lands, needs an OK first (`fireUnaimed`).
-            if let problem = try await fireUnaimed(.scroll(step.direction ?? .down, at: nil), step: step, mark: mark,
+            if let problem = try await fireUnaimed(.scroll(step.direction ?? .down, at: nil, pages: step.scrollPages), step: step, mark: mark,
                                                    app: front, focusMatters: false, preferPointer: step.target == nil,
                                                    userDirected: userDirected, explicitOnly: explicitOnly) {
                 return problem
@@ -5411,7 +5421,7 @@ public actor Pilot {
             }
             emit(.target(located.element?.frame ?? located.box, label: located.element?.label ?? target))
             do {
-                try await fire(.scroll(direction, at: located.point), pauseMark: located.pauseMark)
+                try await fire(.scroll(direction, at: located.point, pages: step.scrollPages), pauseMark: located.pauseMark)
             } catch is Interrupted {
                 continue
             }
@@ -7603,6 +7613,12 @@ public actor Pilot {
         }
         // Once any post-commit action fires, a later `open_app` in the task runs normally.
         speculativelyOpened.removeAll()
+        // What "again" and "back a bit" are about, until something else is done.
+        switch action {
+        case .scroll(let direction, _, let pages): lastScroll = (.scroll(direction, pages: pages), finished)
+        case .move: break
+        default: lastScroll = nil
+        }
         // Select-all makes the next delete delete everything selected; anything else but a scroll/move ends that.
         switch action {
         case .keys(let chord): selectedAll = SafetyRules.isSelectAll(chord)
@@ -7656,7 +7672,7 @@ public actor Pilot {
                 return (window.center, .type)
             }
             return nil
-        case .scroll(_, let point):
+        case .scroll(_, let point, _):
             return point.map { ($0, .move) }
         case .drag(let points):
             return points.first.map { ($0, .press) }
@@ -7680,7 +7696,7 @@ public actor Pilot {
         while true {
             // Aimed as it fires: after a pause or the OK, where the pointer is now.
             let next = await aimed(action, preferPointer: preferPointer)
-            if case .scroll(let direction, let point) = next {
+            if case .scroll(let direction, let point, _) = next {
                 let owners = await scrollOwners(direction, at: point)
                 if SafetyRules.isSystemPrompt([app?.bundleID] + owners) {
                     throw SuperdiveError.refused(SafetyRules.promptMessage)
@@ -7731,8 +7747,8 @@ public actor Pilot {
 
     /// `action` with a scroll that has no point aimed (`scrollPoint`).
     private func aimed(_ action: Action, preferPointer: Bool) async -> Action {
-        guard case .scroll(let direction, nil) = action else { return action }
-        return .scroll(direction, at: await scrollPoint(preferPointer: preferPointer))
+        guard case .scroll(let direction, nil, let pages) = action else { return action }
+        return .scroll(direction, at: await scrollPoint(preferPointer: preferPointer), pages: pages)
     }
 
     /// Where a scroll without a target goes: into the front app's focused window, never wherever the pointer was left

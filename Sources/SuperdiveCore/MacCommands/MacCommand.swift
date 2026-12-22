@@ -65,6 +65,28 @@ public enum MacCommand: Sendable, Equatable {
     }
 }
 
+extension MacCommand {
+    /// The command `request` is when it can be done at once beside the task under way, without becoming a correction of
+    /// it: the user's own words for exactly one thing macOS does, which needs no OK first. `apps`: the installed apps.
+    /// `taskInFront`: the task clicks and types in the app in front, so nothing else may come there.
+    public static func besideTask(_ request: String, apps: [String], taskInFront: Bool) -> MacCommand? {
+        guard case .mac(let command)? = Grammar.parse(request, apps: apps), !(taskInFront && command.takesTheFront),
+              ScopeGuard.checkMac(command, scope: ScopeGuard.scope(for: request), userDirected: true) == nil else { return nil }
+        return command
+    }
+
+    /// Whether it brings an app to the front, as a page does its browser. (Windows are arranged without that beside a task.)
+    var takesTheFront: Bool {
+        if case .web = self { return true }
+        return false
+    }
+
+    /// Read without the installed apps' names, for hearing that a spoken command is complete: "louder", "swap these".
+    static func isWhole(_ request: String) -> Bool {
+        SoundCommand.phrase(request) != nil || WindowCommand.phrase(request, apps: []) != nil
+    }
+}
+
 /// What a `mac` step came to.
 public struct MacOutcome: Sendable, Equatable {
     /// For the user, when nothing after it says more ("Added “Dentist” to Calendar, tomorrow at 10:00.").

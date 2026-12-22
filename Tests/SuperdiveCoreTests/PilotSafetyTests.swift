@@ -961,7 +961,7 @@ private let finder = AppInfo(name: "Finder", bundleID: "com.apple.finder", pid: 
         rig.ax.windowFrame.set(CGRect(x: 100, y: 100, width: 800, height: 600))
         rig.ax.pointer.set(CGPoint(x: 700, y: 400))
         #expect(await rig.run(request) == .done(nil))
-        guard case .scroll(.down, let point?)? = rig.hands.actions.get().first, rig.hands.actions.get().count == 1 else {
+        guard case .scroll(.down, let point?, _)? = rig.hands.actions.get().first, rig.hands.actions.get().count == 1 else {
             Issue.record("not one scroll with a point: \(rig.hands.actions.get())")
             return
         }

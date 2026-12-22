@@ -77,6 +77,9 @@ public final class InstalledApps: AppCatalog, Sendable {
         currentSnapshot().cache.names
     }
 
+    /// The names as last read, without waiting for a scan, for the main thread. Empty before the first one.
+    public var namesSoFar: [String] { cache.withLock { $0.snapshot?.names ?? [] } }
+
     /// Fuzzy-matches `query` against the cached catalog's pre-normalized search index without re-normalizing catalog entries.
     public func matchApp(_ query: String) -> String? {
         currentSnapshot().cache.searchIndex.match(query)

@@ -104,7 +104,8 @@ public enum BrainPrompt {
     keys of its own: add a key step for Return, or end the text with the character the app needs ("12*7=" in \
     Calculator).
     - key: keys = one chord, e.g. "cmd+n", "cmd+shift+t", "return", "escape", "tab", "down".
-    - scroll: direction = up, down, top or bottom. target = the area to scroll in, or null for the front window.
+    - scroll: direction = up, down, top or bottom. target = the area to scroll in, or null for the front window. \
+    text = how many pages to go up or down ("0.5", "2"), or null for a short scroll.
     - wait: doneWhen = the visible condition to wait for, e.g. "the page shows search results".
     - point: target = the thing to show; text = a short label shown next to the pointer. point never clicks.
     - drag: press at the first point of path, move through the rest with the button held, release at the last. \

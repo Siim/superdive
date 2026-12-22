@@ -1413,7 +1413,7 @@ final class HUDModel {
             return
         }
         if Self.isRunningUnpaused(pilotState) || (session.hasTask && !isTaskActive) {
-            session.pause()
+            session.pauseToCorrect()
         }
         session.startListening()
     }
@@ -1482,7 +1482,7 @@ final class HUDModel {
         }
         let runningUnpaused = Self.isRunningUnpaused(pilotState)
         let liveSteer = keepsFocusWithoutPausing && (runningUnpaused || (session.hasTask && !isTaskActive))
-        if runningUnpaused, !keepsFocusWithoutPausing { session.pause() }
+        if runningUnpaused, !keepsFocusWithoutPausing { session.pauseToCorrect() }
         if !isTaskActive, !dismissed { dismiss() }
         if !sessionOpen { sessionOpen = true }
         // The idle bar's keyboard goes straight here: the Jev connection opens now, as for the shortcut.

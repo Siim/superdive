@@ -6,7 +6,8 @@ public enum Command: Sendable, Equatable {
     case click(target: String, kind: StepKind)
     case type(String)
     case keys(KeyChord)
-    case scroll(ScrollDirection)
+    /// `pages`: how far; nil is the usual bit.
+    case scroll(ScrollDirection, pages: Double? = nil)
     case point(String)
     case clearDrawings
     case restyle(TextStyleChange)
@@ -32,7 +33,7 @@ public enum Command: Sendable, Equatable {
         case .click(let target, let kind): Step(kind: kind, target: target)
         case .type(let text): Step(kind: .type, text: text)
         case .keys(let chord): Step(kind: .key, keys: chord.description)
-        case .scroll(let direction): Step(kind: .scroll, direction: direction)
+        case .scroll(let direction, let pages): Step(kind: .scroll, text: pages.map(ScrollAmount.text), direction: direction)
         case .point(let target): Step(kind: .point, target: target, text: target)
         case .clearDrawings: Step(kind: .clearDrawings)
         case .restyle(let change): Step(kind: .restyle, text: change.canonicalSpec)
@@ -275,7 +276,7 @@ public enum Grammar {
             return nil
 
         case "scroll", "jump", "keri", "skrolli", "top", "bottom", "the":
-            return scrollDirection(text).map(Command.scroll)
+            return scrollDirection(text).map { .scroll($0) } ?? ScrollAmount.phrase(text)
 
         case "clear", "remove", "hide", "erase", "dismiss":
             return clearDrawingsPhrases.contains(text) ? .clearDrawings : nil
@@ -414,12 +415,13 @@ public enum Grammar {
     public static func isFastCommand(_ request: String) -> Bool {
         let originalSub = trimWhitespaceAndNewlines(request)
         guard !originalSub.isEmpty, typedTextSlice(originalSub) == nil else { return false }
+        if MacCommand.isWhole(request) { return true }
         let text = normalizeSlice(originalSub)
         guard !text.isEmpty, !isCompound(text), memoryCommand(original: originalSub, normalized: text) == nil else {
             return false
         }
         if commonShortcutTable[text] != nil { return true }
-        if scrollDirection(text) != nil && text != "scroll" { return true }
+        if (scrollDirection(text) != nil && text != "scroll") || ScrollAmount.phrase(text) != nil { return true }
         if clearDrawingsPhrases.contains(text) { return true }
         let textSub = text[...]
         if let spaceIdx = firstSpaceIndex(in: textSub) {

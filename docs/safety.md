@@ -18,7 +18,7 @@ Superdive will:
 
 Superdive won't:
 
-- Act until screen recording ("Screen & System Audio Recording" in System Settings), Accessibility ("Device Control and Data Access" on macOS 27) and Input Monitoring are allowed and a Jev key is set. Input Monitoring is required so that your own input can always pause it; on current macOS it comes with Accessibility. Only what macOS does by itself needs none of these, such as opening a website or a folder you name: nothing is looked at or clicked for it.
+- Act until screen recording ("Screen & System Audio Recording" in System Settings), Accessibility ("Device Control and Data Access" on macOS 27) and Input Monitoring are allowed and a Jev key is set. Input Monitoring is required so that your own input can always pause it; on current macOS it comes with Accessibility. Only what macOS does by itself needs none of these, such as opening a website or a folder you name: nothing is looked at or clicked for it. A command macOS carries out itself needs less: the volume needs none of these, and the music keys and arranging windows need only Accessibility.
 - Send, delete, pay, buy, post, publish, share or submit without your review, unless you chose **Never ask (fully automatic)**. See [Review rules](#review-rules).
 - Click, scroll, type or press keys in a sensitive app without your explicit OK for each action, unless you chose **Never ask (fully automatic)**. See [Sensitive apps](#sensitive-apps) for the steps that don't ask.
 - Type into a password field, or read what is in one. It also pauses whenever a password field has the keyboard (macOS secure input), so it never acts while Escape can't reach it.
@@ -26,7 +26,7 @@ Superdive won't:
 - Act while one of its own windows (Setup, Settings or the HUD) is in front. Its keys and clicks would land there, so the task fails or stays paused instead.
 - Change or delete an event or a reminder, or invite anyone, through its own calendar access: that access has only reading and adding. Asked to, it does it in the app on screen, under the rules below.
 - Resume by itself after you took over, unless you turn on "Go on by itself after I let go of the mouse" (Settings › Staying in control, off by default).
-- Pinch, zoom or hold keys down. It clicks (left, right, double), types, presses key combinations, scrolls, drags and opens apps.
+- Pinch, zoom or hold keys down. It clicks (left, right, double), types, presses key combinations, scrolls, drags and opens apps, changes the Mac's volume, presses the play, next and previous keys, and moves and resizes windows.
 - Act in the background unless you turn on background mode (Settings › Background mode, off by default), or act on a remote Mac. It watches one display: the one under the front window.
 
 Two rules are instructions to the Brain, not checks in code, so a model can get them wrong:
@@ -102,6 +102,12 @@ Helpers inside these apps count too: anything under `com.apple.Passwords.`, for 
 - After Resume or an answered review, the one continuous trip of the pointer back to your work doesn't pause the task. Once the pointer has rested, the next move does.
 - In teach mode, during your turn, your clicks and keys are yours and don't pause anything. Anything Superdive decided before your input is thrown away and it looks at the screen again.
 - Pausing stops screen capture. The task goes on only when you press Resume, or, with "Go on by itself after I let go of the mouse" turned on, when its countdown ends after you let go.
+
+## Sound, music and windows
+
+The volume, the music keys and arranging windows run without a review: nothing is sent or deleted, and saying the opposite undoes them. Superdive changes the volume of the output in use, and checks what it came to. It presses the play key only when that does what you asked, so "pause the music" in a quiet room doesn't start any. Those key presses carry Superdive's own mark, like all its input, so they never count as you taking over.
+
+Windows are moved through Accessibility, without the pointer. Superdive reads each window back and says when it isn't where you asked. It never moves a window that is in macOS full screen. While a task runs, a command of this kind leaves the app the task works in alone, and brings nothing in front of it.
 
 ## Limits
 

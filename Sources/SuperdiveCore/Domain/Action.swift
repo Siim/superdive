@@ -14,7 +14,8 @@ public enum Action: Sendable, Equatable {
     /// Clicks into a field first when `into` is set, then types.
     case type(String, into: CGPoint?)
     case keys(KeyChord)
-    case scroll(ScrollDirection, at: CGPoint?)
+    /// `pages`: how far up or down (`ScrollAmount`); nil is the usual bit.
+    case scroll(ScrollDirection, at: CGPoint?, pages: Double? = nil)
     case openApp(String)
     /// The left button goes down at the first point, moves through the rest held, and comes up at the last.
     case drag([CGPoint])
