@@ -2185,7 +2185,7 @@ public actor Pilot {
                 await discardSpeculation()
                 notePath(.recipe)
                 recipeRun?.replayed = true
-                emit(.note("Reusing the steps that worked last time"))
+                emit(.note(Recipe.reusedNote))
                 first = TurnFeed.finished(recipe, emit: emitter)
                 userDirected = false
             } else if !deep, !isCorrection, agentScope == nil, !Grammar.isCompound(normalized),

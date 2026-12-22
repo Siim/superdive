@@ -100,6 +100,8 @@ enum HUDCopy {
     static let requestPlaceholder = "What should Superdive do?"
     static let yourTurn = "Your turn"
     static let planUpdated = "Plan updated"
+    /// A task asked before runs its saved steps, without waiting for the Brain.
+    static let reusingSteps = "Reusing last time's steps"
     /// The open session panel's idle line and the orb's name.
     static let controlComputer = "Control computer"
     /// The hover X's tooltip: the X is the only way to minimize the panel.

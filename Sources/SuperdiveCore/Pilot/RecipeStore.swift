@@ -23,6 +23,8 @@ public struct Recipe: Codable, Sendable, Equatable {
         self.usedAt = usedAt ?? savedAt
     }
 
+    /// The Pilot's note when it runs a recipe. The HUD says so, quietly.
+    public static let reusedNote = "Reusing the steps that worked last time"
     /// Most steps a recipe keeps; a longer task is the Brain's to plan.
     public static let maxSteps = 24
     /// Wildcard app key used for `open_app`-first recipes that apply regardless of which app was frontmost.

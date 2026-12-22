@@ -314,7 +314,7 @@ The HUD is a small panel at the top of the screen. Drag it where you like. It mo
 |---|---|
 | Listening… | The microphone is on. Your words show as you speak. |
 | Planning | "Planning your request…": the request is being read or the Brain is planning. |
-| Acting | The step under way, with "2 of 5" for longer plans. The chevron shows the whole plan. "Plan updated" means the Brain planned again. |
+| Acting | The step under way, with "2 of 5" for longer plans. The chevron shows the whole plan. "Plan updated" means the Brain planned again. "Reusing last time's steps" means it does a [task you asked before](#repeated-tasks) with its saved steps. |
 | Waiting | "Waiting for Safari to load…": the screen is still loading. |
 | Needs you | A [review card](#review-cards). |
 | Paused | What paused it, such as "Paused: you clicked in Mail", or "You're in control." See [going on after a pause](#going-on-after-a-pause). |

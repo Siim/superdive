@@ -522,6 +522,11 @@ struct StripLine: View {
                                 .font(.system(size: 11, weight: .semibold))
                                 .foregroundStyle(HUDColor.accent)
                                 .fixedSize()
+                        } else if model.saysReusedSteps {
+                            Text(HUDCopy.reusingSteps)
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(HUDColor.muted)
+                                .fixedSize()
                         } else if let progress = model.progressText {
                             Text(progress).font(.system(size: 13, weight: .semibold)).foregroundStyle(HUDColor.foreground)
                                 .fixedSize()
@@ -696,6 +701,12 @@ struct PlanCard: View {
                         model.showBackgroundApp()
                     }
                 }
+            }
+            if model.reusesSteps {
+                Text(HUDCopy.reusingSteps)
+                    .font(.system(size: 12))
+                    .foregroundStyle(HUDColor.muted)
+                    .lineLimit(1)
             }
             if model.planExpanded, let plan = model.plan, !plan.steps.isEmpty {
                 PlanList(plan: plan, current: model.currentIndex, finished: model.finished)
