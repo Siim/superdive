@@ -1837,6 +1837,14 @@ final class LiveSessionController: SessionController {
         } else {
             engine = currentEngine(jevKey: jevKey, groqKey: groqKey)
         }
+        // Ollama is a server the user starts. Without it the task would begin and stop at its first check, so it is asked
+        // first. What acts without a look (`eyeFree`) needs no answer.
+        let local = engine.config.service.localVision
+        if !eyeFree, local.backend == .ollama,
+           let problem = await engine.services.ollamaVisionEngine.problem(with: local.ollamaModel), !Task.isCancelled {
+            fail(problem, setup: false, fresh: !continuing)
+            return nil
+        }
         let setup = Self.makePilotSetup(service: engine.config.service, pilot: settings.pilot, app: settings.app)
         if let app = agent?.app { taskApp = NSRunningApplication(processIdentifier: app.pid) }
         let needsBringBack = !(staysPaused && taskApp != nil) && agent?.app == nil

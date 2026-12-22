@@ -530,7 +530,7 @@ The Reflexes are the fast checks that find controls and see whether each step wo
 
 The times are from `superdive benchmark` on an M3 Max. Yours will differ.
 
-- **If the engine isn't ready.** With Groq and no Groq key, or with Built-in Local (MLX) and no model yet, the checks go to Jev when you have a Jev key. With Ollama they don't: its server has to be running.
+- **If the engine isn't ready.** With Groq and no Groq key, or with Built-in Local (MLX) and no model yet, the checks go to Jev when you have a Jev key. With Ollama they don't: its server has to be running, and a task doesn't start until it is.
 - **The Brain still gets a screenshot** when it plans, whichever engine you choose (except Antigravity [without `agy`](#what-you-need)).
 
 Two more switches sit in the same section, both on by default:
@@ -602,6 +602,9 @@ The menu-bar mark shows a dot while the microphone is live or the screen is bein
 | "Download the local vision model first, or add a Jev key in Setup." | The engine is Built-in Local (MLX) and its model isn't downloaded. Download it in **Settings › Vision & Reflexes**, or switch the engine. |
 | "Add your Groq API key in Settings → Vision & Reflexes first." | Paste a Groq key there, or switch the engine. |
 | "Set an Ollama server URL and model in Settings → Vision & Reflexes." | Fill in **Server URL** and **Model** there. **Detect Local Models** lists what a running server has. |
+| "Ollama isn't answering at …" | Start Ollama, or switch the engine in **Settings › Vision & Reflexes**. |
+| "Ollama at … doesn't have the model …" | Run the `ollama pull` command it shows, in Terminal, or choose another model in **Settings › Vision & Reflexes**. |
+| "T3 Code control is off. …" | Turn on **Enable T3 Code control** in **Settings › T3 Code**. |
 | "Add your ElevenLabs key, or download an on-device speech model, in Setup to use voice." | Do either one in Setup. |
 | "ElevenLabs rejected your key. Replace it in Setup." | Paste a new key in Setup. |
 | `Start with "Superdive": without a Jev key I can't tell what's meant for me.` | Start with "Superdive", add a Jev key, or use push to talk. |
