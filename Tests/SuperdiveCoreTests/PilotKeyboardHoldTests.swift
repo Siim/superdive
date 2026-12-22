@@ -89,6 +89,12 @@ import Testing
         rig.eyes.app.set(Self.notes)
         rig.ax.elements.set([UIElement(id: 1, role: "AXButton", label: "New", frame: Self.goes, actions: ["AXPress"], ownerBundleID: owner)])
         rig.ax.windowOwnerAnswer.set { _ in window ?? owner }
+        rig.hands.onPerform.set { [ax = rig.ax, eyes = rig.eyes] action in
+            guard case .openApp(let name) = action else { return }
+            let app = AppInfo(name: name, bundleID: "com.apple.\(name)", pid: 78)
+            ax.front.set(app)
+            eyes.app.set(app)
+        }
         return rig
     }
 

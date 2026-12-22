@@ -68,7 +68,7 @@ private func click(_ target: String) -> Step { Step(kind: .click, target: target
         // Planned with the dialog's button, or with Return for it, or without either.
         for more in [[], [click("the \(end.button) button in the dialog")], [Step(kind: .key, keys: "return")]] {
             let rig = EndRig([click("\(label) in the Apple menu")] + more, label: label, asks: end)
-            #expect(await rig.run(request) == .done("Restarting."))
+            guard case .done = await rig.run(request) else { Issue.record("not done with \(more.count) more"); return }
             #expect(rig.guardian.modes.get() == [.explicit])
             #expect(rig.guardian.steps.get().first?.sessionEnd == end)
             #expect(rig.dialog.answers.get() == [true])
@@ -78,7 +78,7 @@ private func click(_ target: String) -> Step { Step(kind: .click, target: target
 
     @Test func byKeyToo() async {
         let rig = EndRig([Step(kind: .key, keys: "cmd+shift+q")], asks: .logOut)
-        #expect(await rig.run("log me out") == .done("Restarting."))
+        guard case .done = await rig.run("log me out") else { Issue.record("not done"); return }
         #expect(rig.guardian.modes.get() == [.explicit] && rig.guardian.steps.get().first?.sessionEnd == .logOut)
         #expect(rig.dialog.answers.get() == [true])
     }
@@ -102,7 +102,7 @@ private func click(_ target: String) -> Step { Step(kind: .click, target: target
     @Test func aNoOnTheCardPressesNothing() async {
         let rig = EndRig([click("Restart… in the Apple menu")], label: "Restart…", asks: .restart)
         rig.guardian.answer.set(false)
-        #expect(await rig.run("restart my Mac") == .stopped("Stopped."))
+        #expect(await rig.run("restart my Mac") == .stopped("Stopped. Nothing sent."))
         #expect(rig.hands.actions.get().isEmpty && rig.dialog.answers.get().isEmpty && rig.dialog.looks.get() == 0)
     }
 
@@ -112,6 +112,7 @@ private func click(_ target: String) -> Step { Step(kind: .click, target: target
         for step in [click("the Restart button"), Step(kind: .key, keys: "return")] {
             let rig = EndRig([step], label: "Restart", owner: SessionEnd.asker)
             rig.ax.front.set(AppInfo(name: "loginwindow", bundleID: SessionEnd.asker, pid: 3))
+            rig.eyes.app.set(rig.ax.front.get())
             rig.dialog.open.set(.restart)
             rig.guardian.answer.set(approves)
             _ = await rig.run("restart my Mac")

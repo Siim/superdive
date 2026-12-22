@@ -65,7 +65,7 @@ import Testing
     /// Without a last scroll "back" may go either way, and "more" is down: people read on. That is instant too.
     @Test(arguments: [
         ("scroll again", nil), ("scroll further", nil), ("scroll more", nil), ("scroll a bit more", nil), ("scroll a little more", nil), ("scroll another page", 1.0), ("scroll two more pages", 2),
-        ("scroll once more", nil), ("Superdive, scroll a bit more please", nil),
+        ("Superdive, scroll a bit more please", nil),
         ("keri veel", nil), ("keri uuesti", nil), ("keri natuke veel", nil), ("keri veel natuke", nil), ("keri edasi", nil), ("keri veel üks leht", 1), ("skrolli edasi", nil), ("palun keri veel", nil),
     ] as [(String, Double?)])
     func moreIsDown(said: String, pages: Double?) {

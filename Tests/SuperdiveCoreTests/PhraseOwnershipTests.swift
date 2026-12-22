@@ -80,7 +80,7 @@ import Testing
         ("tell me when the update is ready to install", .later), ("let me know when the failed build passes", .later), ("anna teada, kui uuendus on valmis paigaldamiseks", .later),
         ("remind me when the build is done to email Anna", .later), ("when the build is done, remind me to email Anna", .later), ("turn off Bluetooth at ten at night", .later),
         ("google cats and dogs", .web), ("search the web for tents in two sizes", .web), ("google what to do on Friday at seven in Tallinn", .web),
-        ("remember that I work on Fridays", .memory), ("click Save", .click), ("push the Save button", .click), ("push the button to continue", .click), ("click the Friday tab", .click), ("press next week", .click), ("click send tomorrow at nine", .later), ("vajuta saada poole tunni pärast", .later), ("type hello there", .type), ("press command S", .keys), ("next page", .keys),
+        ("remember that I work on Fridays", .memory), ("click Save", .click), ("push the Save button", .click), ("push the button to continue", .click), ("click the Friday tab", .click), ("press next week", .click), ("click send tomorrow at nine", .later), ("vajuta saada poole tunni pärast", .later), ("vajuta avalda kui üleslaadimine on valmis", .later), ("type hello there", .type), ("press command S", .keys), ("next page", .keys),
     ])
     func oneFamilyReadsIt(text: String, owner: Owner) {
         #expect(Self.readers(text) == [owner], "\(text)")
@@ -129,7 +129,7 @@ import Testing
         "pane lõuna Annaga reedel kell üks", "saada kiri Annale kutsega õhtusöögile reedel kell seitse", "print pages 5 to 10", "download Python 3.12", "prindi leheküljed 5 kuni 10", "laadi alla Python 3.12",
         "do my weekly report every other Friday at four", "tee nädala aruanne igal teisel reedel kell neli", "remind me to call mum by nine", "tuleta mulle meelde emale helistada paari päeva pärast",
         "search YouTube for lo-fi and pause the music", "otsi YouTube'ist lo-fi ja keera heli valjemaks", "search the web for reviews of this restaurant", "guugelda kuidas seda viga parandada",
-        "scroll back a bit", "keri natuke tagasi", "click publish next Friday at nine", "vajuta avalda järgmisel reedel kell üheksa", "vajuta avalda kui üleslaadimine on valmis", "put the brightness at 20", "tonight at four turn off the music", "täna õhtul kell kolm ava Mail",
+        "scroll back a bit", "keri natuke tagasi", "click publish next Friday at nine", "put the brightness at 20", "tonight at four turn off the music", "täna õhtul kell kolm ava Mail",
         "add a reminder to my to-do list", "lisa meeldetuletus ostude nimekirja osta piima",
     ])
     func theBrainKeepsItsOwn(text: String) {

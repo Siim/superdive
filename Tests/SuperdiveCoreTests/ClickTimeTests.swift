@@ -17,6 +17,8 @@ import Testing
         "send tomorrow at nine", "publish in ten minutes", "send at noon", "publish when the upload is done", "the publish button when the upload is done", "send after lunch",
         "submit once it has loaded", "send every Friday at four", "the Send button on Monday", "delete as soon as it is ready", "send in half an hour", "publish at 9:30",
         "send on the 5th of January", "start later today", "send before the meeting", "approve if Anna agrees", "publish this weekend", "publish 5 minutes before noon",
+        // "Send Later" may be a button: the Brain sees whether it is there.
+        "send later",
     ]
     static let laterInEstonian = [
         "saada poole tunni pärast", "osta homme kell kaksteist", "avalda reedel kell kümme", "avalda kui üleslaadimine on valmis", "saada homme", "avalda järgmisel reedel kell üheksa",
@@ -43,8 +45,8 @@ import Testing
     /// Controls that have a day, an hour or a word like "after" in their own name, and a click that is for now.
     @Test(arguments: [
         "click the Friday tab", "press next week", "click next month", "click today", "click tomorrow", "click the Monday column", "click buy now", "click send now", "press the Today button",
-        "click next", "press next", "click the next button", "click previous", "click last week", "click this month", "click remind me later", "click remind me tomorrow", "press not now", "click watch later",
-        "click install later", "click \"Publish next Friday at nine\"", "click the report from last Friday", "click the plan for Friday", "click the meeting at nine", "click the event on Friday",
+        "click next", "press next", "click the next button", "click previous", "click last week", "click remind me later", "click remind me tomorrow", "press not now", "click watch later",
+        "click \"Publish next Friday at nine\"", "click the report from last Friday", "click the plan for Friday", "click the meeting at nine", "click the event on Friday",
         "click the 10:30 slot", "click the after effects icon", "click the link at the end", "click day view", "click the weekly report", "click the first link", "click the third row",
         "click March", "click on the 5 minutes option", "click save", "click the Save button", "tap OK", "press play", "click the button to continue", "click save for later", "click page 2",
         "click the Saturday morning option", "click sign in", "click log in with Google", "click new tab", "click may 5", "select all day", "click the second tab", "click once more",

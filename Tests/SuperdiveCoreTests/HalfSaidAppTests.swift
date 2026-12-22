@@ -12,6 +12,7 @@ import Testing
     private struct Rig {
         let hands = RecordingHands()
         let ax = FakeAccessibility()
+        let eyes = FakeEyes()
         let brain: ScriptedBrain
         let pilot: Pilot
 
@@ -20,8 +21,14 @@ import Testing
             var settings = PilotSettings()
             settings.settleTimeout = .milliseconds(5)
             settings.verifyTimeout = .milliseconds(60)
-            pilot = Pilot(ports: PilotPorts(eyes: FakeEyes(), accessibility: ax, reflexes: ScriptedReflexes { _, obs, _ in .done(obs) }, brain: brain, hands: hands,
+            pilot = Pilot(ports: PilotPorts(eyes: eyes, accessibility: ax, reflexes: ScriptedReflexes { _, obs, _ in .done(obs) }, brain: brain, hands: hands,
                                             guardian: FakeGuard(), apps: FakeApps(names: HalfSaidAppTests.apps)), settings: settings)
+            hands.onPerform.set { [ax, eyes] action in
+                guard case .openApp(let name) = action else { return }
+                let app = AppInfo(name: name, bundleID: "com.example.\(name.lowercased())", pid: 77)
+                ax.front.set(app)
+                eyes.app.set(app)
+            }
         }
 
         var opened: [String] { hands.actions.get().compactMap { if case .openApp(let app) = $0 { app } else { nil } } }

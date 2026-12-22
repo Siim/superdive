@@ -31,7 +31,7 @@ private func control(_ label: String, owner: String = "com.apple.installer", id:
             for risky in [true, false] {
                 let rig = rig(Step(kind: .click, target: "the \(label) button", risky: risky), label: label)
                 rig.guardian.answer.set(false)
-                #expect(await rig.run(request, origin: origin) == .stopped("Stopped."))
+                #expect(await rig.run(request, origin: origin) == .stopped("Stopped. Nothing sent."))
                 #expect(rig.guardian.modes.get() == [.explicit], "\(label), \(origin)")
                 #expect(rig.hands.actions.get().isEmpty)
             }
