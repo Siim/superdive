@@ -9,9 +9,12 @@ private final class FakeSessionDialog: SessionDialog, @unchecked Sendable {
     let open = Locked<SessionEnd?>(nil)
     let answers = Locked<[Bool]>([])
     let looks = Locked(0)
+    /// Runs while it looks.
+    let onLook = Locked<@Sendable () async -> Void>({})
 
     func asks() async -> SessionEnd? {
         looks.mutate { $0 += 1 }
+        await onLook.get()()
         return open.get()
     }
 
@@ -168,6 +171,30 @@ private func click(_ target: String) -> Step { Step(kind: .click, target: target
         #expect(rig.hands.actions.get().count == 1)
         rig.dialog.open.set(.restart)
         #expect(await Starved.eventually { rig.dialog.answers.get() == [false] })
+    }
+
+    /// Stop, a takeover or a correction just as the question is found: it isn't answered with yes any more.
+    @Test func aNoWhileItLooksIsInTime() async {
+        for how in ["stop", "pause", "steer"] {
+            let rig = EndRig([click("Restart… in the Apple menu")], label: "Restart…", asks: .restart, further: [Plan(reply: "OK.", steps: [])]) { $0.verifyTimeout = .seconds(20) }
+            rig.dialog.onLook.set { [pilot = rig.pilot] in
+                switch how {
+                case "stop": await pilot.stop()
+                case "pause": await pilot.pause()
+                default: _ = await pilot.steer("no, don't", origin: .typed)
+                }
+            }
+            let task = Task { await rig.run("restart my Mac") }
+            #expect(await Starved.eventually { rig.dialog.looks.get() >= 1 })
+            if how == "pause" {
+                try? await Task.sleep(for: .milliseconds(150))
+                #expect(rig.dialog.answers.get().isEmpty)
+                await rig.pilot.stop()
+            }
+            _ = await task.value
+            #expect(await Starved.eventually { !rig.dialog.answers.get().isEmpty })
+            #expect(rig.dialog.answers.get() == [false], "\(how)")
+        }
     }
 
     /// Asked for again right after a Stop, the new question is one the user wants.

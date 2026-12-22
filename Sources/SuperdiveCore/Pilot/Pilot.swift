@@ -4170,11 +4170,15 @@ public actor Pilot {
             try await waitIfPaused()
             try await letUserFinishTyping()
             if !pendingSteers.isEmpty { throw Steered() }
-            if await dialog.asks() == end, await dialog.answer(true) {
-                sessionDialogMayBeUp = false
-                sessionEnded = true
-                emit(.note("Answered macOS's question: \(end.button)"))
-                return true
+            if await dialog.asks() == end {
+                // Stop, or a hand on the mouse, while it looked.
+                try Task.checkCancellation()
+                if !paused, pendingSteers.isEmpty, !shouldHoldKeyboardFocus, await dialog.answer(true) {
+                    sessionDialogMayBeUp = false
+                    sessionEnded = true
+                    emit(.note("Answered macOS's question: \(end.button)"))
+                    return true
+                }
             }
             try await Task.sleep(for: min(.milliseconds(100), settings.verifyTimeout / 4))
         } while spentTime < deadline
