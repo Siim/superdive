@@ -24,6 +24,8 @@ public final class InstalledApps: AppCatalog, Sendable {
         URL(fileURLWithPath: "/System/Applications"),
         URL(fileURLWithPath: "/Applications/Utilities"),
         URL(fileURLWithPath: "/System/Applications/Utilities"),
+        // Safari is here. In /Applications there is only a hidden link to it, which the scan skips.
+        URL(fileURLWithPath: "/System/Cryptexes/App/System/Applications"),
     ]
 
     /// The folders searched, two levels deep (so `/Applications/Microsoft Office/Word.app` is found).

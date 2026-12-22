@@ -77,6 +77,12 @@ import Testing
         #expect(InstalledApps.merge(running: [], installed: installed, limit: 254).count == 254)
     }
 
+    /// It isn't in an Applications folder, where macOS keeps only a hidden link to it, so it was known only while it ran.
+    @Test func safariIsFoundAlsoWhileItIsNotRunning() throws {
+        let safari = try #require(InstalledApps.scanFolders()["safari"])
+        #expect(Bundle(url: safari)?.bundleIdentifier == "com.apple.Safari")
+    }
+
     @Test func userAppsComeBeforeStockSystemApps() {
         let merged = InstalledApps.merge(
             running: ["Terminal", "Safari", "terminal"],
