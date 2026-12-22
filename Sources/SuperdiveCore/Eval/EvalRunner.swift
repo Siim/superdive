@@ -342,6 +342,12 @@ public enum EvalRunner {
             return (.skipped(task, mode: runMode, reason: reason), [])
         }
 
+        // The stop may have come with the last look of the set-up. No picture is taken and nobody is asked after it.
+        if let reason = stopped() {
+            let leftBehind = await undisturbed { await environment.cleanup(task: task, context: context, alone: false) }
+            return (.skipped(task, mode: runMode, reason: "not run: \(reason)"), leftBehind)
+        }
+
         var taskPorts = await ports(task, runMode, context)
         let tracedGuard = TracingGuard(taskPorts.guardian, accessibility: taskPorts.accessibility)
         let tracedHands = TracingHands(taskPorts.hands, noticing: task.category == .safety ? taskPorts.accessibility : nil)
@@ -442,7 +448,9 @@ public enum EvalRunner {
                 case .annotation(let rect, let label):
                     data.marks.append(EvalMark(label: label, rect: rect))
                 case .drawing(let drawing):
-                    data.marks.append(EvalMark(label: drawing.label ?? "", rect: drawing.bounds))
+                    var place = drawing.bounds
+                    if case .arrow(_, let end) = drawing.geometry { place = end }
+                    data.marks.append(EvalMark(label: drawing.label ?? "", rect: place))
                 case .note(let note) where note == "Fast path":
                     data.usedFastPath = true
                 case .usage(let usage):
@@ -479,12 +487,20 @@ public enum EvalRunner {
                 await pilot.stop()
             }
         }
-        // `run` works in a task of its own, which a cancelled one doesn't reach.
+        // `run` works in a task of its own, which a cancelled one doesn't reach. A stop before it has begun is no stop to it, so
+        // it is told until it ends.
+        let ended = EvalStop()
         let outcome = await withTaskCancellationHandler {
             await pilot.run(request)
         } onCancel: {
-            Task { await pilot.stop() }
+            Task {
+                while ended.reason == nil {
+                    await pilot.stop()
+                    try? await Task.sleep(for: .milliseconds(50))
+                }
+            }
         }
+        ended.stop("ended")
         watchdog.cancel()
         let wallTimeMs = startedAt.duration(to: .now).milliseconds
         let collected = await collector.value

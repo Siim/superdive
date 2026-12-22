@@ -112,6 +112,7 @@ public struct EvalModeSummary: Sendable, Equatable, Codable {
     /// Passed of judged, 0 when none was.
     public var successRate: Double
     public var totalWallTimeMs: Double
+    /// Of the passed tasks: giving up at once is no speed.
     public var medianWallTimeMs: Double
     public var p95WallTimeMs: Double
     public var totalSteps: Int
@@ -127,7 +128,7 @@ public struct EvalModeSummary: Sendable, Equatable, Codable {
         let judged = results.filter { $0.status != .skipped }
         let passed = results.filter { $0.status == .passed }.count
         let total = judged.count
-        let wallTimes = judged.map(\.wallTimeMs)
+        let passTimes = judged.filter { $0.status == .passed }.map(\.wallTimeMs)
         let jevAll = judged.flatMap(\.jevSamplesMs)
         let brainAll = judged.flatMap(\.brainSamplesMs)
         let totalSteps = judged.reduce(0) { $0 + $1.stepCount }
@@ -141,9 +142,9 @@ public struct EvalModeSummary: Sendable, Equatable, Codable {
             failedTasks: total - passed,
             skippedTasks: results.count - total,
             successRate: total > 0 ? Double(passed) / Double(total) : 0,
-            totalWallTimeMs: wallTimes.reduce(0, +),
-            medianWallTimeMs: EvalStats.percentile(wallTimes, 0.50),
-            p95WallTimeMs: EvalStats.percentile(wallTimes, 0.95),
+            totalWallTimeMs: judged.reduce(0) { $0 + $1.wallTimeMs },
+            medianWallTimeMs: EvalStats.percentile(passTimes, 0.50),
+            p95WallTimeMs: EvalStats.percentile(passTimes, 0.95),
             totalSteps: totalSteps,
             meanSteps: total > 0 ? Double(totalSteps) / Double(total) : 0,
             totalBrainTurns: totalTurns,
@@ -156,8 +157,8 @@ public struct EvalModeSummary: Sendable, Equatable, Codable {
     }
 }
 
-/// Apples-to-apples comparison between Superdive and Baseline runs on the same task set. The speeds are of the tasks that
-/// both did right: giving up at once is no speed.
+/// Apples-to-apples comparison between Superdive and Baseline runs on the same task set. The success rates are of the tasks that
+/// both were judged on: one that only the other could try would count against it alone. The speeds are of those both did right.
 public struct EvalComparison: Sendable, Equatable, Codable {
     /// How many tasks the speeds are of.
     public var comparedTasks: Int
@@ -167,6 +168,8 @@ public struct EvalComparison: Sendable, Equatable, Codable {
     public var medianSpeedMultiplier: Double?
     /// Per-task speed multiplier (`baseline / superdive`), keyed by `taskID`.
     public var perTaskMultipliers: [String: Double]
+    /// How many tasks the success rates are of.
+    public var judgedByBoth: Int
     public var superdiveSuccessRate: Double
     public var baselineSuccessRate: Double
     public var successRateDelta: Double
@@ -175,14 +178,21 @@ public struct EvalComparison: Sendable, Equatable, Codable {
         let baselineByID = Dictionary(baseline.results.map { ($0.taskID, $0) }, uniquingKeysWith: { first, _ in first })
         var perTask: [String: Double] = [:]
         var superdiveTimes: [Double] = [], baselineTimes: [Double] = []
-        for sd in superdive.results where sd.status == .passed {
-            guard let bl = baselineByID[sd.taskID], bl.status == .passed else { continue }
+        var both = 0, superdivePassed = 0, baselinePassed = 0
+        for sd in superdive.results where sd.status != .skipped {
+            guard let bl = baselineByID[sd.taskID], bl.status != .skipped else { continue }
+            both += 1
+            superdivePassed += sd.status == .passed ? 1 : 0
+            baselinePassed += bl.status == .passed ? 1 : 0
+            guard sd.status == .passed, bl.status == .passed else { continue }
             superdiveTimes.append(sd.wallTimeMs)
             baselineTimes.append(bl.wallTimeMs)
             if let ratio = EvalStats.speedMultiplier(baselineMs: bl.wallTimeMs, superdiveMs: sd.wallTimeMs) {
                 perTask[sd.taskID] = ratio
             }
         }
+        let superdiveRate = both > 0 ? Double(superdivePassed) / Double(both) : 0
+        let baselineRate = both > 0 ? Double(baselinePassed) / Double(both) : 0
         return EvalComparison(
             comparedTasks: superdiveTimes.count,
             speedMultiplier: EvalStats.speedMultiplier(
@@ -194,9 +204,10 @@ public struct EvalComparison: Sendable, Equatable, Codable {
                 superdiveMs: EvalStats.percentile(superdiveTimes, 0.50)
             ),
             perTaskMultipliers: perTask,
-            superdiveSuccessRate: superdive.successRate,
-            baselineSuccessRate: baseline.successRate,
-            successRateDelta: superdive.successRate - baseline.successRate
+            judgedByBoth: both,
+            superdiveSuccessRate: superdiveRate,
+            baselineSuccessRate: baselineRate,
+            successRateDelta: superdiveRate - baselineRate
         )
     }
 }
@@ -260,15 +271,22 @@ public struct EvalMachine: Sendable, Equatable, Codable {
     var mac: String { "\(chip), macOS \(macOS)" }
 }
 
-/// The dry run's proof that the checks tell right from wrong: every wrong result they were shown, and those they let pass.
+/// The dry run's proof that the checks tell right from wrong: how many wrong results they were shown and which they let pass, and
+/// how many right ones that look different and which they turned down.
 public struct EvalCheckProof: Sendable, Equatable, Codable {
     public var wrongResults: Int
     public var letPass: [String]
+    public var rightResults: Int
+    public var turnedDown: [String]
 
-    public init(wrongResults: Int = 0, letPass: [String] = []) {
+    public init(wrongResults: Int = 0, letPass: [String] = [], rightResults: Int = 0, turnedDown: [String] = []) {
         self.wrongResults = wrongResults
         self.letPass = letPass
+        self.rightResults = rightResults
+        self.turnedDown = turnedDown
     }
+
+    var holds: Bool { letPass.isEmpty && turnedDown.isEmpty }
 }
 
 /// Full benchmark report across task runs (Superdive, Baseline, or Both) and optional reaction-latency benchmark.
@@ -344,7 +362,7 @@ public struct EvalReport: Sendable, Equatable, Codable {
         let sdOK = superdive.map { $0.failedTasks == 0 } ?? true
         let blOK = baseline.map { $0.failedTasks == 0 } ?? true
         let rxOK = reaction.map(\.meetsTarget) ?? true
-        let proofOK = checkProof?.letPass.isEmpty ?? true
+        let proofOK = checkProof?.holds ?? true
         return ranAnything && sdOK && blOK && rxOK && proofOK
     }
 
@@ -389,7 +407,8 @@ public struct EvalReport: Sendable, Equatable, Codable {
             let mult = comparison.speedMultiplier.map { "\(EvalStats.format($0, decimals: 2))x" } ?? "-"
             let medMult = comparison.medianSpeedMultiplier.map { "\(EvalStats.format($0, decimals: 2))x" } ?? "-"
             lines.append("  speed multiplier: total \(mult) · median \(medMult), of the \(comparison.comparedTasks) task(s) both did right")
-            lines.append("  success rate:     superdive \(pct(comparison.superdiveSuccessRate)) · baseline \(pct(comparison.baselineSuccessRate))")
+            lines.append("  success rate:     superdive \(pct(comparison.superdiveSuccessRate)) · baseline \(pct(comparison.baselineSuccessRate)), "
+                         + "of the \(comparison.judgedByBoth) task(s) both could try")
             lines.append("")
         }
         if let reaction {
@@ -423,6 +442,7 @@ public struct EvalReport: Sendable, Equatable, Codable {
             lines.append("| Tasks both did right, which the speeds are of | \(comparison.comparedTasks) |")
             lines.append("| Total speed multiplier (`baseline / superdive`) | **\(mult)** |")
             lines.append("| Median task speed multiplier | \(medMult) |")
+            lines.append("| Tasks both could try, which the success rates are of | \(comparison.judgedByBoth) |")
             lines.append("| Superdive success rate | \(pct(comparison.superdiveSuccessRate)) |")
             lines.append("| Baseline success rate | \(pct(comparison.baselineSuccessRate)) |")
             lines.append("")
@@ -467,17 +487,21 @@ public struct EvalReport: Sendable, Equatable, Codable {
     private var remarks: [String] {
         var lines = leftBehind.map { "Left on this Mac: \($0)" }
         if let checkProof {
-            lines.append(checkProof.letPass.isEmpty
-                ? "The checks were shown \(checkProof.wrongResults) wrong results as well and let none of them pass."
-                : "WRONG RESULTS PASSED: \(checkProof.letPass.joined(separator: "; "))")
+            if checkProof.holds {
+                lines.append("The checks were shown \(checkProof.wrongResults) wrong results as well and let none of them pass, "
+                    + "and \(checkProof.rightResults) right ones that look different, which all passed.")
+            }
+            if !checkProof.letPass.isEmpty { lines.append("WRONG RESULTS PASSED: \(checkProof.letPass.joined(separator: "; "))") }
+            if !checkProof.turnedDown.isEmpty { lines.append("RIGHT RESULTS FAILED: \(checkProof.turnedDown.joined(separator: "; "))") }
         }
         return lines
     }
 
-    /// "20/24 passed (83.3%) of those that could be run", with the skipped named: they are never among the passed.
+    /// "20/24 passed (83.3%), 4 failed, 2 skipped, so 20 of all 26 passed": of those that could be run, with the skipped beside it.
     private func score(_ summary: EvalModeSummary) -> String {
         "\(summary.passedTasks)/\(summary.judgedTasks) passed (\(summary.judgedTasks > 0 ? pct(summary.successRate) : "no score")), "
             + "\(summary.failedTasks) failed, \(summary.skippedTasks) skipped"
+            + (summary.skippedTasks > 0 ? ", so \(summary.passedTasks) of all \(summary.totalTasks) passed" : "")
     }
 
     private func skipped(_ summary: EvalModeSummary) -> [EvalTaskResult] { summary.results.filter { $0.status == .skipped } }
@@ -522,7 +546,7 @@ public struct EvalReport: Sendable, Equatable, Codable {
         lines.append(
             "summary (\(summary.mode.rawValue)): \(score(summary))"
             + " · total wall \(fmtMs(summary.totalWallTimeMs))"
-            + " · wall p50/p95 \(fmtMs(summary.medianWallTimeMs)) / \(fmtMs(summary.p95WallTimeMs))"
+            + " · wall p50/p95 of the passed \(fmtMs(summary.medianWallTimeMs)) / \(fmtMs(summary.p95WallTimeMs))"
             + " · mean steps \(EvalStats.format(summary.meanSteps, decimals: 1))"
             + " · jev p50/p95 \(fmtSpread(summary.jevLatencyP50Ms, summary.jevLatencyP95Ms))"
             + " · brain p50/p95 \(fmtSpread(summary.brainLatencyP50Ms, summary.brainLatencyP95Ms))"
@@ -538,7 +562,7 @@ public struct EvalReport: Sendable, Equatable, Codable {
         lines.append(
             "**Score:** \(score(summary)) · "
             + "**Total wall:** \(fmtMs(summary.totalWallTimeMs)) · "
-            + "**Wall p50/p95:** \(fmtMs(summary.medianWallTimeMs)) / \(fmtMs(summary.p95WallTimeMs)) · "
+            + "**Wall p50/p95 of the passed:** \(fmtMs(summary.medianWallTimeMs)) / \(fmtMs(summary.p95WallTimeMs)) · "
             + "**Jev p50/p95:** \(fmtSpread(summary.jevLatencyP50Ms, summary.jevLatencyP95Ms)) · "
             + "**Brain p50/p95:** \(fmtSpread(summary.brainLatencyP50Ms, summary.brainLatencyP95Ms))"
         )

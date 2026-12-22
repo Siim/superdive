@@ -267,7 +267,10 @@ public enum BaselineRunner {
             return .executed(acted: false)
 
         case .draw:
-            let located = await locateWithoutJev(step, target: step.target ?? "", observation: observation,
+            // An arrow points at its end.
+            var aimed = step
+            if step.shape == .arrow, step.toTarget != nil || step.toAt != nil { (aimed.target, aimed.at) = (step.toTarget, step.toAt) }
+            let located = await locateWithoutJev(aimed, target: aimed.target ?? "", observation: observation,
                                                  accessibility: ports.accessibility)
             trace.marks.append(EvalMark(label: step.label ?? step.text ?? step.target ?? step.shape?.rawValue ?? "drawing",
                                         rect: located.map(Self.frame(of:)) ?? .null))
