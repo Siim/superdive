@@ -106,6 +106,7 @@ Simple commands skip the Brain and finish in about one Jev round trip:
 | "remember my work email is …", "forget my work email", "clear memory" | Saves, removes or resets facts in local memory (opt-in in Settings › Memory) |
 | "make the text bigger", "make the text yellow on black", "subtiitrid suuremaks", "taasta subtiitrid" | Adjusts floating subtitle and reply text size or colours (English or Estonian) |
 | "turn on voice replies", "turn off voice replies", "be quiet", "lülita häälvastused sisse" | Toggles ElevenLabs v4 spoken replies or silences current speech (English or Estonian) |
+| "hide Signal from Superdive", "stop hiding Signal", "peida Signal Superdive'i eest", "lõpeta Signali peitmine" | Keeps an app out of Superdive's sight, or asks whether to show it again (see [Hidden apps](#hidden-apps)) |
 | "list t3 threads", "tell t3 code …", "new t3 thread: …", "open t3 thread …", "stop t3 thread …", "what did t3 say?" | Controls a paired T3 Code server's threads directly (English or Estonian) |
 
 Anything else goes to the Brain, which plans the steps: "reply to Anna that I'm running late", "open Calculator and compute 12 times 7". The Brain writes all the text Superdive types. Questions it can answer ("what does this error mean?") get an answer in the HUD with a **Copy** button (spoken too when spoken replies are on).
@@ -161,9 +162,28 @@ Escape or **Cancel** declines, and the task stops there ("Stopped. Nothing sent.
 
 The card appears as soon as the risky step is located on screen, even while the Brain is still writing the rest of the plan; if the rest of the turn changes, drops or fails that step, the card is withdrawn and never acts on that approval. By default, first-plan risky steps use "Count down, then go ahead" (3 to 30 seconds, 5 by default): the card says "Sending in 5s" and goes ahead unless you cancel, or you can click the action button right away. In **Settings… › Staying in control** you can change the duration or switch to "Ask me every time". A countdown is never used in sensitive apps or an editor's terminal, for payments, for sending to a new or unverified recipient, for deleting several items the app says are selected (in Finder, also when it doesn't say), for a risky step the Brain only came up with in a re-plan or changed mid-turn, after a correction, or while you are in control. Those always wait for your answer.
 
-The third choice, **Never ask (fully automatic)**, shows no review cards at all: Superdive sends, deletes, types in Terminal and brings background apps forward without asking. Only the hard refusals remain (see [Safety](safety.md#what-superdive-will-and-wont-do)). Stop and Escape twice still work at any moment.
+The third choice, **Never ask (fully automatic)**, shows no review cards at all: Superdive sends, deletes, types in Terminal and brings background apps forward without asking. Only the hard refusals remain (see [Safety](safety.md#what-superdive-will-and-wont-do)), and Superdive still asks before it uses an app you hide from it. Stop and Escape twice still work at any moment.
 
 A review card never grows past the screen: long content, such as a whole script for Terminal, is shortened in the title and scrolls inside the card, and **Cancel** and the action button stay visible below it.
+
+## Hidden apps
+
+Some apps are none of Superdive's business. Say "Hide Signal from Superdive" (or "Peida Signal Superdive'i eest"), and from the next look on Superdive doesn't see its windows, its text or its name, and never clicks or types in it. That also works in the middle of a task. "Hide this app from Superdive" hides the one you are in.
+
+- **A task needs it.** Say "open Signal" and a card asks: "Signal is hidden from Superdive. Allow it for this task?" Choose **Allow for this task** or **Keep hidden**. The app is hidden again when the task ends.
+- **It is in the way.** Superdive can't see a hidden window, but it checks for one before each click, scroll and key press. If one covers the spot or has the keyboard, the card says so and nothing happens until you answer.
+- **Show it again.** Say "Stop hiding Signal" (or "Lõpeta Signali peitmine") and confirm on the card, or turn it off in **Settings… › Hidden apps**.
+- **See the list.** Ask "Which apps are hidden from Superdive?" or open **Settings… › Hidden apps**.
+
+Settings lists each app with two switches: **Never show** hides it, and **Always ask** lets Superdive use it but asks before every click, scroll, key press and typed text. Password managers found on your Mac are suggested. Terminals, password managers and System Settings always ask; that switch can't be turned off for them.
+
+What hiding can't do:
+
+- **A website can't be hidden**, only the whole browser.
+- **A hidden app's notifications** may still show in what Superdive sees, and so may its icons in the Dock and the menu bar.
+- **What Superdive saw before** you hid the app isn't taken back from the services that got it. Superdive forgets its own recent tasks, and the steps it saved in that app.
+
+You can still dictate into a hidden app: the words go in without Superdive looking at it.
 
 ## Taking over and stopping
 
@@ -251,6 +271,7 @@ Open **Settings…** from the menu bar. Changes are saved as you make them.
 | Speed | Speed preset (Default, Fastest or Custom); Action speed (Deliberate, Balanced or Fast; Balanced by default); Pointer (Superdive, Sky or Mac pointer; Superdive by default, see [Taking over and stopping](#taking-over-and-stopping)). Applies to the next task |
 | Vision & Reflexes | The engine (Jev by default, Groq, Local MLX or Ollama, see [above](#vision--reflexes)) and its model, key or server; Tier 0 Apple Vision OCR (on by default); the Instant Local Fast Planner; screen frames per second (60 by default); local model downloads, warm-up and deletion |
 | Staying in control | Before sending, deleting, paying or posting: **Ask me every time**, **Count down, then go ahead** (5 s by default) or **Never ask (fully automatic)**; Keep focus in Superdive; go on by itself after you let go of the mouse (off by default) |
+| Hidden apps | One list with two switches per app: **Never show** and **Always ask** (see [Hidden apps](#hidden-apps)) |
 | Background mode | Work in the background when possible (off by default); use private event routing for clicks (off by default); apps that always stay in front |
 | Listening | Voice: open mic (the default), push to talk or wake phrase; **Ignore background & side talk** (open mic only, on by default; turn off when working alone so every sentence is taken); primary **Language** (Mac default, specific language, or **Detect automatically**, which enables Scribe v3 Live automatic multilingual code-switching via `multilang_mode`); **Secondary language** (e.g. Estonian + English) to constrain Scribe v3 Live to two languages for faster mid-sentence code-switching; listen to computer audio, so you can say "reply to what she just said" (kept in memory for 5 minutes only). |
 | Voice replies & Subtitles | Optional ElevenLabs v4 streaming TTS (`eleven_v4_turbo` by default, off by default): enable or disable spoken answers, pick a voice, model and speed; also toggleable by voice or the HUD speaker button |
@@ -288,6 +309,8 @@ The menu-bar mark shows a dot while the microphone is live or the screen is bein
 | "Claude Code is signed out. Sign in from Terminal." (or Codex) | Run `claude` or `codex login` in Terminal. |
 | "… hit its usage limit." | Wait, or pick another Brain in Settings. |
 | "Antigravity isn't running." | Open the Antigravity app, then try again. |
+| "… stays hidden from Superdive." or "… is in the way, and it stays hidden from Superdive." | The task needed an app you hide. Run it again and choose **Allow for this task**, move that app's window away, or show the app again in **Settings… › Hidden apps**. |
+| "Couldn't keep an app you hide out of the picture, so Superdive didn't look. Try again." | The hidden app was just opening. Try again in a moment. |
 | "Superdive's own window stayed in front, so nothing was done." | Click the app you want to use, then try again. Superdive never acts on its own windows. |
 | "… is a macOS shortcut." when picking a shortcut | Pick other keys, or turn that shortcut off in System Settings › Keyboard › Keyboard Shortcuts. |
 | "… is a menu shortcut in apps." when picking a shortcut | Add ⌃ or ⌥ to it, so it doesn't take a menu command such as paste from every app. |
