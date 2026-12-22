@@ -331,7 +331,7 @@ private func eventually(_ condition: () -> Bool) async -> Bool {
 
     @Test func theUsersTaskIsANewOneOnTheHUD() async throws {
         try await withDefaults { defaults in
-            let session = session(defaults)
+            let session = self.session(defaults)
             let idles = Locked(0)
             let events = session.events
             let listening = Task { for await event in events where event == .state(.idle) { idles.mutate { $0 += 1 } } }

@@ -20,7 +20,8 @@ jobs:
           sudo xcode-select -s "$(ls -d /Applications/Xcode*.app | sort -V | tail -1)"
           swift --version
       - name: Build
-        run: swift build --build-tests
+        # Every error in one run, not only the first file's: a free Mac can take a while to come.
+        run: swift build --build-tests -Xswiftc -continue-building-after-errors
       - name: Test Core
         run: swift test --skip-build --filter '^SuperdiveCoreTests\.'
       - name: Test Mac
