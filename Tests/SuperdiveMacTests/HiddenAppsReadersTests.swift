@@ -67,7 +67,7 @@ import Testing
         Reader("SuperdiveMac/Later/WatchWindow.swift", 1, .asks([
             "hidden.hides(app.bundleID) || hidden.hides(pid: app.pid) { return .failure(.hidden) }", "if isHidden() { throw WatchBlind.appHidden }",
         ])),
-        Reader("SuperdiveMac/MCP/AgentSight.swift", 1, .asks(["!HiddenApps.shared.hides(pid: app.processIdentifier)"])),
+        Reader("SuperdiveMac/MCP/AgentSight.swift", 1, .asks(["!HiddenApps.shared.outsideTask.hides(pid: app.processIdentifier)"])),
         Reader("SuperdiveMac/MCP/MCPCommand.swift", 1, .local("looks for Superdive itself")),
         Reader("SuperdiveMac/MacCommands/WindowSystem.swift", 2, .local("moves and reads the frames of windows `WindowArranger` asks about first")),
         Reader("SuperdiveMac/MacCommands/WebOpener.swift", 2, .asks([
@@ -81,9 +81,12 @@ import Testing
         Reader("SuperdiveMac/Hands/BackgroundSafety.swift", 2, .local("the front app's pid, and the launch `BackgroundHands` asks about first")),
         Reader("SuperdiveMac/Hands/SimulatedBackgroundClick.swift", 2, .local("which app has the keyboard, by pid")),
         // The app
-        Reader("Superdive/AppModel.swift", 1, .asks(["HiddenApps.shared.shownName(of: NSWorkspace.shared.frontmostApplication)"])),
+        Reader("Superdive/AppModel.swift", 1, .asks([
+            "HiddenApps.shared.outsideTask.shownName(of: NSWorkspace.shared.frontmostApplication)",
+            ".leavingOut(settings.app.hiddenApps, showedHiddenApp: session.showedHiddenApp)",
+        ])),
         Reader("Superdive/Session/LiveSessionController.swift", 9, .asks([
-            "hiddenApps.shownName(of: userApp)", "hiddenApps.shownName(of: front) == nil",
+            "hiddenApps.outsideTask.shownName(of: userApp)", "hiddenApps.outsideTask.shownName(of: front) == nil",
         ])),
         Reader("Superdive/Session/Listener.swift", 1, .local("the app filter of sound triggers, matched on this Mac")),
         Reader("Superdive/HUD/HUDController.swift", 2, .local("gives the keyboard back to the app that had it")),
@@ -156,6 +159,22 @@ import Testing
         #expect(Self.problems(in: known, text.replacingOccurrences(of: "!hidden.hides(pid: pid)", with: "true"))?.count == 1,
                 "a known read that stops asking")
         #expect(Self.problems(in: "Other.swift", "// \(new)") == nil, "a comment reads nothing")
+    }
+
+    /// The user lets one task see a hidden app. Whatever sends something on its own account, beside that task or after it,
+    /// goes by the list alone. To add a sender: give it `HiddenApps.outsideTask`, and list it here.
+    @Test func whatIsNotTheTaskTakesNoNoticeOfItsAllowance() throws {
+        let senders = [
+            ("SuperdiveMac/Ears/SystemAudioSource.swift", "self.hidden = hidden.outsideTask", 2),
+            ("SuperdiveMac/Later/WatchWindow.swift", "self.hidden = hidden.outsideTask", 1),
+            ("SuperdiveMac/Later/WatchWindow.swift", "let hidden = HiddenApps.shared.outsideTask", 1),
+            ("Superdive/Session/Listener.swift", "apps: any AppCatalog = InstalledApps.shared.outsideTask", 1),
+        ]
+        for (file, asks, times) in senders {
+            let code = Self.code(try String(contentsOf: Self.sources.appending(path: file), encoding: .utf8))
+            #expect(code.components(separatedBy: asks).count - 1 == times, "\(file): \(asks)")
+            #expect(!code.contains("HiddenApps.shared.hides"), "\(file)")
+        }
     }
 
     /// The list the user edits reaches the rule in both programs, before anything is looked at.

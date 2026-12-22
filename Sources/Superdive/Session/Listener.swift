@@ -126,7 +126,7 @@ final class Listener {
     @ObservationIgnored private var soundEngine = SoundTriggerEngine()
     @ObservationIgnored private var soundTriggerSync: Task<Void, Never>?
 
-    init(ears: Ears, keys: KeyStore, settings: SettingsStore, apps: any AppCatalog = InstalledApps.shared,
+    init(ears: Ears, keys: KeyStore, settings: SettingsStore, apps: any AppCatalog = InstalledApps.shared.outsideTask,
          localModels: LocalSpeechModelManager = .shared) {
         self.ears = ears
         self.keys = keys

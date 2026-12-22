@@ -13,6 +13,16 @@ import Testing
         }
     }
 
+    /// What the calendar and reminders say stays with the task that asked. A new family has to choose (`readsTheUsersOwn`).
+    @Test func onlyTheCalendarHoldsTheUsersOwn() throws {
+        for spec in ["agenda 2026-12-25", "free 2026-12-25", "next", "reminders"] {
+            #expect(try #require(MacCommand(spec: spec), "\(spec)").readsTheUsersOwn, "\(spec)")
+        }
+        for spec in ["volume 30", "music pause", "arrange back", "open example.com"] {
+            #expect(try !#require(MacCommand(spec: spec), "\(spec)").readsTheUsersOwn, "\(spec)")
+        }
+    }
+
     /// Words of a coding agent, or of a schedule that runs while nobody looks, never act on "Never ask".
     @Test func onlyThePersonAtTheMacMaySkipReviews() {
         #expect([RequestOrigin.typed, .pushToTalk, .openMic, .cli].allSatisfy { !$0.alwaysAsks })

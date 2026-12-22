@@ -335,6 +335,19 @@ private struct NoProcessPoster: ProcessEventPoster {
         #expect(scans.load(ordering: .relaxed) == 1)
     }
 
+    /// The voice service's hints stay with an open microphone after the task that may see an app.
+    @Test func aNameAllowedForATaskIsForThatTaskOnly() async {
+        let hidden = HiddenApps([signal, HiddenApp(bundleID: "com.apple.finder", name: "Finder")])
+        let apps = InstalledApps(limit: 50, ttl: .seconds(60), hidden: hidden) { _ in (["Finder", "Notes", "Signal"], [:]) }
+        hidden.allow(signal)
+        #expect(await apps.appNames() == ["Notes", "Signal"], "the task's own list")
+        #expect(await apps.outsideTask.appNames() == ["Notes"])
+        hidden.endAllowances()
+        #expect(await apps.outsideTask.appNames() == ["Notes"])
+        hidden.set([])
+        #expect(await apps.outsideTask.appNames() == ["Finder", "Notes", "Signal"])
+    }
+
     @Test func theUsersOwnCommandFindsAnyApp() {
         let url = URL(fileURLWithPath: "/System/Applications/Calculator.app")
         let hidden = HiddenApps([HiddenApp(bundleID: "com.apple.calculator", name: "Calculator")])

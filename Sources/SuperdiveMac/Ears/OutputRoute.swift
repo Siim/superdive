@@ -46,14 +46,18 @@ public enum OutputRouteReader {
         return false
     }
 
-    /// The bundle IDs of the other processes running audio output now. macOS's own have none, or belong to it.
-    static func playingApps() -> [String] {
+    /// Every other process that has a sound output open now, and whether it records too. Read afresh, for a command that
+    /// acts on the answer: `micHolders()` answers the main thread from a list that may be hours old.
+    static func openOutputs() -> [OpenOutput] {
         let own = ProcessInfo.processInfo.processIdentifier
         return objects(kAudioHardwarePropertyProcessObjectList).compactMap { process in
+            func runs(_ direction: AudioObjectPropertySelector) -> Bool {
+                let running: UInt32? = property(process, direction, scope: kAudioObjectPropertyScopeGlobal)
+                return running.map { $0 != 0 } ?? false
+            }
             guard let pid: pid_t = property(process, kAudioProcessPropertyPID, scope: kAudioObjectPropertyScopeGlobal), pid != own,
-                  let running: UInt32 = property(process, kAudioProcessPropertyIsRunningOutput,
-                                                 scope: kAudioObjectPropertyScopeGlobal), running != 0 else { return nil }
-            return bundleID(of: process)
+                  runs(kAudioProcessPropertyIsRunningOutput) else { return nil }
+            return OpenOutput(pid: pid, bundleID: bundleID(of: process), records: runs(kAudioProcessPropertyIsRunningInput))
         }
     }
 

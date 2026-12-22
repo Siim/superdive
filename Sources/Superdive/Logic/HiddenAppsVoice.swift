@@ -65,6 +65,18 @@ enum HiddenAppsAnswer: Equatable {
     }
 }
 
+extension HiddenAppsCommand {
+    /// Whether the answer may be read aloud, which gives it to the voice service: not with a name in it that the service
+    /// hasn't heard, because the request was typed, or only said "this app".
+    func mayReadAnswerAloud(saidAloud: Bool) -> Bool {
+        switch self {
+        case .hide(nil, _): false
+        case .hide, .show: saidAloud
+        case .list: true
+        }
+    }
+}
+
 /// What Superdive says about hidden apps, in the language it was asked in.
 enum HiddenAppsWords: Equatable {
     case english, estonian

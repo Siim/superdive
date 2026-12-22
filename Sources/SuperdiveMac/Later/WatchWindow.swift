@@ -24,7 +24,8 @@ public struct WatchWindowPicker: Sendable {
         self.apps = apps
         self.windows = windows
         self.maySeeScreen = maySeeScreen
-        self.hidden = hidden
+        // A watch goes on after the task that may see an app now.
+        self.hidden = hidden.outsideTask
     }
 
     /// The one place where a watch gets its window: the app the user named, or else the one in front (`front`: the last app
@@ -95,7 +96,10 @@ public final class WindowWatchEyes: WatchEyes {
     /// `sensitiveApps`: the user's list as it is at that moment.
     public convenience init(target: TargetWindow, settings: ServiceSettings = ServiceSettings(), sensitiveApps: @escaping @Sendable () async -> [String]) {
         self.init(eyes: WindowEyes(target: target, settings: settings), exists: { WatchWindowPicker.isThere(windowID: target.windowID, pid: target.app.pid) },
-                  isHidden: { HiddenApps.shared.hides(target.app.bundleID) || HiddenApps.shared.hides(pid: target.app.pid) },
+                  isHidden: {
+                      let hidden = HiddenApps.shared.outsideTask
+                      return hidden.hides(target.app.bundleID) || hidden.hides(pid: target.app.pid)
+                  },
                   isSensitive: { WatchWindowPicker.isSensitive(target.app, in: await sensitiveApps()) })
     }
 

@@ -48,6 +48,9 @@ enum LaterFrames {
             #expect(await picker.pick(for: WatchRequest(condition: condition), front: front, sensitiveApps: []) == .failure(.hidden), "\(condition)")
         }
         #expect(!LaterCopy().refused(.hidden).contains("Xcode"))
+        // "Allow for this task" is for the task that asked. A watch would go on looking after it.
+        hidden.allow(HiddenApp(bundleID: "com.apple.dt.Xcode", name: "Xcode"))
+        #expect(await picker.pick(for: WatchRequest(condition: "the build is done"), front: Self.xcode, sensitiveApps: []) == .failure(.hidden))
     }
 
     @Test func aWindowThatCannotBeSeenIsSaid() async {

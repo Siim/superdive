@@ -32,6 +32,8 @@ public struct HiddenApp: Codable, Sendable, Hashable, Identifiable {
 /// - Accessibility: `AXAccessibility`, `ScopedAccessibility` and `RecipientField` read nothing from a hidden app.
 /// - Names: `InstalledApps` leaves hidden apps out of the list the models get, and the app in front is `AppInfo.hiddenApp`.
 /// - Sound: `SystemAudioSource` leaves hidden apps out of computer audio.
+/// - Everything that isn't the running task (computer audio, watches, coding agents, the phone, the voice service's hints)
+///   asks `outsideTask`: the user's yes is for one task only.
 /// - Hands: `CGEventHands` and `BackgroundHands` throw `HiddenAppInTheWay` instead of acting on one.
 ///
 /// With nothing hidden, asking costs one atomic load.
@@ -49,14 +51,25 @@ public final class HiddenApps: Sendable {
     private let state: Mutex<State>
     private let active: Atomic<Bool>
     private let version = Atomic<UInt64>(0)
+    /// The list that no task is let past. Nil in that list itself.
+    private let strict: HiddenApps?
     /// The bundle IDs of the app process `pid` belongs to. Nil: ask macOS (`ProcessOwner`).
     public let ownersOf: (@Sendable (Int32) -> [String])?
 
-    public init(_ apps: [HiddenApp] = [], ownersOf: (@Sendable (Int32) -> [String])? = nil) {
+    public convenience init(_ apps: [HiddenApp] = [], ownersOf: (@Sendable (Int32) -> [String])? = nil) {
+        self.init(apps, ownersOf: ownersOf, strict: HiddenApps(apps, ownersOf: ownersOf, strict: nil))
+    }
+
+    private init(_ apps: [HiddenApp], ownersOf: (@Sendable (Int32) -> [String])?, strict: HiddenApps?) {
         self.ownersOf = ownersOf
+        self.strict = strict
         state = Mutex(State(apps: apps))
         active = Atomic(!apps.isEmpty)
     }
+
+    /// The same list for whatever isn't the running task, and for whatever goes on after it: an app that the user lets
+    /// the task see (`allow`) is still hidden here.
+    public var outsideTask: HiddenApps { strict ?? self }
 
     /// Whether anything is hidden now. False costs a reader nothing more.
     public var isActive: Bool { active.load(ordering: .acquiring) }
@@ -89,6 +102,7 @@ public final class HiddenApps: Sendable {
     public func set(_ apps: [HiddenApp]) -> [HiddenApp] {
         var seen = Set<String>()
         let clean = apps.filter { !$0.id.isEmpty && seen.insert($0.id).inserted }
+        strict?.set(clean)
         return change { state in
             let before = Set(state.apps.map(\.id))
             state.apps = clean
@@ -97,7 +111,7 @@ public final class HiddenApps: Sendable {
         }
     }
 
-    /// The user lets the running task see `app`.
+    /// The user lets the running task see `app`. Nothing else may (`outsideTask`).
     public func allow(_ app: HiddenApp) {
         change { state in
             if !state.allowed.contains(where: { $0.id == app.id }) { state.allowed.append(app) }

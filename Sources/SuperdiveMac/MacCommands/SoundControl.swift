@@ -22,12 +22,16 @@ protocol SoundOutput: Sendable {
 struct SoundControl: Sendable {
     /// The output in use now, nil when the Mac has none.
     var output: @Sendable () -> (any SoundOutput)? = { LiveSoundOutput() }
-    /// Whether an app plays something now.
-    var isPlaying: @Sendable () -> Bool = { SoundControl.somethingPlays() }
+    /// The other processes with a sound output open now.
+    var outputs: @Sendable () -> [OpenOutput] = { OutputRouteReader.openOutputs() }
     var mayPost: @Sendable () -> Bool = { Permissions.status(.postEvents) == .granted }
     var poster: any EventPoster = HIDEventPoster()
     var playMemory = PlayMemory.shared
     var sleep: @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
+    /// Goes on after the command is done.
+    var afterwards: @Sendable (@escaping @Sendable () async -> Void) -> Void = { work in
+        Task.detached(priority: .utility) { await work() }
+    }
 
     /// The volume from before a mute on an output without a mute switch, where mute is volume 0.
     private static let beforeMute = Mutex<Double?>(nil)
@@ -114,13 +118,22 @@ struct SoundControl: Sendable {
 
     // MARK: Music
 
+    static let nothingPlays = "Nothing is playing on this Mac."
+    static let pausedAlready = "Superdive paused it already. If you still hear it, pause it in its own app."
+    static let cannotTell = "Something has the sound open, but Superdive can't tell whether it is music, so it didn't press pause."
+
     /// The play key is a switch, so it is pressed only when it does what was asked: "pause the music" in a quiet room
-    /// must not start it.
+    /// must not start it. Where macOS doesn't say enough to know (`HeardFrom`), it isn't pressed, and the user hears why.
     private func press(_ key: SoundCommand.MediaKey) async throws -> MacOutcome {
         guard mayPost() else { throw SuperdiveError.permission(Permission.accessibility.title) }
+        let heard = HeardFrom(outputs())
+        let playing = playMemory.playing(among: heard.players)
         switch key {
-        case .pause where !isPlaying(): return MacOutcome(said: "Nothing is playing.")
-        case .play where isPlaying() && !playMemory.mayPlay():
+        case .pause where playing.isEmpty:
+            // Said twice, or a player that keeps its output open after the pause.
+            if !heard.players.isEmpty { return MacOutcome(said: Self.pausedAlready) }
+            return MacOutcome(said: heard.isUnsure ? Self.cannotTell : Self.nothingPlays)
+        case .play where !playing.isEmpty && !playMemory.mayPlay():
             return MacOutcome(said: "Something seems to be playing already. Say it again to press play anyway.")
         default: break
         }
@@ -128,11 +141,15 @@ struct SoundControl: Sendable {
             guard let event = Self.event(for: key, down: down) else { throw SuperdiveError.refused("The music didn't answer.") }
             poster.post(event)
         }
-        playMemory.pressed(key)
+        playMemory.pressed(key, players: heard.players)
+        if key == .pause {
+            let playMemory = playMemory, outputs = outputs, sleep = sleep
+            afterwards { await playMemory.watchPaused(outputs: outputs, sleep: sleep) }
+        }
         guard key == .play else { return MacOutcome() }
         // A player takes a moment to start, and longer when macOS has to open it first.
         for _ in 0..<15 {
-            if isPlaying() { return MacOutcome() }
+            if !HeardFrom(outputs()).players.isEmpty { return MacOutcome() }
             try await sleep(.milliseconds(200))
         }
         return MacOutcome(said: "Nothing started playing. Open the app you listen with, then try again.")
@@ -157,44 +174,114 @@ struct SoundControl: Sendable {
         event?.setIntegerValueField(.eventSourceUserData, value: SuperdiveEventTag)
         return event
     }
-
-    private static func somethingPlays() -> Bool {
-        let holders = Set(OutputRouteReader.micHolders())
-        return OutputRouteReader.playingApps().contains { isPlayer($0, micHolders: holders) }
-    }
-
-    /// Whether an app that has the output open is one that plays: a call has the microphone open too, and holds the output
-    /// without a song.
-    static func isPlayer(_ bundleID: String, micHolders: Set<String>) -> Bool {
-        !micHolders.contains(bundleID) && !AddressPolicy.isCallApp(bundleID)
-    }
 }
 
-/// What Superdive last did with the play key. An open output doesn't prove that something plays: players keep it open for a
-/// while after a pause, and some audio tools always do.
+/// A process with a sound output open (`OutputRouteReader.openOutputs`).
+struct OpenOutput: Sendable, Equatable {
+    var pid: Int32
+    /// Nil for a program that isn't an app, such as a player run in a terminal.
+    var bundleID: String?
+    /// It has a microphone open too, or another app's sound.
+    var records = false
+}
+
+/// What the open outputs say about who plays, which is less than one would like: macOS tells which processes have an
+/// output open, never whether anything sounds or whom the play key would reach. Players keep theirs open for a while after
+/// a pause, some audio tools always do, and a browser has one for a call as well as for a video.
+struct HeardFrom: Equatable {
+    /// The apps that may be playing, by process.
+    var players: Set<Int32> = []
+    /// Something has an output open that may or may not be music.
+    var isUnsure = false
+
+    init(_ outputs: [OpenOutput]) {
+        for output in outputs {
+            guard let id = output.bundleID?.lowercased() else {
+                isUnsure = true
+                continue
+            }
+            if AddressPolicy.isCallApp(id) || (output.records && AddressPolicy.isChatCallApp(id)) { continue }
+            if Self.voicesAndChimes.contains(where: id.hasPrefix) { continue }
+            if output.records || Self.audioTools.contains(where: id.hasPrefix) {
+                isUnsure = true
+            } else {
+                players.insert(output.pid)
+            }
+        }
+    }
+
+    /// macOS's own voices, alerts and calls: the play key does nothing for them.
+    private static let voicesAndChimes = [
+        "com.apple.voiceover", "com.apple.speech", "com.apple.accessibility", "com.apple.siri", "com.apple.assistantd",
+        "com.apple.corespeech", "com.apple.controlcenter", "com.apple.notificationcenter", "com.apple.usernotification",
+        "com.apple.systemsound", "com.apple.powerchime", "com.apple.loginwindow", "com.apple.avconference", "com.apple.telephonyutilities",
+        "com.apple.audio", "com.apple.mediaremote",
+    ]
+
+    /// Equalizers, mixers and noise filters: they pass on what others play, and hold an output open in a silent room too.
+    private static let audioTools = [
+        "com.rogueamoeba.", "com.bitgapp.eqmac", "com.bearisdriving.bgm", "ai.krisp.", "com.globaldelight.boom", "com.elgato.wavelink",
+    ]
+}
+
+/// What Superdive last did with the play key, for what the open outputs don't say (`HeardFrom`).
 final class PlayMemory: Sendable {
     static let shared = PlayMemory()
 
     private struct State {
-        /// Superdive paused it and hasn't pressed play since.
-        var paused = false
+        /// The players that Superdive paused and that have kept their output open ever since. They count as silent: a
+        /// player shows that it plays again by opening one anew.
+        var paused: Set<Int32> = []
         /// When the user was told that something seems to play already.
         var doubted: ContinuousClock.Instant?
+        /// Moves with every key pressed, so that a watch for an earlier pause ends.
+        var presses = 0
     }
 
     private let state = Mutex(State())
 
-    /// Whether to press play although an app has the output open: after Superdive's own pause, or when asked twice.
+    /// How often, and for how long after a pause, it looks who has closed their output. What is still open then belongs to
+    /// something that never closes it.
+    static let watchInterval: Duration = .seconds(2)
+    static let watchLooks = 300
+
+    /// Those of `players`, the ones with an output open now, that may be playing.
+    func playing(among players: Set<Int32>) -> Set<Int32> {
+        state.withLock { state in
+            state.paused.formIntersection(players)
+            return players.subtracting(state.paused)
+        }
+    }
+
+    /// Whether to press play although something seems to play: when asked twice.
     func mayPlay() -> Bool {
         state.withLock { state in
-            if state.paused { return true }
             if let doubted = state.doubted, doubted.duration(to: .now) < .seconds(20) { return true }
             state.doubted = .now
             return false
         }
     }
 
-    func pressed(_ key: SoundCommand.MediaKey) { state.withLock { $0 = State(paused: key == .pause) } }
+    /// `players`: the ones with an output open as `key` was pressed.
+    func pressed(_ key: SoundCommand.MediaKey, players: Set<Int32>) {
+        state.withLock { $0 = State(paused: key == .pause ? players : [], presses: $0.presses + 1) }
+    }
+
+    /// Notices a paused player closing its output while no command looks, so that it counts again once the user has
+    /// started it by hand.
+    func watchPaused(outputs: @Sendable () -> [OpenOutput], sleep: @Sendable (Duration) async throws -> Void) async {
+        let mine = state.withLock { $0.presses }
+        for _ in 0..<Self.watchLooks {
+            guard (try? await sleep(Self.watchInterval)) != nil else { return }
+            let open = HeardFrom(outputs()).players
+            let isOver = state.withLock { state in
+                guard state.presses == mine else { return true }
+                state.paused.formIntersection(open)
+                return state.paused.isEmpty
+            }
+            if isOver { return }
+        }
+    }
 }
 
 /// The Mac's output as System Settings › Sound has it. Each read is a fraction of a millisecond.

@@ -758,9 +758,9 @@ final class AppModel {
         case .stopped: "stopped"
         }
 
+        // Not `hud.appName`, the app a step last opened: with a hidden app in front, that is where its name would come from.
         let frontmostApp = session.frontApp
-            ?? hud.appName
-            ?? HiddenApps.shared.shownName(of: NSWorkspace.shared.frontmostApplication)
+            ?? HiddenApps.shared.outsideTask.shownName(of: NSWorkspace.shared.frontmostApplication)
 
         let lastError: String? = switch hud.outcome {
         case .failed(let message): message
@@ -792,7 +792,7 @@ final class AppModel {
             pendingReview: pendingReview,
             updatedAt: Date(),
             t3CodeConnected: (session as? LiveSessionController)?.t3CodeConnected ?? false
-        )
+        ).leavingOut(settings.app.hiddenApps, showedHiddenApp: session.showedHiddenApp)
     }
 
     private func handleRemoteCommand(_ request: RemoteCommandRequest) -> RemoteCommandResponse {

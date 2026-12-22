@@ -192,7 +192,8 @@ final class LiveSessionController: SessionController {
     @ObservationIgnored private(set) var reviewPlace: ReviewPlace?
     private(set) var foregroundRequest: ForegroundRequest?
     private(set) var pauseReason: String?
-    var frontApp: String? { hiddenApps.shownName(of: userApp) }
+    var frontApp: String? { hiddenApps.outsideTask.shownName(of: userApp) }
+    var showedHiddenApp: Bool { taskShownHiddenApp == tasksStarted }
     private(set) var notice: String?
 
     /// Floating overlay model attached by `AppModel` for Skydive-style subtitles and live text-style feedback.
@@ -234,6 +235,8 @@ final class LiveSessionController: SessionController {
     @ObservationIgnored private let diagnostics: (any DiagnosticSink)?
     /// The apps the user hides from Superdive, as every reader of the screen asks them; follows Settings.
     @ObservationIgnored private let hiddenApps: HiddenApps
+    /// The task (`tasksStarted`) that the user last let see a hidden app.
+    @ObservationIgnored private var taskShownHiddenApp: Int?
     @ObservationIgnored private let forgetSavedSteps: @Sendable ([HiddenApp]) async -> Void
     @ObservationIgnored private let gate = ReviewGate()
     @ObservationIgnored private let monitor = TakeoverMonitor()
@@ -758,7 +761,7 @@ final class LiveSessionController: SessionController {
             handleVoiceReplyCommand(voiceCommand, utterance: text)
             return
         }
-        if handleHiddenApps(text) { return carryOn() }
+        if handleHiddenApps(text, saidAloud: origin == .openMic || origin == .pushToTalk) { return carryOn() }
         if takeLater(text, origin: origin) { return carryOn() }
         if let t3Command = T3CodeVoiceCommand.parse(text) {
             if runner == nil || stopping {
@@ -832,6 +835,8 @@ final class LiveSessionController: SessionController {
         guard !hidden.isEmpty else { return }
         clearRecentTasks()
         later?.forgetResults()
+        // An open microphone sends its hints again with every new connection.
+        listener.wordsChanged()
         let ears = listener.ears, forgetSavedSteps = forgetSavedSteps
         Task {
             await ears.forgetOverheard()
@@ -840,8 +845,8 @@ final class LiveSessionController: SessionController {
     }
 
     /// Carries out "hide Signal from Superdive", "stop hiding Signal" and the like, on this Mac alone. A running task goes
-    /// on. False: `text` is something else.
-    private func handleHiddenApps(_ text: String) -> Bool {
+    /// on. False: `text` is something else. `saidAloud`: the voice service has heard the words already.
+    private func handleHiddenApps(_ text: String, saidAloud: Bool) -> Bool {
         guard let command = HiddenAppsCommand.parse(text) else { return false }
         let language = HiddenAppsWords(of: text)
         let front = frontmostUserApp().flatMap { app in
@@ -853,9 +858,7 @@ final class LiveSessionController: SessionController {
         stopSpeaking()
         clearListeningSubtitle()
         let reply: String
-        var spoken = true
-        // "This app" doesn't say which: read aloud, its name would go to the voice service.
-        if case .hide(nil, _) = command { spoken = false }
+        var spoken = command.mayReadAnswerAloud(saidAloud: saidAloud)
         switch answer {
         case .hide(let apps, let said):
             settings.app.hiddenApps += apps
@@ -864,7 +867,7 @@ final class LiveSessionController: SessionController {
             reply = said
         case .askToShow(let apps):
             guard runner != nil, !stopping else {
-                askToShowAgain(apps, requested: text, language: language)
+                askToShowAgain(apps, requested: text, language: language, spoken: spoken)
                 return true
             }
             reply = language.notDuringTask(apps.map(\.name))
@@ -884,7 +887,7 @@ final class LiveSessionController: SessionController {
     }
 
     /// Asks with a card before `apps` come off the list. Stop, "Keep hidden" and going to another app all mean no.
-    private func askToShowAgain(_ apps: [HiddenApp], requested: String, language: HiddenAppsWords) {
+    private func askToShowAgain(_ apps: [HiddenApp], requested: String, language: HiddenAppsWords, spoken: Bool) {
         let previous = runner
         previous?.cancel()
         runnerID += 1
@@ -912,7 +915,7 @@ final class LiveSessionController: SessionController {
                 self.syncHiddenApps()
             }
             self.deliverT3CodeReply(allowed ? language.shownAgain(names) : language.staysHidden(names), id: id,
-                                    alreadyRouted: true)
+                                    alreadyRouted: true, spoken: spoken)
         }
         syncStopWatch()
     }
@@ -944,7 +947,7 @@ final class LiveSessionController: SessionController {
             handleVoiceReplyCommand(voiceCommand, utterance: command)
             return
         }
-        if handleHiddenApps(command) { return }
+        if handleHiddenApps(command, saidAloud: false) { return }
         if let t3Command = T3CodeVoiceCommand.parse(command) {
             if runner == nil || stopping {
                 handleT3CodeCommand(t3Command, requested: command, origin: .openMic)
@@ -1278,6 +1281,7 @@ final class LiveSessionController: SessionController {
         if approved { allowTripBack() }
         guard let number, gate.isPending(request: number) else { return }
         if approved { relay.approved() }
+        if approved, case .allowHidden? = shown?.foreground?.kind { taskShownHiddenApp = tasksStarted }
         if !approved, let step = (shown ?? countdown)?.step, shown?.foreground == nil, agentTaskRunning {
             agentJob?.end = .declined(step.summary)
         }
@@ -2676,8 +2680,9 @@ final class LiveSessionController: SessionController {
     func addressContext(_ text: String) -> AddressContext {
         let front = frontmostUserApp()
         let onCall = AddressPolicy.inCall(micHolders: OutputRouteReader.micHolders())
-        // A hidden app in front isn't named. A call app still raises the bar.
-        if let front, hiddenApps.shownName(of: front) == nil {
+        // A hidden app in front isn't named, not even while a task may see it: whom a sentence was for isn't its
+        // question. A call app still raises the bar.
+        if let front, hiddenApps.outsideTask.shownName(of: front) == nil {
             return AddressContext(utterance: text, inCall: onCall || AddressPolicy.isCallApp(front.bundleIdentifier))
         }
         return AddressContext(utterance: text, frontmostApp: front?.localizedName, frontmostBundleID: front?.bundleIdentifier,
@@ -3886,13 +3891,13 @@ final class LiveSessionController: SessionController {
         }
     }
 
-    private func deliverT3CodeReply(_ reply: String, id: Int, alreadyRouted: Bool = false) {
+    private func deliverT3CodeReply(_ reply: String, id: Int, alreadyRouted: Bool = false, spoken: Bool = true) {
         guard id == runnerID else { return }
         if !alreadyRouted { continuation.yield(.state(.routing)) }
         continuation.yield(.reply(reply))
         continuation.yield(.state(.done))
         continuation.yield(.outcome(.done(reply)))
-        presentReply(reply)
+        if spoken { presentReply(reply) } else { showSubtitle(reply) }
         finishT3CodeRunner(id: id)
     }
 
@@ -4248,7 +4253,7 @@ extension LiveSessionController: SpokenRouterHost {
             let trimmed = words.trimmingCharacters(in: .whitespacesAndNewlines)
             if let voiceCommand = VoiceReplyCommand.parse(trimmed) {
                 handleVoiceReplyCommand(voiceCommand, utterance: trimmed)
-            } else if handleHiddenApps(trimmed) {
+            } else if handleHiddenApps(trimmed, saidAloud: true) {
                 break
             } else if let t3Command = T3CodeVoiceCommand.parse(trimmed), runT3CodeAlongside(t3Command) {
                 carryOn()
@@ -4265,7 +4270,7 @@ extension LiveSessionController: SpokenRouterHost {
             let trimmed = words.trimmingCharacters(in: .whitespacesAndNewlines)
             if let voiceCommand = VoiceReplyCommand.parse(trimmed) {
                 handleVoiceReplyCommand(voiceCommand, utterance: trimmed)
-            } else if handleHiddenApps(trimmed) {
+            } else if handleHiddenApps(trimmed, saidAloud: true) {
                 break
             } else if let t3Command = T3CodeVoiceCommand.parse(trimmed), runT3CodeAlongside(t3Command) {
                 break
@@ -4284,7 +4289,7 @@ extension LiveSessionController: SpokenRouterHost {
             let trimmed = words.trimmingCharacters(in: .whitespacesAndNewlines)
             if let voiceCommand = VoiceReplyCommand.parse(trimmed) {
                 handleVoiceReplyCommand(voiceCommand, utterance: trimmed)
-            } else if handleHiddenApps(trimmed) {
+            } else if handleHiddenApps(trimmed, saidAloud: true) {
                 break
             } else if (runner == nil || stopping), let t3Command = T3CodeVoiceCommand.parse(trimmed) {
                 handleT3CodeCommand(t3Command, requested: trimmed, origin: origin)
