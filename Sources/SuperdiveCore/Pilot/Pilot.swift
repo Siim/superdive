@@ -4214,7 +4214,14 @@ public actor Pilot {
         }
         guard let mac = ports.mac else { return .replan("mac steps aren't available here. Use the screen instead.") }
         try await waitIfPaused()
-        let drift = ScopeGuard.checkMac(command, scope: requestScope, userDirected: userDirected)
+        if let reason = ScopeGuard.refuseMac(command, scope: requestScope, userDirected: userDirected, origin: runOrigin) {
+            return userDirected ? .failed(reason) : .replan(reason)
+        }
+        // A page the Brain opens comes in front of the user's windows, and the rest of the task goes on in it.
+        if case .web = command, !userDirected, case .background = venue {
+            throw NeedsForeground(reason: BackgroundPolicy.Reason.openApp)
+        }
+        let drift = ScopeGuard.checkMac(command, scope: requestScope, userDirected: userDirected, origin: runOrigin)
         guard try await approve(step, risky: step.risky, app: nil, drift: drift, explicitOnly: explicitOnly) else {
             return .declined
         }
@@ -4226,6 +4233,11 @@ public actor Pilot {
             return userDirected ? .failed(error.description) : .replan(error.description)
         }
         if step.risky || drift != nil { firedRisky = true }
+        // The next look must be of the page or folder that opened, not of the screen before it.
+        if case .web = command, !userDirected {
+            lastAction = now()
+            return try await verifyDone(step, nextStepIndex: nextStepIndex, refire: nil)
+        }
         guard step.doneWhen != nil else { return .done }
         return try await verifyDone(step, nextStepIndex: nextStepIndex, refire: nil)
     }

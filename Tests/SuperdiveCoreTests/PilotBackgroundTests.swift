@@ -193,6 +193,7 @@ private struct BackgroundRig {
     let bgEyes = BackgroundEyes()
     let bgAx = FakeAccessibility()
     let bgHands = BackgroundScriptedHands()
+    let mac = FakeMac()
 
     let reflexes: ScriptedReflexes
     let brain: ScriptedBrain
@@ -230,7 +231,7 @@ private struct BackgroundRig {
         configure(&settings)
         let ports = PilotPorts(
             eyes: fgEyes, accessibility: fgAx, reflexes: reflexes, brain: brain, hands: fgHands,
-            guardian: customGuard ?? guardian, apps: BackgroundApps(), stage: useStage ? stage : nil
+            guardian: customGuard ?? guardian, apps: BackgroundApps(), stage: useStage ? stage : nil, mac: mac
         )
         pilot = Pilot(ports: ports, settings: settings)
         let events = self.events
@@ -397,6 +398,18 @@ private func clickAndDoneReflexes(risk: Double = 0.05) -> ScriptedReflexes {
             #expect(button == .right)
         } else {
             Issue.record("expected foreground right-click, got \(rig.fgHands.actions.get())")
+        }
+    }
+
+    /// A page would open over the user's windows, so a task behind them asks first.
+    @Test func aPageTheBrainOpensAsksBeforeItComesInFront() async {
+        for allowed in [true, false] {
+            let rig = BackgroundRig(reflexes: ScriptedReflexes { _, observation, _ in .done(observation) },
+                                    plans: [Plan(steps: [Step(kind: .mac, text: "open https://example.com")])])
+            rig.guardian.foregroundAnswers.set([allowed])
+            _ = await rig.run("in Calculator compute the total and open example.com")
+            #expect(rig.guardian.foregroundAsks.get().map(\.reason) == [BackgroundPolicy.Reason.openApp])
+            #expect(rig.mac.specs == (allowed ? ["open https://example.com"] : []))
         }
     }
 

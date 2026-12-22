@@ -500,7 +500,7 @@ import Testing
         // Compound, deictic, teach, and freeform Estonian requests stay with the Brain.
         for request in [
             "ava Mail ja kirjuta Siimule",
-            "ava Safari ning otsi ilma",
+            "ava Safari ning võrdle hindu",
             "ava Notes ja siis kirjuta tekst",
             "kliki seda",
             "kliki see",

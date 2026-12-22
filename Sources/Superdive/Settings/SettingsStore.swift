@@ -1,6 +1,8 @@
 import Foundation
 import Observation
 import enum SuperdiveCore.ActionSpeed
+import struct SuperdiveCore.OwnSite
+import struct SuperdiveCore.WebSites
 import class SuperdiveCore.Pilot
 import struct SuperdiveCore.PilotSettings
 import struct SuperdiveCore.ServiceSettings
@@ -72,6 +74,8 @@ struct AppPreferences: Codable, Equatable, Sendable {
     var t3Code = T3CodeSettings()
     /// Opt-in Mac Remote Relay preferences for CarPlay and iPhone control (off by default; tokens live only in Keychain).
     var remoteRelay = RemoteRelaySettings()
+    /// The user's own websites, opened and searched by the names they gave them.
+    var webSites: [OwnSite] = []
 
     static let customInstructionsLimit = 1000
 
@@ -83,7 +87,7 @@ struct AppPreferences: Codable, Equatable, Sendable {
         case autoResume, autoResumeSeconds, voiceMode, filterSideTalk, voiceLanguage, secondaryVoiceLanguage
         case speechEngine, localSpeechModelID
         case customInstructions, showInDock, panelAnchor, panelPosition, textStyle
-        case voiceReply, subtitlesEnabled, t3Code, remoteRelay
+        case voiceReply, subtitlesEnabled, t3Code, remoteRelay, webSites
     }
 
     init() {}
@@ -131,6 +135,7 @@ struct AppPreferences: Codable, Equatable, Sendable {
         subtitlesEnabled = (try? container.decodeIfPresent(Bool.self, forKey: .subtitlesEnabled)) ?? defaults.subtitlesEnabled
         t3Code = (try? container.decodeIfPresent(T3CodeSettings.self, forKey: .t3Code)) ?? defaults.t3Code
         remoteRelay = (try? container.decodeIfPresent(RemoteRelaySettings.self, forKey: .remoteRelay)) ?? defaults.remoteRelay
+        webSites = (try? container.decodeIfPresent([OwnSite].self, forKey: .webSites)) ?? defaults.webSites
     }
 
     func encode(to encoder: any Encoder) throws {
@@ -159,6 +164,7 @@ struct AppPreferences: Codable, Equatable, Sendable {
         try container.encode(subtitlesEnabled, forKey: .subtitlesEnabled)
         try container.encode(t3Code, forKey: .t3Code)
         try container.encode(remoteRelay, forKey: .remoteRelay)
+        try container.encode(webSites, forKey: .webSites)
     }
 
     /// Resolves the speech-to-text engine to use right now: honors an explicit `.local` choice, and automatically
@@ -204,7 +210,12 @@ struct AppPreferences: Codable, Equatable, Sendable {
 final class SettingsStore {
     var pilot: PilotSettings { didSet { save(pilot, key: Keys.pilot) } }
     var service: ServiceSettings { didSet { save(service, key: Keys.service) } }
-    var app: AppPreferences { didSet { save(app, key: Keys.app) } }
+    var app: AppPreferences {
+        didSet {
+            save(app, key: Keys.app)
+            if app.webSites != oldValue.webSites { useSites(app.webSites) }
+        }
+    }
     var soundTriggers: SoundTriggerSettings { didSet { save(soundTriggers, key: Keys.soundTriggers) } }
     /// User-confirmed cross-session facts shown in Settings › Memory (`memoryStore`).
     private(set) var memories: [MemoryEntry]
@@ -213,6 +224,8 @@ final class SettingsStore {
     /// Runs after `resetMemory()` clears the local store, so any active Pilot drops stale speculation and recent tasks.
     @ObservationIgnored var onMemoryReset: (() -> Void)?
     @ObservationIgnored private let defaults: UserDefaults
+    /// Tells the commands which sites are the user's own (`WebSites.use`).
+    @ObservationIgnored private let useSites: ([OwnSite]) -> Void
 
     enum Keys {
         static let pilot = "superdive.pilotSettings"
@@ -222,8 +235,10 @@ final class SettingsStore {
         static let migratedSkydiveCapsV1 = "superdive.migratedSkydiveCapsV1"
     }
 
-    init(defaults: UserDefaults = .standard, memoryStore: MemoryStore = MemoryStore()) {
+    init(defaults: UserDefaults = .standard, memoryStore: MemoryStore = MemoryStore(),
+         useSites: @escaping ([OwnSite]) -> Void = WebSites.use) {
         self.defaults = defaults
+        self.useSites = useSites
         self.memoryStore = memoryStore
         var loadedPilot = Self.load(PilotSettings.self, key: Keys.pilot, from: defaults) ?? PilotSettings()
         if !defaults.bool(forKey: Keys.migratedSkydiveCapsV1) {
@@ -244,6 +259,7 @@ final class SettingsStore {
         app = Self.load(AppPreferences.self, key: Keys.app, from: defaults) ?? AppPreferences()
         soundTriggers = Self.load(SoundTriggerSettings.self, key: Keys.soundTriggers, from: defaults) ?? SoundTriggerSettings()
         memories = memoryStore.currentEntries
+        useSites(app.webSites)
     }
 
     func reloadMemory() async {

@@ -1456,6 +1456,9 @@ final class LiveSessionController: SessionController {
             switch command {
             case .keys, .scroll:
                 return true
+            case .mac:
+                // A site, unless an installed app has its name ("open Spotify"): read again with the apps below.
+                break
             default:
                 return false
             }

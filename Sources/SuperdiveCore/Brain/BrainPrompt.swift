@@ -176,7 +176,7 @@ public enum BrainPrompt {
     canvas and fields. Never route around them by writing code, a script, SVG or HTML in Terminal or another app and \
     pasting or importing the result, unless the user asks for that.
     - Prefer open_app over clicking the Dock. Prefer keyboard shortcuts when they are reliable in that app \
-    (cmd+n for a new document or message, cmd+l for a browser's address bar, cmd+f to find, cmd+, for settings).
+    (cmd+n for a new document or message, cmd+f to find, cmd+, for settings).
     - Use as few steps as the task needs, at most 25.
     - Plan from what is on screen now. If the screen shows the task is already done, return no steps and say so \
     in reply.
@@ -241,6 +241,10 @@ public enum BrainPrompt {
         result.append(untrustedLine(request.task, limit: maxTaskCharacters))
         // Trusted, from the user: right after the task and before any untrusted context, screen or audio data.
         _ = appendInstructionsSection(request.instructions, into: &result)
+        if let sites = WebSites.brainLine() {
+            appendSeparator(to: &result)
+            result.append(defangSectionTags(sites))
+        }
         _ = appendMemorySection(request.memory, into: &result)
         if case .background(let target) = request.venue {
             appendBackgroundSection(target, into: &result)

@@ -98,6 +98,9 @@ Simple commands skip the Brain and finish in about one Jev round trip:
 | Say or type | What happens |
 |---|---|
 | "open Safari", "switch to Notes" | Opens the installed app that best matches the name |
+| "open YouTube", "go to github.com", "ava delfi" | Opens the site in your browser (see [Websites and folders](#websites-and-folders)) |
+| "search YouTube for lo-fi", "google the weather in Tartu", "otsi YouTube'ist lo-fi" | Opens the site's search results |
+| "open the Downloads folder", "ava allalaadimiste kaust" | Opens the folder in Finder |
 | "click Compose", "double-click the file", "right-click the photo" | Finds the control on screen and clicks it |
 | "type: see you at five" | Types exactly those words into the focused field |
 | "press command N", "hit return" | Presses the keys |
@@ -115,6 +118,22 @@ Superdive keeps the steps that finished a task the Brain planned. Ask for the sa
 When a step opens a menu, profile switcher, dropdown or dialog ("switch my profile to anna@example.com"), Superdive looks again and picks the target inside it, instead of stopping once the menu is open.
 
 Start a request with "think hard" or "carefully" to have the Brain think longer about it. For everyday tasks, keep the Brain's effort at low or medium with a Fast or Ultrafast tier: high and extra-high effort make each Brain turn take several seconds, and they turn off the Instant Fast Planner.
+
+### Websites and folders
+
+Superdive opens a site, a search or a folder straight away. It doesn't look at the screen or type into the address bar for it, so it is also quicker than asking for the same thing in steps.
+
+- **Sites by name:** "open YouTube", "go to Hacker News", "ava Postimees", "mine lehele delfi.ee". It knows about 80 well-known sites, many of them Estonian. Any other site opens by its address: "go to example.org", "open github dot com slash apple", "mine lehele neti punkt ee".
+- **Searches:** "search YouTube for lo-fi", "look up Alan Turing on Wikipedia", "search the web for cheap flights", "google hotels in Paris", "otsi Google'ist Tartu ilm", "otsi netist odavaid lende". "Open YouTube and search for lo-fi" works too.
+- **Folders:** Downloads, Desktop, Documents, Pictures, Movies, Music, your home folder and Applications: "open the Downloads folder", "ava töölaua kaust". You can also type a path in your home folder: "open ~/Projects".
+
+A page opens in a new tab of the browser you are in, or else in your default browser. To choose another, name it: "open YouTube in Safari", "ava youtube Chrome'is".
+
+An app you have wins over a site with the same name: with Spotify installed, "open Spotify" opens the app. Say "open the Spotify website" for the site. Names that look like files or apps ("budget.csv", "Notes.app") are never opened as sites; if a site really ends that way, say "visit linear.app". Anything with more to it ("search YouTube for lo-fi and play the first one") goes to the Brain, which can open sites, searches and folders the same way.
+
+**Your own sites.** Add them in **Settings… › Websites**: a name to say and an address. Put `{}` in the address where the search words go. With the name "wiki" and the address `https://wiki.example.com/search?q={}`, "open wiki" opens the site and "search wiki for holidays" searches it. A site you add is used instead of a built-in one with the same name, so to search the web with something other than Google, add a site named "google" with that search engine's address. To turn a site of yours off, remove it there.
+
+If nothing opens, the HUD says why: the browser you named isn't on this Mac, there is no such folder, or the browser didn't answer.
 
 ### Teach mode
 
@@ -255,6 +274,7 @@ Open **Settings…** from the menu bar. Changes are saved as you make them.
 | Listening | Voice: open mic (the default), push to talk or wake phrase; **Ignore background & side talk** (open mic only, on by default; turn off when working alone so every sentence is taken); primary **Language** (Mac default, specific language, or **Detect automatically**, which enables Scribe v3 Live automatic multilingual code-switching via `multilang_mode`); **Secondary language** (e.g. Estonian + English) to constrain Scribe v3 Live to two languages for faster mid-sentence code-switching; listen to computer audio, so you can say "reply to what she just said" (kept in memory for 5 minutes only). |
 | Voice replies & Subtitles | Optional ElevenLabs v4 streaming TTS (`eleven_v4_turbo` by default, off by default): enable or disable spoken answers, pick a voice, model and speed; also toggleable by voice or the HUD speaker button |
 | Sound triggers | Off by default. On-device Apple SoundAnalysis listens on the session mic for sounds such as a snap and runs a standing rule ("when I snap, send the draft"). Triggered commands go through the same review rules as any other request |
+| Websites | Your own sites to open and search by name, with `{}` in the address where the search words go (see [Websites and folders](#websites-and-folders)) |
 | On-screen text | Text colour, background and size for replies, callouts and floating subtitles (WCAG AA 4.5:1 contrast checked; also adjustable by voice in English or Estonian) |
 | Shortcuts | Talk and Type |
 | Dock | Show in Dock (off by default) |

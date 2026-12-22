@@ -352,7 +352,16 @@ public enum PlanError: Error, Equatable, Sendable {
 extension Plan {
     /// The texts the plan types, its contingencies' included: what traces and logs show as their length only.
     public var typedTexts: [String] {
-        (steps + steps.flatMap { $0.unless.flatMap(\.steps) }).compactMap { $0.kind == .type ? $0.text : nil }
+        (steps + steps.flatMap { $0.unless.flatMap(\.steps) }).compactMap { step in
+            switch step.kind {
+            case .type: return step.text
+            // The words of a search are the user's too.
+            case .mac:
+                guard case .web(let web)? = step.text.flatMap(MacCommand.init(spec:)) else { return nil }
+                return web.searchWords
+            default: return nil
+            }
+        }
     }
 
     /// Trims fields and checks every step carries what its kind needs.
