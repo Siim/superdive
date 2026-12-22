@@ -138,6 +138,14 @@ import Testing
         #expect(text.contains("delete folders, wipe a disk or run as an administrator are still refused"))
     }
 
+    /// `SessionEnd`: such a card never counts down, and with Never ask the user's own restart shows none.
+    @Test func theApprovalTextsSayWhatHappensToARestart() {
+        let countdown = SettingsCopy.approval(.countdown(seconds: 5)), automatic = SettingsCopy.approval(.automatic)
+        #expect(countdown.contains("Restarting, shutting down and logging out, payments, "))
+        #expect(countdown.hasSuffix("always wait for your answer."))
+        #expect(automatic.contains("When you ask it to restart, shut down or log out, it does that without a card too."))
+    }
+
     /// The texts promise "password managers", not a few of them.
     @MainActor @Test func everyPasswordManagerSuperdiveKnowsIsPrivate() {
         #expect(HiddenAppsList.passwordManagers == PilotSettings.passwordManagers)

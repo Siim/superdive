@@ -368,6 +368,24 @@ private final class BusyWindow: WatchEyes {
         #expect(rig.center.book.nextDue(now: rig.now, calendar: calendar) == Self.at(24, 9))
     }
 
+    /// Quit right after a change: its own save waits for the main actor, which only ends the app by then.
+    @Test func whatChangedJustBeforeTheEndIsSaved() async throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: "superdive-later-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let file = folder.appending(path: "later.json")
+        let rig = LaterRig(file: file)
+        #expect(rig.center.lastSave() == nil, "a file that isn't read yet is never written over")
+        await rig.launch()
+        _ = await rig.ask("every weekday at 9 open Calendar")
+        #expect(await rig.until { text(of: file).contains("open Calendar") })
+        rig.center.remove(try #require(rig.center.book.schedules.first))
+        let save = try #require(rig.center.lastSave())
+        ProcessEnd.finish(within: 60) { await save() }
+        #expect(!text(of: file).contains("open Calendar"))
+        rig.center.standBy()
+        #expect(rig.center.lastSave() == nil, "the file is the other copy's")
+    }
+
     /// It comes up by then anyway: it isn't done twice.
     @Test(arguments: [("every weekday at 9 open Calendar", "not now, tomorrow", "Skipped. Next: tomorrow at 09:00."),
                       ("every 30 minutes open Calendar", "not now, in an hour", "Skipped. Next: ")])

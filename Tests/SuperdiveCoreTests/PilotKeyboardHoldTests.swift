@@ -83,10 +83,10 @@ import Testing
     private static let goes = CGRect(x: 450, y: 450, width: 100, height: 100)
 
     /// Notes in front, `label` in the middle of the screen, in a window of `owner`'s.
-    private func screenRig(_ steps: [Step], further: [Plan] = [], owner: String = "com.apple.Notes", window: String? = nil, keepFocus: KeepFocusMode = .automatic) -> PilotRig {
+    private func screenRig(_ steps: [Step], further: [Plan] = [], owner: String = "com.apple.Notes", window: String? = nil, front: AppInfo = Self.notes, keepFocus: KeepFocusMode = .automatic) -> PilotRig {
         let rig = PilotRig(reflexes: readyReflexes(), plans: [Plan(steps: steps)] + further) { $0.keepFocus = keepFocus }
-        rig.ax.front.set(Self.notes)
-        rig.eyes.app.set(Self.notes)
+        rig.ax.front.set(front)
+        rig.eyes.app.set(front)
         rig.ax.elements.set([UIElement(id: 1, role: "AXButton", label: "New", frame: Self.goes, actions: ["AXPress"], ownerBundleID: owner)])
         rig.ax.windowOwnerAnswer.set { _ in window ?? owner }
         rig.hands.onPerform.set { [ax = rig.ax, eyes = rig.eyes] action in
@@ -154,6 +154,114 @@ import Testing
         await off.pilot.setHUDFocused(true)
         #expect(await off.run("compare it with the page", origin: .typed) == .done(nil))
         #expect(off.hands.actions.get() == [.openApp("Safari")])
+    }
+
+    // MARK: Web pages and Open panels, whose controls belong to a process of their own
+
+    private static let safari = AppInfo(name: "Safari", bundleID: "com.apple.Safari", pid: 79)
+    private static let webContent = "com.apple.WebKit.WebContent"
+
+    /// A page in Safari, one that another app shows in its window, and its Open panel.
+    @Test(arguments: [(safari, webContent, "com.apple.Safari"), (safari, webContent, webContent), (notes, webContent, "com.apple.Notes"),
+                      (notes, "com.apple.appkit.xpc.openAndSavePanelService", "com.apple.Notes")])
+    func aClickInAPageOfTheAppInFrontGoesOn(front: AppInfo, owner: String, window: String) async {
+        let rig = screenRig([Self.clicks], owner: owner, window: window, front: front)
+        await rig.pilot.setHUDFocused(true)
+        let task = Task { await rig.run("add a new one", origin: .typed) }
+        #expect(await Starved.eventually { rig.hands.actions.get().count == 1 }, "the field is still open")
+        await rig.pilot.setHUDFocused(false)
+        #expect(await task.value == .done(nil))
+        #expect(rig.hands.actions.get().count == 1)
+    }
+
+    /// The same process, but the page is in a window that would come to the front.
+    @Test(arguments: [(safari, "com.apple.mail"), (notes, "com.apple.Safari")])
+    func aClickInAPageOfAnotherAppWaits(front: AppInfo, window: String) async {
+        let rig = screenRig([Self.clicks], owner: Self.webContent, window: window, front: front)
+        await rig.pilot.setHUDFocused(true)
+        let task = Task { await rig.run("add a new one", origin: .typed) }
+        #expect(await Starved.eventually { await rig.pilot.waitingForHUDFocus })
+        #expect(rig.hands.actions.get().isEmpty)
+        await rig.pilot.setHUDFocused(false)
+        #expect(await task.value == .done(nil))
+        #expect(rig.hands.actions.get().count == 1)
+    }
+
+    // MARK: The next click of a series
+
+    /// Two clicks in one step, the second in a window of `second`'s. The user opens the field right after the first.
+    private func seriesRig(second: String, further: [Plan]) -> PilotRig {
+        let both = Plan(steps: [Step(kind: .click, targets: ["the first row", "the second row"])])
+        let rig = PilotRig(reflexes: ScriptedReflexes { ask, obs, _ in
+            guard ask.targets != nil else { return ask.target != nil ? .found(obs, x: 0.32, y: 0.22) : .done(obs) }
+            var verdict = Verdict.done(obs, 0.05)
+            verdict.targets = [0.12, 0.32].map { x in
+                TargetVerdict(box: JevBox(top: 0.195, bottom: 0.245, left: x - 0.025, right: x + 0.025), confidence: 0.88, visible: 0.92, count: .one, risk: 0.02)
+            }
+            return verdict
+        }, plans: [both] + further) { $0.keepFocus = .automatic }
+        rig.ax.front.set(Self.notes)
+        rig.eyes.app.set(Self.notes)
+        rig.ax.elements.set([Self.row(1, "First", x: 100, owner: "com.apple.Notes"), Self.row(2, "Second", x: 300, owner: second)])
+        rig.ax.windowOwnerAnswer.set { $0.x < 200 ? "com.apple.Notes" : second }
+        let clicked = rig.hands.actions, isOpened = Locked(false)
+        rig.ax.onFrontmost.set { [pilot = rig.pilot] in
+            guard !clicked.get().isEmpty, !isOpened.mutate({ was in defer { was = true }; return was }) else { return }
+            await pilot.setHUDFocused(true)
+        }
+        return rig
+    }
+
+    private static func row(_ id: Int, _ label: String, x: CGFloat, owner: String) -> UIElement {
+        UIElement(id: id, role: "AXButton", label: label, frame: CGRect(x: x, y: 200, width: 40, height: 40), actions: ["AXPress"], ownerBundleID: owner)
+    }
+
+    /// What it was checked on is old by then: it looks again, and asks before what is risky now. A coding agent's click takes the
+    /// keyboard in any app, the user's own where it brings another app forward.
+    @Test(arguments: [RequestOrigin.agent, .typed]) func theNextClickOfASeriesIsPlannedOnANewLook(origin: RequestOrigin) async {
+        let again = Plan(steps: [Step(kind: .click, target: "the second row")])
+        let owner = origin == .agent ? "com.apple.Notes" : "com.apple.finder"
+        let rig = seriesRig(second: owner, further: [again])
+        let task = Task { await rig.pilot.run("press the first row, then the second", origin: origin, agent: origin == .agent ? AgentScope() : nil) }
+        #expect(await Starved.eventually { await rig.pilot.waitingForHUDFocus })
+        #expect(rig.hands.actions.get().count == 1)
+        let looks = rig.eyes.observeCount.get(), asked = rig.guardian.steps.get().count
+        // Meanwhile the page moves on, and something else is where the second row was.
+        rig.ax.elements.set([Self.row(1, "First", x: 100, owner: "com.apple.Notes"), Self.row(2, "Delete account", x: 300, owner: owner)])
+        rig.eyes.markScreenChanged()
+        rig.guardian.answer.set(false)
+        await rig.pilot.setHUDFocused(false)
+        #expect(await task.value == .stopped("Stopped. Nothing sent."))
+        #expect(rig.hands.actions.get().count == 1, "nobody said yes to Delete account")
+        #expect(rig.eyes.observeCount.get() > looks)
+        // Finder's card says how many items are selected too.
+        let cards = rig.guardian.steps.get().dropFirst(asked).map { $0.target ?? "" }
+        #expect(cards.count == 1 && cards.allSatisfy { $0.hasPrefix("Delete account") }, "\(cards)")
+        #expect(rig.brain.requests.get().last?.replanReason?.contains("remaining targets (the second row) were not clicked") == true)
+    }
+
+    /// Slow typing is one action under way: after the wait it goes on with its next character, and types none twice.
+    @Test func slowTypingGoesOnWhereItWas() async {
+        let rig = PilotRig(plans: [Plan(steps: [Step(kind: .type, text: "abc")])]) {
+            $0.keepFocus = .automatic
+            $0.slowTypingApps = ["com.apple.Notes"]
+        }
+        rig.ax.front.set(Self.notes)
+        rig.eyes.app.set(Self.notes)
+        // Its owner can't be read, so the app in front is asked for before each next character.
+        rig.ax.focused.set(UIElement(id: 1, role: "AXTextArea", label: "Note", frame: Self.goes))
+        let typed = rig.hands.actions, isOpened = Locked(false)
+        rig.ax.onFrontmost.set { [pilot = rig.pilot] in
+            guard !typed.get().isEmpty, !isOpened.mutate({ was in defer { was = true }; return was }) else { return }
+            await pilot.setHUDFocused(true)
+        }
+        func text() -> String { typed.get().map { if case .type(let text, _) = $0 { text } else { "?" } }.joined() }
+        let task = Task { await rig.run("write abc in the note", origin: .typed) }
+        #expect(await Starved.eventually { await rig.pilot.waitingForHUDFocus })
+        #expect(text() == "a")
+        await rig.pilot.setHUDFocused(false)
+        _ = await task.value
+        #expect(text() == "abc")
     }
 
     /// Nobody typing: not one more look at the screen than before.
