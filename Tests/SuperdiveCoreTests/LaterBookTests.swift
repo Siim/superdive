@@ -444,7 +444,7 @@ private func book(_ when: LaterWhen, created: Date = now) -> (book: LaterBook, i
         #expect(try JSONDecoder().decode(Watch.self, from: JSONSerialization.data(withJSONObject: saved)).reminder == nil)
     }
 
-    @Test(arguments: [("the export finishes", "The export has finished."), ("Anna replies", "Anna has replied."), ("the build is done", "The build is done."),
+    @Test(arguments: [("the export finishes", "The export has finished."), ("Anna replies", "Anna has replied."), ("Anna writes back", "Anna has written back."), ("the server comes back up", "The server has come back up."), ("Anna calls back", "Anna has called back."), ("the build is done", "The build is done."),
                       ("my order is ready", "Your order is ready."), ("all tests pass", "All tests have passed."), ("I get a reply from Anna", "You got a reply from Anna."),
                       ("eksport on valmis", "Eksport on valmis."), ("Anna vastab", "Anna vastas.")])
     func whatHappenedIsSaidAsAFact(condition: String, fact: String) { #expect(copy().fact(condition) == fact) }

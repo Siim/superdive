@@ -136,7 +136,7 @@ public struct LaterCopy: Sendable {
     /// calendar).
     public var sayItInFull: String {
         pick("Superdive can't tell what to do then: say it in full, like “every weekday at 9 open Calendar”.",
-             "Superdive ei tea, mida siis teha: ütle see välja, näiteks „igal tööpäeval kell 9 ava Kalender“.")
+             "Superdive ei tea, mida siis teha: ütle see täies pikkuses, näiteks „igal tööpäeval kell 9 ava Kalender“.")
     }
 
     public var tooOften: String { pick("Superdive can do something every 5 minutes at most.", "Superdive saab midagi teha kõige rohkem iga 5 minuti järel.") }

@@ -108,7 +108,7 @@ import Testing
     @Test func theGuidesExamplesOfLaterWork() throws {
         let guide = try String(contentsOf: URL(filePath: #filePath).deletingLastPathComponent().appending(path: "../../docs/user-guide.md"), encoding: .utf8)
         let section = try #require(guide.components(separatedBy: "### Later\n").last?.components(separatedBy: "\n## ").first)
-        let starts = /["“]((?:every|tomorrow at|in \d|igal|homme|tell me when|let me know when|when the|open the log when|anna teada|kui) [^"”…]+)["”]/
+        let starts = /["“]((?:every|tomorrow at|in \d|do this|do it again|tee sama|igal|homme|tell me when|let me know when|when the|open the log when|anna teada|kui) [^"”…]+)["”]/
         let examples = section.matches(of: starts).map { String($0.1) }.filter { $0.split(separator: " ").count > 2 }
         #expect(examples.count >= 10)
         for example in examples { #expect(Self.readers(example) == [.later], "\(example)") }

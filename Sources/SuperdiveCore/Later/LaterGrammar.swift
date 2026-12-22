@@ -315,7 +315,8 @@ public enum LaterGrammar {
         }
         if case .every(let recurrence) = timed.when, hasALimit(timed.rest, on: recurrence) { return nil }
         guard let when = timed.when, !isForCalendar(timed.rest, isLeading: isLeading), !(isLeading && isAPlan(timed.rest, when: when)) else { return nil }
-        // "Every Friday do the same | and send it to Anna"
+        // "Every morning at nine I want you to | do this", "every Friday do the same | and send it to Anna"
+        if pointsBack(timed.rest.keys) { return .again(more: nil, when: when, estonian: isEstonian(words)) }
         if let more = afterPointingBack(timed.rest) { return .again(more: more, when: when, estonian: isEstonian(words)) }
         return .schedule(request: timed.rest.text(from: 0), when: when, estonian: isEstonian(words))
     }
@@ -325,6 +326,10 @@ public enum LaterGrammar {
     /// "Do this | every morning at nine", "in an hour | do it again", "tee | homme kell üheksa | seda": a time, and around it
     /// nothing but words that point back.
     private static func again(_ words: LaterWords, taskRunning: Bool, now: Date, calendar: Calendar) -> LaterCommand? {
+        // "Do this every morning at nine from now on"
+        if let index = words.keys.indices.first(where: { words.has(["from", "now", "on"], at: $0) }), words.count > 5 {
+            return again(LaterWords([words.text(0..<index), words.text(from: index + 3)].joined(separator: " ")), taskRunning: taskRunning, now: now, calendar: calendar)
+        }
         if let command = wholeAgain(words, taskRunning: taskRunning, now: now, calendar: calendar) { return command }
         // "Do the same thing every Friday | and send it to Anna". "… | and at five" is another time.
         guard let first = words.keys.first, repeating.contains(first), let joint = words.keys.indices.dropFirst(2).first(where: { joiners.contains(words.keys[$0]) }),
@@ -336,17 +341,21 @@ public enum LaterGrammar {
     private static func wholeAgain(_ words: LaterWords, taskRunning: Bool, now: Date, calendar: Calendar) -> LaterCommand? {
         let keys = words.keys, count = keys.count
         guard (2...16).contains(count), keys.contains(where: { repeating.contains($0) || theSame.contains($0) }), keys.contains(where: { pointers.contains($0) || repeatsByItself.contains($0) || $0 == "what" }) else { return nil }
+        // Every word that can't point back is the time's, so there are few places for it.
+        let others = keys.indices.filter { !mayPointBack(keys[$0]) }
+        let places = (0...min(others.first ?? count - 1, count - 1)).flatMap { start in (max(others.last ?? 0, start) + 1...count).map { start..<$0 } }
         // The longest time first: "do it | this evening at eight".
-        for length in stride(from: count - 1, through: 1, by: -1) {
-            for start in 0...(count - length) where pointsBack(Array(keys[..<start] + keys[(start + length)...])) {
-                let said = (length == 1 && SpokenTime.isWrittenHour(keys[start]) ? "at " : "") + words.text(start..<start + length)
-                var when = SpokenTime.whole(said, now: now, calendar: calendar)
-                if case .once(_, timed: false)? = when { when = nil }
-                guard let when = when ?? SpokenTime.whole(said + usualHour, now: now, calendar: calendar) else { continue }
-                // "Start it tomorrow at nine" is a correction of what the task fills in; "do it again tomorrow at nine" isn't.
-                if case .once = when, taskRunning, start > 0, !keys.contains(where: { repeatsByItself.contains($0) || onceMore.contains($0) || theSame.contains($0) }) { return nil }
-                return .again(more: nil, when: when, estonian: isEstonian(words))
-            }
+        for place in places.sorted(by: { $0.count > $1.count }) {
+            let around = Array(keys[..<place.lowerBound] + keys[place.upperBound...])
+            guard pointsBack(around) else { continue }
+            let said = (place.count == 1 && SpokenTime.isWrittenHour(keys[place.lowerBound]) ? "at " : "") + words.text(place)
+            var when = SpokenTime.whole(said, now: now, calendar: calendar)
+            if case .once(_, timed: false)? = when { when = nil }
+            // "The same tomorrow" may ask for tomorrow's weather.
+            guard let when = when ?? (around.contains(where: repeating.contains) ? SpokenTime.whole(said + usualHour, now: now, calendar: calendar) : nil) else { continue }
+            // "Start it tomorrow at nine" is a correction of what the task fills in; "do it again tomorrow at nine" isn't.
+            if case .once = when, taskRunning, place.lowerBound > 0, !keys.contains(where: { repeatsByItself.contains($0) || onceMore.contains($0) || theSame.contains($0) }) { return nil }
+            return .again(more: nil, when: when, estonian: isEstonian(words))
         }
         return nil
     }
@@ -361,19 +370,21 @@ public enum LaterGrammar {
         guard verbs > 0 else { return theSameAlone.contains(keys.joined(separator: " ")) }
         // "Do what you just did"
         if keys.contains("what"), keys.last == "did", keys.allSatisfy({ ["do", "repeat", "exactly", "what", "you", "just", "did"].contains($0) }) { return true }
-        guard verbs == 1, keys.allSatisfy({ repeating.contains($0) || pointers.contains($0) || aroundPointers.contains($0) }) else { return false }
-        // "One more time", and not "at the same time"
+        guard verbs == 1, keys.allSatisfy(mayPointBack), !keys.contains("what"), !keys.contains("did") else { return false }
+        // "One more time", and not "at the same time". "For me", and not "the same for Monday".
         if keys.contains("time"), !keys.contains("more") { return false }
+        if let index = keys.firstIndex(of: "for"), index + 1 == keys.count || !["me", "us"].contains(keys[index + 1]) { return false }
         return keys.contains(where: { pointers.contains($0) || repeatsByItself.contains($0) }) || keys.contains("veel") && keys.contains("kord")
     }
 
-    /// What comes after words that point back: "do the same | and send it to Anna".
+    private static func mayPointBack(_ key: String) -> Bool { repeating.contains(key) || pointers.contains(key) || aroundPointers.contains(key) || ["what", "you", "did"].contains(key) }
+
+    /// What comes after words that point back: "do the same | and send it to Anna". "Do this: open Mail and reply to Anna" says
+    /// itself what this is.
     private static func afterPointingBack(_ request: LaterWords) -> String? {
-        for index in request.keys.indices.dropFirst() where request.pauses[index - 1] || joiners.contains(request.keys[index]) {
-            guard pointsBack(Array(request.keys[..<index])) else { continue }
-            return (joiners.contains(request.keys[index]) ? "" : isEstonian(request) ? "ja " : "and ") + request.text(from: index)
-        }
-        return nil
+        guard let joint = request.keys.indices.dropFirst().first(where: { joiners.contains(request.keys[$0]) }), pointsBack(Array(request.keys[..<joint])) else { return nil }
+        let more = LaterWords(request.text(from: joint))
+        return verbs.contains(more.keys[skipFillers(more, from: 0)]) ? more.text(from: 0) : nil
     }
 
     /// The user's last request as one for another time, without the "and" or "please" in front. Nil when it means nothing
@@ -401,11 +412,11 @@ public enum LaterGrammar {
     /// Said without a verb. "Same time tomorrow" is about the time.
     private static let theSameAlone: Set<String> = ["same", "the same", "same thing", "the same thing", "same again", "the same again", "sama", "sama asi", "sama asja", "sedasama"]
     private static let pointers = onceMore.union(theSame).union([
-        "this", "that", "it", "these", "those", "them", "so", "last", "previous", "see", "seda", "selle", "need", "neid", "viimast", "viimane", "eelmist", "eelmine",
+        "this", "that", "it", "these", "those", "them", "so", "last", "previous", "see", "seda", "selle", "sellega", "nii", "need", "neid", "viimast", "viimane", "eelmist", "eelmine",
     ])
     private static let aroundPointers: Set<String> = [
-        "the", "thing", "things", "task", "tasks", "one", "stuff", "all", "just", "exactly", "for", "me", "us", "too", "also", "as", "well", "once", "more", "time",
-        "asja", "asi", "asju", "tööd", "ülesannet", "mulle", "meile", "ka", "samuti", "veel", "üks", "kord", "palun", "täpselt", "kõik", "ära",
+        "the", "thing", "things", "task", "tasks", "one", "stuff", "all", "just", "exactly", "for", "me", "us", "too", "also", "always", "as", "well", "once", "more", "time",
+        "asja", "asi", "asju", "tööd", "ülesannet", "mulle", "meile", "ka", "samuti", "edaspidi", "alati", "nüüdsest", "nüüd", "veel", "üks", "kord", "palun", "please", "täpselt", "kõik", "ära",
     ]
     private static let pointsAtAThing: Set<String> = ["it", "them", "this", "that", "these", "those", "see", "seda", "selle", "need", "neid"]
 
@@ -1095,7 +1106,7 @@ public enum LaterGrammar {
         "comes", "come", "came", "goes", "go", "gone", "went", "changes", "changed", "is", "are", "was", "were", "been", "turns", "turned", "switches", "switched", "moves", "moved",
         "tuleb", "tulevad", "tuli", "tulnud", "on", "oli", "olnud", "läheb", "läks", "läinud", "muutub", "muutus", "muutunud", "jõuab", "jõudis", "saab", "sai",
     ])
-    /// What a person does back is an answer: "tell me when Anna writes back" can't ask when.
+    /// What a person does back is an answer: "tell me when Anna writes back" doesn't ask for a time.
     private static let writingBack: Set<String> = [
         "writes", "write", "wrote", "written", "calls", "call", "called", "answers", "answered", "replies", "replied", "responds", "responded", "gets", "get", "got", "texts", "texted", "pings", "reports",
         "kirjutab", "kirjutas", "kirjutanud", "helistab", "helistas", "helistanud", "vastab", "vastas", "vastanud",
@@ -1203,7 +1214,7 @@ public enum LaterGrammar {
         guard back != nil || later.contains(where: beginnings.contains) else { return false }
         // "Let me know if Anna is back" asks how it is now.
         if isIf, back != nil, condition.keys.contains(where: { ["is", "are", "it's", "on"].contains($0) }) { return false }
-        return !mayAsk || back.map { writingBack.contains(condition.keys[$0 - 1]) } == true || condition.keys.contains(where: onScreen.contains)
+        return !mayAsk || back.map { writingBack.contains(condition.keys[$0 - 1]) || condition.has(["up"], at: $0 + 1) } == true || condition.keys.contains(where: onScreen.contains)
     }
 
     /// An ending that isn't part of a name: "my order is ready", and not "my online order".
@@ -1288,8 +1299,9 @@ public enum LaterGrammar {
         }
     }
 
-    /// `text` with "it" where it calls `schedule` by its name: "skip the weekly report" is "skip it", "ära saada aruannet Annale"
-    /// is "ära tee seda". Nil when it doesn't, and for one that means every time ("don't do the report on Fridays").
+    /// `text` with "it" where it calls `schedule` by its name, or says what it does: "skip the weekly report" is "skip it", "don't
+    /// send it" is "don't do it", "ära saada aruannet Annale" is "ära tee seda". Nil when it does neither, and for one that means
+    /// every time ("don't do the report on Fridays").
     /// `isWhole`: all of the schedule's own words were in it.
     static func withoutItsName(_ text: String, _ schedule: Schedule, calendar: Calendar) -> (text: String, isWhole: Bool)? {
         let words = LaterWords(text), request = LaterWords(schedule.request), keys = words.keys
@@ -1300,7 +1312,7 @@ public enum LaterGrammar {
         func isPart(_ key: String) -> Bool { isNamed(key) || moments.contains(key) || isDoing(key, verb) || ["doing", "tegemine", "tegemist"].contains(key) }
         /// Only small words stand between `index` and a part of the name: "the | report", "to | Anna".
         func leadsToIt(_ index: Int) -> Bool { keys[index...].first { !aroundAName.contains($0) }.map(isPart) == true }
-        guard keys.contains(where: isNamed) else { return nil }
+        guard keys.contains(where: { isNamed($0) || $0 == verb }) else { return nil }
         var said: [String] = []
         for (index, key) in keys.enumerated() {
             let pause = words.pauses[index] ? "," : ""
@@ -1311,13 +1323,15 @@ public enum LaterGrammar {
                 continue
             } else if let day = ["today's": "today", "tonight's": "tonight", "tänane": "täna", "tänast": "täna"][key], leadsToIt(index + 1) {
                 said.append(day)
-            } else if key == verb, !["start", "run", "alusta", "käivita", "jooksuta"].contains(key), leadsToIt(index + 1) {
+            } else if key == verb, !["start", "run", "alusta", "käivita", "jooksuta"].contains(key) {
                 said.append(estonian ? "tee" : "do")
             } else {
                 said.append(key + pause)
             }
         }
-        return (said.joined(separator: " "), name.allSatisfy { own in keys.contains { isForm($0, of: own, estonian: estonian) } })
+        // Every single word, and not two in one ("nädalaaruanne").
+        let isWhole = name.filter(request.keys.contains).allSatisfy { own in keys.contains { isForm($0, of: own, estonian: estonian) } }
+        return (said.joined(separator: " "), isWhole)
     }
 
     /// The words a schedule goes by: "do my | weekly report", "saada | aruanne Annale". A word made of two of them counts too:

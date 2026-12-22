@@ -966,7 +966,7 @@ private final class BusyWindow: WatchEyes {
         await rig.launch()
         rig.last = last
         #expect(await rig.ask("do this every morning at nine") == "Superdive can't tell what to do then: say it in full, like “every weekday at 9 open Calendar”.")
-        #expect(await rig.ask("tee seda iga päev") == "Superdive ei tea, mida siis teha: ütle see välja, näiteks „igal tööpäeval kell 9 ava Kalender“.")
+        #expect(await rig.ask("tee seda iga päev") == "Superdive ei tea, mida siis teha: ütle see täies pikkuses, näiteks „igal tööpäeval kell 9 ava Kalender“.")
         #expect(await rig.ask("when the build is done, do the same thing")?.hasPrefix("Superdive can't tell") == true)
         #expect(rig.center.book.isEmpty && rig.askedForNotifications == 0)
     }
@@ -1352,6 +1352,7 @@ private final class BusyWindow: WatchEyes {
         let ways: [(String, @MainActor (LiveSessionController) -> Void)] = [
             ("typed", { $0.submit("stop") }), ("said", { $0.skipSchedule() }), ("button", { $0.stop() }),
             ("words that only a countdown takes", { $0.submit("don't do that") }), ("said to push to talk", { $0.runSpoken(.newTask("Cancel."), origin: .pushToTalk) }),
+            ("typed with its name", { $0.submit("don't check the build") }), ("said with its name", { $0.runSpoken(.newTask("Skip the build."), origin: .openMic) }), ("said with its name to wait", { $0.putOffSchedule("check the build later") }),
             ("typed to wait", { $0.submit("not now") }), ("said to wait", { $0.putOffSchedule("Not right now.") }),
         ]
         for (name, stop) in ways {

@@ -250,9 +250,11 @@ Superdive can do something at a time you say, or when something happens on scree
 
 Superdive says back what it understood, with the next time. "At four" means 16:00 and "at nine" means 9:00. Say "4 am" or "9 in the evening" for the other one. Without an hour, "every Friday" means 9:00, and so does "tomorrow" at the start of the sentence. "Every evening" means 19:00 and "every night" 22:00. Every 5 minutes is the most often.
 
+After a task you can say "do this every morning at nine", "do it again in an hour" or "tee sama homme kell üheksa". Superdive schedules what you last asked for, and says it back: "Every day at 09:00: open Numbers and update the sales sheet." This works while the task runs and for ten minutes after it. It doesn't for a task that was in a sensitive or hidden app or used your calendar. Then, and when Superdive can't tell what you mean, it asks you to say it in full, and schedules nothing.
+
 Only something to *do* becomes a schedule: "add a meeting every Friday" and "remind me to call mum" don't. Neither does a time that belongs to the message or the appointment: an email that invites Anna to dinner on Friday at seven is written now, and the dentist on Friday at ten goes into your calendar now. Superdive also doesn't schedule a time it can't read whole or can't keep to, such as every other Friday, every morning until June, every weekday but not on Friday, or two times in one sentence.
 
-When the time comes, the HUD counts down: "Weekly report starts in 10 s". Press **Start now** or **Skip**, or say or type "start now" or "skip". Escape skips it too, and so do "stop", "cancel", "no" and "don't do that" ("peata", "tühista", "ei", "ära tee", "jäta vahele"). A schedule that repeats comes up again at its next time. A one-time one is gone, and Superdive says so: "Skipped. It won't run."
+When the time comes, the HUD counts down: "Weekly report starts in 10 s". Press **Start now** or **Skip**, or say or type "start now" ("tee ära") or "skip". Escape skips it too, and so do "stop", "cancel", "no" and "don't do that" ("peata", "tühista", "ei", "ära tee", "jäta vahele"). You can use its name: "skip the weekly report", "don't do the report". A schedule that repeats comes up again at its next time. A one-time one is gone, and Superdive says so: "Skipped. It won't run."
 
 "Wait", "not now" and "later" ("oota", "mitte praegu", "hiljem") put a one-time schedule off by 10 minutes: "Put off until 14:20." One that repeats skips this time. You can also say when: "not now, in an hour". One that repeats then runs once at that time, unless its next time comes first. While loudspeakers play, use "stop" or "wait", or start with "Superdive", as a "no" may have come from them.
 
@@ -261,12 +263,12 @@ The countdown waits while you type or talk and while another task runs. Several 
 Schedules run while Superdive is open and the Mac is awake and unlocked. If the Mac is asleep, locked or busy then, or Superdive isn't open, it starts as soon as it can within an hour. After that it skips that time and tells you. Nothing runs twice for the same time. If two copies of Superdive are open, only the first runs schedules and watches and has the shortcuts. The other says so, and takes over when the first quits. With your first schedule, Superdive offers **Open at login**. You can also turn that on in **Settings › Later**.
 
 - "what's scheduled" lists everything
-- "cancel the Friday report" deletes one. If several fit, Superdive asks which
+- "cancel the Friday report" deletes one, and so does "stop doing my weekly report every Friday". If several fit, Superdive asks which
 - "stop all schedules" turns them all off, "start all schedules" on again
 
 **When something happens.** Say what to wait for, and what to do then if you like:
 
-- "tell me when the export finishes", "let me know when Anna replies"
+- "tell me when the export finishes", "let me know when Anna writes back"
 - "when the build is done, open the log", "open the log when the build is done"
 - "anna teada, kui eksport on valmis", "kui ehitus on valmis, ava logi"
 
@@ -280,7 +282,7 @@ Superdive watches three things at most, each for up to 2 hours (you can choose 1
 
 Results of a watch come as a macOS notification. So do results of a schedule when you are away, with the answer in them. If you don't allow notifications, the HUD says it. Whether the last one was done, or why not, is also in the menu bar and in **Settings › Later**. The answer itself isn't kept.
 
-"Tell me when …" also works during a task. "When it's done, …" during a task is a correction of that task.
+"Tell me when …" also works during a task. "Tell me when it's done" is then about the task itself, and no window is watched: Superdive says how it ended if spoken replies are on, and sends a notification if you are away. "When it's done, close the window" during a task is a correction of that task.
 
 ## Dictating
 

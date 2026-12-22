@@ -284,6 +284,7 @@ enum LaterFixture {
         "please do this for me every morning at nine", "and do this every Friday too", "do these every Monday at nine", "do it this evening at eight", "do it tomorrow at nine again", "do this at one",
         "tee seda igal hommikul kell üheksa", "tee seda iga päev", "tee see homme kell üheksa", "tee sama homme kell üheksa", "tee sama asja igal esmaspäeval", "tee seda uuesti tunni aja pärast", "tee sedasama homme kell üheksa",
         "korda seda iga päev kell üheksa", "korda seda tunni pärast", "korda homme kell üheksa", "igal reedel kell neli tee seda", "homme kell üheksa korda seda", "tee homme kell üheksa seda uuesti",
+        "do this every morning at nine from now on", "from now on do this every morning at nine", "every morning at nine I want you to do this", "every Friday at four can you do this", "do what you just did every morning at nine", "tee seda edaspidi igal hommikul kell üheksa",
         "käivita see iga päev kell kaheksa", "tee seda veel kord homme kell üheksa", "palun tee seda igal reedel", "sama homme kell üheksa",
     ]
 
@@ -314,7 +315,7 @@ enum LaterFixture {
     }
 
     /// Said now, for something else, or with a time that isn't read whole: as before.
-    @Test(arguments: ["do this", "do it again", "repeat that", "tee seda", "korda seda", "same time tomorrow", "do it at the same time tomorrow", "do this every other Friday at four", "do it later", "is it the same tomorrow?",
+    @Test(arguments: ["do the same for Monday", "do it for 20 minutes", "do it one more time", "do the last one", "the same tomorrow", "do this", "do it again", "repeat that", "tee seda", "korda seda", "same time tomorrow", "do it at the same time tomorrow", "do this every other Friday at four", "do it later", "is it the same tomorrow?",
                       "do it every day at nine and at five", "do this every morning at nine and every evening at six", "do it by Friday", "tee seda hiljem", "korda", "run", "again", "every Friday"])
     func withoutATimeItIsNoSchedule(text: String) { #expect(LaterFixture.parse(text) == nil, "\(text): \(String(describing: LaterFixture.parse(text)))") }
 
@@ -344,7 +345,8 @@ enum LaterFixture {
     @Test(arguments: [("send this email to Anna at five", "send this email to Anna"), ("send it to Anna and Mark tomorrow at nine", "send it to Anna and Mark"), ("open this folder every morning at nine", "open this folder"),
                       ("do my weekly report every Friday", "do my weekly report"), ("run the backup every day at eight", "run the backup"), ("start the same playlist tomorrow at nine", "start the same playlist"),
                       ("run the tests again in an hour", "run the tests again"), ("play it again tomorrow at nine", "play it again"), ("tee nädala aruanne igal reedel", "tee nädala aruanne"),
-                      ("saada see kiri homme kell üheksa", "saada see kiri"), ("tee see fail lahti homme kell üheksa", "tee see fail lahti")])
+                      ("saada see kiri homme kell üheksa", "saada see kiri"), ("tee see fail lahti homme kell üheksa", "tee see fail lahti"),
+                      ("every Friday do this: open Mail and reply to Anna", "do this: open Mail and reply to Anna"), ("tee see korda homme kell üheksa", "tee see korda")])
     func whatItNamesStaysAsItWasSaid(text: String, request: String) {
         guard case .schedule(let found, _, _)? = LaterFixture.parse(text) else { Issue.record("not a schedule: \(text)"); return }
         #expect(found == request)

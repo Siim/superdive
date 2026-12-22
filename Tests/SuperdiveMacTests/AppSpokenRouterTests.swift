@@ -64,6 +64,13 @@ private final class FakeHost: SpokenRouterHost {
     var speakersUnprotected = false
     /// A schedule counts down.
     var scheduleStarts = false
+    /// The schedule that counts down, for a sentence that names it.
+    var schedule: Schedule?
+    func answerToSchedule(_ words: String) -> LaterAnswer? {
+        if let answer = LaterAnswer(words) { return answer }
+        guard let schedule, case .answer(let answer)? = LaterAnswer.named(words, schedule) else { return nil }
+        return answer
+    }
     /// When Superdive last stopped talking.
     var spokeUntil: ContinuousClock.Instant?
     var answers: [String] = []
@@ -298,6 +305,27 @@ private func until(_ condition: () async -> Bool) async {
         host.calls = []
         for word in ["Stop.", "Cancel"] { await say(word) }
         #expect(!host.calls.contains("skipSchedule"), "nothing counts down any more")
+    }
+
+    /// Called by the name the HUD shows, it is answered as fast. Another name is a request, and a yes goes the way of one.
+    @Test func itsNameAnswersAsFast() async {
+        host.schedule = Schedule(request: "do my weekly report", when: .every(.weekly(days: [6], hour: 16, minute: 0)), createdAt: .now)
+        for mode in [VoiceMode.openMic, .wakePhrase, .pushToTalk] {
+            host.scheduleStarts = true
+            host.calls = []
+            await say("Skip the weekly report.", mode: mode)
+            #expect(host.calls.contains("skipSchedule"), "\(mode)")
+            host.scheduleStarts = true
+            host.calls = []
+            await say("Do the report later.", mode: mode)
+            #expect(host.calls.contains("putOffSchedule Do the report later."), "\(mode)")
+        }
+        #expect(await jev.asked.isEmpty && host.runs.isEmpty)
+        host.scheduleStarts = true
+        host.calls = []
+        for sentence in ["Skip the intro.", "Do the report now."] { await say(sentence, mode: .pushToTalk) }
+        #expect(!host.calls.contains("skipSchedule"))
+        #expect(host.runs.first == .newTask("Skip the intro."))
     }
 
     /// "I'm busy" may be for a colleague: whom it was meant for is asked first. With the name, or in push to talk, it is not.

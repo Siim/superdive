@@ -58,6 +58,7 @@ private final class LastTaskRig {
         var posted: [String] = []
         var ends: [String] = []
         var isAway = false
+        var askedForNotifications = 0
     }
 
     private let heard = Heard()
@@ -67,6 +68,7 @@ private final class LastTaskRig {
         get { heard.isAway }
         set { heard.isAway = newValue }
     }
+    var askedForNotifications: Int { heard.askedForNotifications }
     var requests: [String] { center.book.schedules.map(\.request) }
     private var reading: Task<Void, Never>?
 
@@ -91,6 +93,7 @@ private final class LastTaskRig {
             heard.posted.append(text)
             return true
         }
+        ports.askForNotifications = { [heard] in heard.askedForNotifications += 1 }
         ports.sayEnd = { [heard, weak session] in
             heard.ends.append($0)
             session?.sayEnd($0)
@@ -224,7 +227,7 @@ private struct Unlocked: SuiteTrait, TestTrait, TestScoping {
         rig.session.submit(folder)
         #expect(await rig.until { rig.session.taskRunning })
         rig.session.submit("let me know when it's done")
-        #expect(await rig.until { rig.session.notice == "I'll tell you when it's done." })
+        #expect(rig.askedForNotifications == 1, "it was taken at once")
         #expect(rig.center.book.watches.isEmpty && !rig.center.looksAtScreen && rig.session.request == folder)
         rig.isAway = true
         rig.mac.holds = false

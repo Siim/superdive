@@ -21,7 +21,7 @@ public enum LaterAnswer: Sendable, Equatable {
             // "Don't I have a meeting now?"
             guard !text.hasSuffix("?") else { return nil }
             let whole = LaterWords(text.replacingOccurrences(of: "…", with: " ")), said = Self.withoutItsEnd(whole)
-            let words = said.keys.filter { !Self.courtesies.contains($0) }
+            let words = Self.once(said.keys.filter { !Self.courtesies.contains($0) })
             if Self.wantsItAllTheSame(said) || Self.isAYes(said, isEnded: said.count < whole.count) {
                 self = .start
             } else if let answer = Self.read(words[...], now: now, calendar: calendar) {
@@ -42,11 +42,15 @@ public enum LaterAnswer: Sendable, Equatable {
     public static func named(_ text: String, _ schedule: Schedule, now: Date = .now, calendar: Calendar = .current) -> Named? {
         let text = WakePhrase.request(in: text) ?? text
         guard let said = LaterGrammar.withoutItsName(text, schedule, calendar: calendar) else { return nil }
-        let words = LaterWords(said.text).keys.filter { !courtesies.contains($0) }.drop(while: noes.contains)
+        let request = LaterWords(schedule.request).keys, whole = LaterWords(said.text), all = whole.keys.filter { !courtesies.contains($0) }
+        let words = all.drop(while: noes.contains), it: Set<String> = ["it", "seda"]
         // "Cancel the report for today" is only today's.
-        if words.count == 2, let first = words.first, deletes.contains(first) { return .delete }
+        if let first = words.first, deletes.contains(first), words.count > 1, words.dropFirst().allSatisfy({ it.contains($0) || $0 == "from" }) { return .delete }
         // "Do the report", and all of what the schedule says: it is about to be done, and once is enough.
-        if words.count == 2, let first = words.first, ["do", "tee"].contains(first), said.isWhole || LaterWords(schedule.request).keys.first == first { return .answer(.start) }
+        if words.count == 2, let first = words.first, ["do", "tee"].contains(first), it.contains(words.last ?? ""), said.isWhole || request.first == first { return .answer(.start) }
+        if LaterWords(text).keys.filter({ !courtesies.contains($0) }) == request { return .answer(.start) }
+        // "No report today". "No, the report" isn't clear.
+        if all.count > 1, all[0] == "no", all[1] == "it", !whole.pauses[0], once(all).dropFirst(2).allSatisfy(todays.contains) { return .answer(.skip) }
         return LaterAnswer(said.text, now: now, calendar: calendar).map(Named.answer)
     }
 
@@ -54,7 +58,7 @@ public enum LaterAnswer: Sendable, Equatable {
     public static func stops(_ text: String, _ schedule: Schedule, calendar: Calendar = .current) -> Bool {
         guard let said = LaterGrammar.withoutItsName(WakePhrase.request(in: text) ?? text, schedule, calendar: calendar) else { return false }
         let words = LaterWords(said.text).keys.filter { !courtesies.contains($0) }.drop(while: noes.contains)
-        return words.count == 2 && words.first.map { skips.contains($0) && !deletes.contains($0) } == true
+        return words.count == 2 && words.first.map(["stop", "skip", "peata", "lõpeta", "katkesta"].contains) == true && ["it", "seda"].contains(words.last)
     }
 
     /// "I'm busy", "pole aega": as likely said to somebody in the room. Without the name, whom it was meant for is asked first,
@@ -110,6 +114,16 @@ public enum LaterAnswer: Sendable, Equatable {
         return words.contains(where: deeds.contains) && putsOff(words)
     }
 
+    /// "Skip it this week" is this time, and "I don't need it" is "I don't want it".
+    private static func once(_ words: [String]) -> [String] {
+        var words = words
+        for (said, meant) in [(["this", "week"], "today"), (["this", "week's"], "today"), (["sel", "nädalal"], "täna"), (["selle", "nädala"], "täna"), (["don't", "need"], "don't want"), (["dont", "need"], "don't want")] {
+            guard let index = words.indices.dropLast().first(where: { Array(words[$0...$0 + 1]) == said }), !words.contains(where: laters.contains) else { continue }
+            words.replaceSubrange(index...index + 1, with: meant.split(separator: " ").map(String.init))
+        }
+        return words
+    }
+
     // MARK: Starting
 
     /// "Tee | ära", "tee see kohe | ära": after the verb the word says to get it done. In front of what it refuses ("ära tee",
@@ -129,9 +143,10 @@ public enum LaterAnswer: Sendable, Equatable {
         let keys = said.keys.filter { !courtesies.contains($0) }
         var rest = keys.drop(while: yeses.contains)
         let saysYes = rest.count < keys.count
-        // "Ei, tee ära" speaks against waiting. "Ei tee ära" doesn't do it.
-        if isEnded, rest.first == "ei", said.keys.firstIndex(of: "ei").map({ said.pauses[$0] }) == true { rest = rest.dropFirst() }
-        guard rest.contains(where: starting.contains), rest.allSatisfy({ starting.contains($0) || pointing.contains($0) || straightAway.contains($0) || $0 == "right" || isEnded && ["täna", "seekord"].contains($0) }) else { return false }
+        // "Ei, tee ära" speaks against waiting. "Ei tee ära" doesn't do it. "No tee ära" is "well, do it".
+        if isEnded, rest.first == "no" || rest.first == "ei" && said.keys.firstIndex(of: "ei").map({ said.pauses[$0] }) == true { rest = rest.dropFirst() }
+        if saysYes, starts.contains(rest.joined(separator: " ")) { return true }
+        guard rest.contains(where: starting.contains), rest.allSatisfy({ starting.contains($0) || pointing.contains($0) || straightAway.contains($0) || ["right", "just", "lihtsalt"].contains($0) || isEnded && ["täna", "seekord"].contains($0) }) else { return false }
         return isEnded || saysYes || rest.contains(where: straightAway.contains)
     }
 
@@ -147,7 +162,7 @@ public enum LaterAnswer: Sendable, Equatable {
         guard let first = rest.first else { return saysNo ? .skip : nil }
         // "No need", "no way", "ei ole vaja", "ei taha", and "praegu pole vaja", which is not never
         let need = rest.filter { !nows.contains($0) && !todays.contains($0) && !["right", "for", "it", "that", "seda"].contains($0) }.joined(separator: " ")
-        if (saysNo ? needless : ["pole vaja", "pole tarvis", "ei ole vaja", "ei ole tarvis", "not needed", "not necessary"]).contains(need) {
+        if saysNo && needless.contains(need) || ["pole vaja", "pole tarvis", "ei ole vaja", "ei ole tarvis", "not needed", "not necessary"].contains(need) {
             return rest.contains(where: nows.contains) && !rest.contains(where: todays.contains) ? .later(until: nil) : .skip
         }
         guard rest.allSatisfy(known.contains) else { return nil }
@@ -227,7 +242,7 @@ public enum LaterAnswer: Sendable, Equatable {
         "start now", "start it now", "do it now", "start", "start it", "run it", "run it now", "go", "alusta", "alusta kohe", "alusta seda", "alusta nüüd", "käivita", "käivita kohe", "käivita see", "tee kohe",
     ]
     private static let starting: Set<String> = ["do", "start", "run", "begin", "launch", "tee", "teeme", "tehke", "alusta", "alustame", "käivita", "jooksuta"]
-    private static let straightAway: Set<String> = ["now", "already", "kohe", "nüüd", "praegu", "juba"]
+    private static let straightAway: Set<String> = ["now", "already", "away", "immediately", "kohe", "nüüd", "praegu", "juba"]
     private static let pointing: Set<String> = ["it", "that", "this", "them", "see", "seda", "selle", "asi", "asja"]
     private static let yeses: Set<String> = ["yes", "yeah", "yep", "sure", "jah", "jaa", "jep"]
     private static let deletes: Set<String> = ["cancel", "delete", "remove", "tühista", "kustuta", "eemalda"]

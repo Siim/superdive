@@ -582,6 +582,11 @@ import Testing
     tell me when Anna writes back => watch Anna writes back
     tell me when Anna writes back and open the chat => watch Anna writes back | open the chat
     tell me when the shop is back => brain
+    tell me when the server is back up => watch the server is back up
+    when Anna gets back to me, open Mail => watch Anna gets back to me | open Mail
+    when the site is back up, tell me => watch the site is back up
+    when the page comes back, click Save => brain
+    when I come back, open Mail => brain
     when the build is done back up the project => watch the build is done | back up the project
     when the build is done, back up the project => watch the build is done | back up the project
     when the download completes back up the folder => watch the download completes | back up the folder
