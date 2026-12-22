@@ -598,6 +598,21 @@ import Testing
         #expect(!strict.meetsTarget)
     }
 
+    /// The middle time is that of the clicks that landed: with half of them missing it says little.
+    @Test func nineOfTenClicksMustLand() {
+        func report(landed: Int, of count: Int = 10, asked: Int = 10) -> ReactionReport {
+            ReactionReport.summarize(samples: (0..<count).map {
+                ReactionSample(index: $0, settleMs: 20, observeMs: 10, jevMs: 180, axSnapMs: 2, clickMs: 12, totalMs: 224,
+                               targetFound: true, hitTarget: $0 < landed)
+            }, asked: asked)
+        }
+        #expect(report(landed: 10).meetsTarget)
+        #expect(report(landed: 9).meetsTarget)
+        #expect(!report(landed: 8).meetsTarget)
+        #expect(!report(landed: 5).meetsTarget)
+        #expect(!report(landed: 3, of: 3).meetsTarget, "a run stopped after three clicks")
+    }
+
     @Test func reactionBenchRunsFullPipelineAndNeverClicksOutsideTargetFence() async {
         struct FakeTarget: ReactionTarget {
             let bounds: CGRect
