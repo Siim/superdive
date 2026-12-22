@@ -481,7 +481,7 @@ public enum BrainPrompt {
         output.append(app)
         output.append(" is already targeted (don't emit open_app for ")
         output.append(app)
-        output.append(").\n- Prefer Accessibility-friendly clicks (labelled controls) and typing into focused or labelled fields.\n- Name menu commands as `Menu > Item`.\n- These steps require the app in front (avoid them unless needed, as they need the user's OK): drags, right-clicks, double-clicks, scrolling, hover, opening menus, title-bar window controls, and document menu commands or ⌘ shortcuts for Undo, Save, Close, Print, and Copy/Paste in documents.\n- Adapt to the app's mode (Calculator in RPN mode: 1 2 Enter 7 ×) and never change its settings.")
+        output.append(").\n- Prefer Accessibility-friendly clicks (labelled controls) and typing into focused or labelled fields.\n- Name menu commands as `Menu > Item`.\n- These steps require the app in front (avoid them unless needed, as they need the user's OK): drags, right-clicks, double-clicks, scrolling, hover, drawings, opening menus, title-bar window controls, and document menu commands or ⌘ shortcuts for Undo, Save, Close, Print, and Copy/Paste in documents.\n- Adapt to the app's mode (Calculator in RPN mode: 1 2 Enter 7 ×) and never change its settings.")
     }
 
     /// Said when an app the user hides from Superdive is in front (`HiddenApps`): what the picture doesn't show, and how

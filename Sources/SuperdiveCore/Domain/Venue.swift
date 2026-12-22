@@ -2,8 +2,7 @@ import CoreGraphics
 import Foundation
 
 // Background mode (docs/background-mode.md): a task runs either in front, as always, or in one window of one other app
-// that may be covered or inactive, through Accessibility and events posted to that app's process. Nothing here is used
-// by the Pilot yet; the Pilot wires venues in BG7.
+// that may be covered or inactive, through Accessibility and events posted to that app's process.
 
 /// One window of one app that a background task acts in.
 public struct TargetWindow: Sendable, Equatable {
@@ -50,8 +49,7 @@ public enum AppClass: String, Codable, Sendable, Equatable, CaseIterable {
     /// One of `PilotSettings.sensitiveApps`: front only, by policy (the user watches every action there).
     case sensitive
 
-    /// Classes whose background behaviour no probe has measured. They run in front until a `superdive bgcheck` row
-    /// passes for the app (or the user opts the app in), and then with Accessibility only, never posted events.
+    /// Classes whose background behaviour no probe has measured. They run in front.
     public static let unmeasured: Set<AppClass> = [.chromium, .electron, .catalyst]
 
     /// Classes that never run in the background, whatever else holds.
@@ -145,9 +143,6 @@ public enum Technique: String, Sendable, Equatable, CaseIterable {
     /// A mouse click posted to the app's process with field 51 and the window location set (private). Native views that
     /// accept first mouse only, and only once the launch self-test passed.
     case postedClick
-    /// Starting an app through LaunchServices with activation off, never `Process`. Its window still lands just behind
-    /// the user's front window (measured), so `BackgroundPolicy` never picks it by itself: a launch needs the user's OK.
-    case launchInBackground
 }
 
 /// Thrown before anything happened: the step can't be done in the background. It is safe to do it in front instead.

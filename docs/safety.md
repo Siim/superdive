@@ -199,7 +199,7 @@ Windows are moved through Accessibility, without the pointer. Superdive reads ea
 
 Waiting out the 8 s loading limit re-plans without using up the re-plan budget (Brain turns and the time limit still apply). After 5 minutes of active running time, the HUD shows a dismissible reminder while the task keeps going.
 
-A click that didn't take effect may be tried once more, by the other method (a click instead of an Accessibility press or the other way round), only if it isn't risky and the target and focus haven't changed. Nothing else is repeated, typed text included: it is never selected and typed over by itself. If Superdive detects missing characters, or any other result can't be seen, the Brain re-plans from the screen.
+A click in the app in front that didn't take effect may be tried once more, by the other method (a click instead of an Accessibility press or the other way round), only if it isn't risky and the target and focus haven't changed. Nothing else is repeated, typed text included: it is never selected and typed over by itself. If Superdive detects missing characters, or any other result can't be seen, the Brain re-plans from the screen.
 
 ## What is sent where
 

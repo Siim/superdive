@@ -56,7 +56,7 @@ To run one suite, use its name: `swift test --filter SpeechGateTests`.
 |---|---|
 | Before you finish speaking it may open an app you named and move the pointer to a safe control you named. It never clicks, types or presses keys yet | `PilotSpeculationTests`: `midSentenceSafeClickTargetPreLocatesGlidesPointerAndHitsCacheOnCommit`, `safetyInvariantsHoldDuringSpeculation` |
 | If you change your mind in the same sentence, the plan is dropped. An app that is already open stays open | `PilotSpeculationTests`: `contradictionDropsSpeculativePlanAndPreventsRemainingSteps` |
-| With background mode on, it only plans while you speak | `PilotSpeculationTests`: `withBackgroundModeOnPreparingPlansButNeverOpensAnAppOrMovesThePointer` |
+| With background mode on, it plans nothing, opens nothing and leaves the pointer alone while you speak | `PilotBackgroundTests`: `noPictureOfTheUsersScreenIsSentForATaskItsWordsPlaceBehind`; `PilotSpeculationTests`: `withBackgroundModeOnPreparingNeverOpensAnAppOrMovesThePointer` |
 | Can start the Brain on a request that isn't a simple command, without waiting for Jev to sort it | `PilotRouterRaceTests`: `multiStepRequestStartsBrainTurnConcurrentlyBeforeRouterReturns` |
 | Can check one step and look for the next in one question to Jev | `PilotFasterLoopTests`: `combinedVerifyAndLookaheadLocateUsesOneJevCallInsteadOfTwo` |
 | The Fastest speed uses a quicker model, smaller pictures and shorter waits | `SpeedPresetTests`: `fastestPresetResolvesFasterModelLowEffortGlanceFramesAndShorterSettle` |

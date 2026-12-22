@@ -246,8 +246,6 @@ public enum BackgroundPolicy {
         public var teach: Bool
         /// Posted clicks are allowed: the launch self-test passed on this OS build and the setting is on (BG6).
         public var postedClicks: Bool
-        /// An unmeasured class (Chromium, Electron, Catalyst) was cleared for this app by a bgcheck row or the user.
-        public var classCleared: Bool
         /// The target window is both its app's focused (key) window and its main window. Posted keys go to that window
         /// whatever field 51 says, and AXMain on another window raises it over the user's windows (both measured on the
         /// fixture, where key and main were one window, so which of the two routes keys isn't known), so keys, menu
@@ -257,7 +255,7 @@ public enum BackgroundPolicy {
 
         public init(kind: StepKind, appClass: AppClass, target: Target = .none, keys: KeyChord? = nil,
                     commandItem: MenuCommand? = nil, teach: Bool = false, postedClicks: Bool = false,
-                    classCleared: Bool = false, keyWindow: Bool = false) {
+                    keyWindow: Bool = false) {
             self.kind = kind
             self.appClass = appClass
             self.target = target
@@ -265,7 +263,6 @@ public enum BackgroundPolicy {
             self.commandItem = commandItem
             self.teach = teach
             self.postedClicks = postedClicks
-            self.classCleared = classCleared
             self.keyWindow = keyWindow
         }
     }
@@ -317,6 +314,7 @@ public enum BackgroundPolicy {
         public static let documentCommand = "Undo, Save, Close and Print only work in front"
         public static let editInDocument = "in a document or web page, cut and paste only work in front"
         public static let clipboard = "the app's own Copy, Cut and Paste would use your clipboard"
+        public static let settings = "Superdive doesn't change app settings in the background"
         public static let globeKey = "globe-key shortcuts act on windows and the system"
         public static let otherWindow = "keys go to the app's front window, not this one"
         public static let otherWindowCommand = "menu commands act on the app's front window, not this one"
@@ -326,6 +324,9 @@ public enum BackgroundPolicy {
 
     /// ⌘ chords whose menu items are disabled while the app is in the background, with no Accessibility substitute.
     public static let documentCommandKeys: Set<String> = ["z", "s", "w", "p"]
+
+    /// ⌘, opens an app's settings, wherever its menu item is.
+    public static let settingsKey = KeyChord(modifiers: [.command], key: ",")
 
     /// The standard chords of the Apple menu, the app menu and window order: hide, quit, minimize, full screen, cycle
     /// through windows, log out, lock, force quit. Never in the background, whichever menu item the app gives them.
@@ -347,22 +348,9 @@ public enum BackgroundPolicy {
         case .opaque: return .foreground(reason: Reason.opaque)
         case .appKit, .webKit, .chromium, .electron, .catalyst: break
         }
-        if AppClass.unmeasured.contains(request.appClass), !request.classCleared {
-            return .foreground(reason: Reason.unmeasured)
-        }
-        let decision = table(request)
-        // A cleared unmeasured class gets Accessibility only: posted events are off until measured for it.
-        guard AppClass.unmeasured.contains(request.appClass), case .background(let techniques) = decision else {
-            return decision
-        }
-        let axOnly = techniques.filter { $0 != .postedKeys && $0 != .postedClick }
-        // What is left must still do the step: focusing a field types nothing by itself.
-        if !techniques.isEmpty, axOnly.allSatisfy(preparatory.contains) { return .foreground(reason: Reason.unmeasured) }
-        return .background(axOnly)
+        if AppClass.unmeasured.contains(request.appClass) { return .foreground(reason: Reason.unmeasured) }
+        return table(request)
     }
-
-    /// Techniques that only prepare an action and never do one by themselves.
-    static let preparatory: Set<Technique> = [.axFocus]
 
     /// The per-step table for a class that may run in the background.
     private static func table(_ request: Request) -> Decision {
@@ -417,6 +405,7 @@ public enum BackgroundPolicy {
         if let key = item.keyEquivalent, let edit = EditCommand(key), edit != .selectAll {
             return .foreground(reason: Reason.clipboard)
         }
+        if item.keyEquivalent == settingsKey { return .foreground(reason: Reason.settings) }
         guard request.keyWindow else { return .foreground(reason: Reason.otherWindowCommand) }
         return item.enabled ? .background([.axMenuItem]) : .foreground(reason: Reason.disabled(item.path))
     }
@@ -429,17 +418,15 @@ public enum BackgroundPolicy {
             if shape.isMenuItem { return .foreground(reason: Reason.menuItem) }
             if shape.opensMenu { return .foreground(reason: Reason.opensMenu) }
             if shape.isWindowControl { return .foreground(reason: Reason.windowCommand) }
-            // A mouse-down in a window that isn't key goes through AppKit's make-key path, which may order it front
-            // (unmeasured; AXMain did raise it, measured), so posted clicks aim only at the key window.
-            let clicks = request.postedClicks && request.keyWindow
-            if shape.hasPress {
-                // Posted clicks never reach web content (measured), so a web press has no second method.
-                let refire: [Technique] = clicks && !shape.inWebArea ? [.postedClick] : []
-                return .background([.axPress] + refire)
-            }
+            // A press is the only try: one that shows nothing may have worked all the same (a slow app, a change Jev can't
+            // see), and a click after it would be a second press.
+            if shape.hasPress { return .background([.axPress]) }
+            // Posted clicks never reach web content (measured).
             if shape.inWebArea { return .foreground(reason: Reason.webClick) }
             guard request.postedClicks else { return .foreground(reason: Reason.nativeClick) }
-            return clicks ? .background([.postedClick]) : .foreground(reason: Reason.otherWindowClick)
+            // A mouse-down in a window that isn't key goes through AppKit's make-key path, which may order it front
+            // (unmeasured; AXMain did raise it, measured), so posted clicks aim only at the key window.
+            return request.keyWindow ? .background([.postedClick]) : .foreground(reason: Reason.otherWindowClick)
         case .focus(nil), .none:
             return .foreground(reason: Reason.nativeClick)
         }

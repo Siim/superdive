@@ -74,25 +74,6 @@ private final class FakeUserInputState: UserInputStateReads {
     func anyMouseButtonPressed() -> Bool { state.withLock { $0.mousePressed } }
 }
 
-/// Fake launcher recording `launchInBackground` requests without touching LaunchServices.
-private final class FakeBackgroundLauncher: BackgroundAppLauncher {
-    struct Call: Sendable, Equatable {
-        var url: URL
-        var documents: [URL]
-    }
-    private let log = Mutex<[Call]>([])
-    let nextApp = LaunchedApp(pid: 8888, bundleID: "com.apple.calculator", bundleURL: nil, name: "Calculator", activated: false)
-
-    var calls: [Call] { log.withLock { $0 } }
-
-    func launch(at bundleURL: URL, opening documents: [URL]) async throws -> LaunchedApp {
-        log.withLock { $0.append(Call(url: bundleURL, documents: documents)) }
-        var app = nextApp
-        app.bundleURL = bundleURL
-        return app
-    }
-}
-
 /// Fake `Eyes` for testing capture-backed menu effect observation.
 private final class FakeChangedEyes: Eyes {
     private let changedFlag = Mutex<Bool>(false)
@@ -136,13 +117,12 @@ private struct SendableAX: @unchecked Sendable {
 }
 
 /// Shared harness for `BackgroundHandsTests`: `FakeCalculator` with its window key+main by default, fast test timings,
-/// and recording fakes for AX writes, posted events, modifier state, clipboard, and launcher.
+/// and recording fakes for AX writes, posted events, modifier state and clipboard.
 private struct Harness: @unchecked Sendable {
     let calculator: FakeCalculator
     let scoped: ScopedAccessibility
     let poster: RecordingProcessPoster
     let inputState: FakeUserInputState
-    let launcher: FakeBackgroundLauncher
     let brake: ActionBrake
     let clipboard: AgentClipboard
     let hands: BackgroundHands
@@ -168,7 +148,6 @@ private struct Harness: @unchecked Sendable {
         let scoped = ScopedAccessibility(target: target, reader: calc.tree, server: calc.server)
         let poster = RecordingProcessPoster()
         let inputState = FakeUserInputState()
-        let launcher = FakeBackgroundLauncher()
         let brake = ActionBrake()
         let clipboard = AgentClipboard(systemRead: systemClipboard)
         let hands = BackgroundHands(
@@ -177,7 +156,6 @@ private struct Harness: @unchecked Sendable {
             writer: calc.tree,
             poster: poster,
             inputState: inputState,
-            launcher: launcher,
             appClass: appClass,
             eyes: eyes,
             brake: brake,
@@ -193,7 +171,6 @@ private struct Harness: @unchecked Sendable {
         self.scoped = scoped
         self.poster = poster
         self.inputState = inputState
-        self.launcher = launcher
         self.brake = brake
         self.clipboard = clipboard
         self.hands = hands
@@ -349,6 +326,46 @@ private struct Harness: @unchecked Sendable {
 
         #expect(tree.performedActions.count == 1)
         #expect(CFEqual(tree.performedActions.first?.element, rpn))
+    }
+
+    /// What the Pilot presses for a menu command named by its path.
+    @Test func aPressOnAMenuCommandFoundByItsPathRunsItOnceWithoutOpeningItsMenu() async throws {
+        let h = Harness()
+        let tree = h.calculator.tree
+        let rpn = h.calculator.rpnMode
+        tree.onAction = { element, action in
+            if CFEqual(element, rpn), action == AX.press { tree.set(rpn, AX.menuItemMarkChar, nil) }
+            return .success
+        }
+        let found = try #require(await h.scoped.menuCommand(path: ["view", "RPN mode"]))
+        #expect(found.command.path == ["View", "RPN Mode"] && found.inKeyWindow && found.isChecked)
+
+        try await h.hands.perform(.press(found.element))
+        #expect(tree.performedActions.map(\.action) == [AX.press])
+        #expect(CFEqual(tree.performedActions.first?.element, rpn))
+        #expect(h.poster.events.isEmpty)
+    }
+
+    @Test func aPressOnAMenuCommandKeepsEveryRuleOfMenuCommands() async throws {
+        let h = Harness()
+        // Settings, wherever it is, a command that opens a window, a disabled one, and the app's own menu.
+        h.calculator.tree.add("AXMenuItem", parent: h.calculator.viewMenu, title: "Options",
+                              actions: ["AXPress"], extra: [AX.menuItemCmdChar: "," as NSString])
+        for path in [["View", "Options"], ["File", "New"], ["File", "Save As…"], ["Calculator", "Quit Calculator"]] {
+            let found = try #require(await h.scoped.menuCommand(path: path), "\(path)")
+            await #expect(throws: NeedsForeground.self, "\(path)") { try await h.hands.perform(.press(found.element)) }
+        }
+        #expect(await h.scoped.menuCommand(path: ["View", "Nothing Like It"]) == nil)
+        #expect(h.calculator.tree.performedActions.isEmpty)
+
+        // Another window of the app is its front one: the command would act there.
+        let behind = Harness(keyWindow: false)
+        let rpn = try #require(await behind.scoped.menuCommand(path: ["View", "RPN Mode"]))
+        #expect(!rpn.inKeyWindow)
+        await #expect(throws: NeedsForeground(reason: BackgroundPolicy.Reason.otherWindowCommand)) {
+            try await behind.hands.perform(.press(rpn.element))
+        }
+        #expect(behind.calculator.tree.performedActions.isEmpty)
     }
 
     @Test func axMenuItemObservesEffectViaEyesWhenNoVerifyOrMarkChange() async throws {
@@ -516,7 +533,6 @@ private struct Harness: @unchecked Sendable {
         let editedAfterInsert = try await h.hands.insertText("there", into: uiField, isDocument: false)
         #expect(AX.string(h.calculator.tree.attribute(field, AX.value)) == "hi there")
         #expect(editedAfterInsert == false)
-        #expect(h.hands.lastWriteEdited == false)
 
         // When AXSelectedText is unsupported on an unfocused native field, insertText falls back to AXValue append.
         h.calculator.tree.onSetAttribute = { _, attr, _ in
@@ -530,7 +546,6 @@ private struct Harness: @unchecked Sendable {
         let editedAfterSet = try await h.hands.setValue("fresh", on: uiField, isDocument: false)
         #expect(AX.string(h.calculator.tree.attribute(field, AX.value)) == "fresh")
         #expect(editedAfterSet == true)
-        #expect(h.hands.lastWriteEdited == true)
         #expect(h.poster.events.isEmpty)
     }
 
@@ -734,6 +749,40 @@ private struct Harness: @unchecked Sendable {
         #expect(AX.string(h5.calculator.tree.attribute(f5, AX.value)) == "hi")
     }
 
+    /// A busy app takes the keys in late: putting the text in another way by then would write it twice.
+    @Test func keysAnAppTakesInLateAreNotFollowedByTheSameTextAgain() async throws {
+        let h = Harness(config: Harness.fastConfig(keyVerifyTimeout: BackgroundHands.Config().keyVerifyTimeout))
+        let tree = h.calculator.tree
+        let field = SendableAX(raw: tree.add("AXTextField", parent: h.calculator.window,
+                                             frame: CGRect(x: 170, y: 470, width: 150, height: 24), identifier: "slow", value: ""))
+        tree.set(tree.app, AX.focusedUIElement, field.raw)
+        h.poster.onPost.withLock {
+            $0 = { count, _ in
+                // Both letters are down and up.
+                guard count == 4 else { return }
+                DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(200)) { tree.set(field.raw, AX.value, "ok" as NSString) }
+            }
+        }
+        let uiField = try #require(await h.scoped.element(identifier: "slow"))
+        try await h.hands.type("ok", into: uiField, isDocument: false)
+        #expect(AX.string(tree.attribute(field.raw, AX.value)) == "ok")
+        #expect(!tree.writtenAttributes.contains { $0.attribute == AX.selectedText || $0.attribute == AX.value })
+    }
+
+    /// Return sent it and the field is empty again: that isn't text that never arrived.
+    @Test func textThatWasSentIsNotPutInTheEmptyFieldAgain() async throws {
+        let h = Harness()
+        let tree = h.calculator.tree
+        let field = tree.add("AXTextField", parent: h.calculator.window,
+                             frame: CGRect(x: 170, y: 470, width: 150, height: 24), identifier: "message", value: "")
+        tree.set(tree.app, AX.focusedUIElement, field)
+        let uiField = try #require(await h.scoped.element(identifier: "message"))
+        try await h.hands.type("ok\n", into: uiField, isDocument: false)
+        #expect(h.poster.keyDowns.count == 3)
+        #expect(AX.string(tree.attribute(field, AX.value)) == "")
+        #expect(!tree.writtenAttributes.contains { $0.attribute == AX.selectedText || $0.attribute == AX.value })
+    }
+
     // MARK: axEditCommand & AgentClipboard (Rule 10)
 
     @Test func axEditCommandsUseAgentClipboardAndNeverChangeSystemPasteboard() async throws {
@@ -755,7 +804,6 @@ private struct Harness: @unchecked Sendable {
         // Paste before agent copied anything: reads user pasteboard read-only!
         try await h.hands.perform(.keys(KeyChord(modifiers: [.command], key: "v")))
         #expect(AX.string(h.calculator.tree.attribute(field, AX.value)) == "hello from-user")
-        #expect(h.hands.lastWriteEdited == false)
 
         // Select All sets AXSelectedTextRange to (0, length).
         h.calculator.tree.set(field, AX.numberOfCharacters, 15 as NSNumber)
@@ -821,44 +869,7 @@ private struct Harness: @unchecked Sendable {
         }
     }
 
-    // MARK: launchInBackground & unsupported actions
-
-    @Test func launchInBackgroundLaunchesWithoutActivationAndRefusesSensitiveOrGameOrOwnBundles() async throws {
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("bg5-launch-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: folder) }
-
-        func makeBundle(_ name: String, plist: [String: Any]) throws -> URL {
-            let app = folder.appendingPathComponent("\(name).app")
-            try FileManager.default.createDirectory(at: app.appendingPathComponent("Contents"), withIntermediateDirectories: true)
-            let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
-            try data.write(to: app.appendingPathComponent("Contents/Info.plist"))
-            return app
-        }
-
-        let calcURL = try makeBundle("Calc", plist: ["CFBundleIdentifier": "com.example.calc"])
-        let termURL = try makeBundle("Term", plist: ["CFBundleIdentifier": "com.apple.Terminal"])
-        let gameURL = try makeBundle("Game", plist: ["CFBundleIdentifier": "com.example.game",
-                                                     "LSApplicationCategoryType": "public.app-category.action-games"])
-        let selfURL = try makeBundle("Superdive", plist: ["CFBundleIdentifier": "com.haugas.superdive"])
-
-        let h = Harness(ownBundleID: "com.haugas.superdive")
-
-        let launched = try await h.hands.launchInBackground(bundleURL: calcURL)
-        #expect(!launched.activated)
-        #expect(h.launcher.calls.map(\.url) == [calcURL])
-
-        await #expect(throws: NeedsForeground(reason: BackgroundPolicy.Reason.sensitive)) {
-            _ = try await h.hands.launchInBackground(bundleURL: termURL)
-        }
-        await #expect(throws: NeedsForeground(reason: BackgroundPolicy.Reason.game)) {
-            _ = try await h.hands.launchInBackground(bundleURL: gameURL)
-        }
-        await #expect(throws: NeedsForeground.self) {
-            _ = try await h.hands.launchInBackground(bundleURL: selfURL)
-        }
-        #expect(h.launcher.calls.count == 1, "refused bundles never reached the launcher")
-    }
+    // MARK: unsupported actions
 
     @Test func unsupportedHandsActionsThrowNeedsForegroundWithZeroAXCalls() async {
         let h = Harness()
@@ -899,7 +910,7 @@ private struct Harness: @unchecked Sendable {
         #expect(config.focusPollInterval == .milliseconds(5))
         #expect(config.postActionFocusWindow == .milliseconds(12))
         #expect(config.focusWatch == .seconds(1))
-        #expect(config.keyVerifyTimeout == .milliseconds(50))
+        #expect(config.keyVerifyTimeout == .seconds(1))
     }
 
     @Test func focusSkipsPostActionFocusWindowWhenAlreadyFocused() async throws {

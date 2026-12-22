@@ -916,7 +916,8 @@ public enum ScopeGuard {
             let tail = AppMatcher.clean(String(bundleID.split(separator: ".").last ?? ""))
             if !tail.isEmpty, matchesSpacePrefix(cleaned, base: tail) { return tail }
         }
-        return nil
+        // An app may be named by its bundle ID too, and opens by it.
+        return name.contains(".") ? sensitiveCanonical(forBundleID: name, sensitiveApps: sensitiveApps) : nil
     }
 
     static func sensitiveCanonical(forBundleID bundleID: String, sensitiveApps: [String]) -> String? {

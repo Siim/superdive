@@ -82,7 +82,7 @@ Choose how Superdive listens in **Settings › Listening › Voice**:
 - **Push to talk.** Press Talk, speak, and press it again to send at once. Or hold Talk while you speak: a press held longer than about 0.4 seconds sends when you release it. You can also just finish: Superdive sends once it predicts you are done, or after a little over a second of silence. If it hears nothing for 10 seconds, the microphone closes.
 - **Wake phrase.** Like the open mic, but Superdive takes only requests that start with its name: "Superdive, open Notes" or "Hey Superdive, open Notes". During a task, "stop" or "wait" on its own needs no name: it stops or pauses the task at once. Going on does need it: say "Superdive, continue". The name is found in the written-out words, so with ElevenLabs your other speech goes there too.
 
-Your words appear in the HUD as you say them. Superdive never clicks, types or presses keys on half a sentence. To save time, it starts planning once your words have held still for a moment, and it may already open the app you named and move the pointer to a control you named. With [background mode](#background-mode) on it only plans. If no request comes of it, the plan is dropped, but an app it opened stays open.
+Your words appear in the HUD as you say them. Superdive never clicks, types or presses keys on half a sentence. To save time, it starts planning once your words have held still for a moment, and it may already open the app you named and move the pointer to a control you named. With [background mode](#background-mode) on it does none of this before you have finished. If no request comes of it, the plan is dropped, but an app it opened stays open.
 
 ### What the open mic takes as yours
 
@@ -412,7 +412,7 @@ With **Settings › Background mode › Work in the background when possible** (
 - Superdive draws its own pointer mark over the part of that window you can see, and leaves your pointer and keyboard alone.
 - The HUD shows "Working in Mail, behind your windows." and at the end "Done in Mail." with a **Show Mail** button. The app comes forward only when you click it.
 - Risky steps always wait for your answer, with a picture of the spot in the window.
-- Some steps need the app in front: right-clicks, drags, hovering, menus, and shortcuts such as Save and Undo. Superdive asks first, with **Bring forward** and **Not now**.
+- Some steps need the app in front: right-clicks, drags, hovering, drawings, opening a menu or a window, and commands such as Save and Undo. Superdive asks first, with **Bring forward** and **Not now**.
 - With **Never ask (fully automatic)**, your own tasks ask for neither.
 - Of what you do, only what you do in that app pauses the task. **Escape twice stops it only in that app or in the HUD. The HUD's Stop button always works.**
 - Sensitive apps, games, Screen Sharing and the apps you list under **Always in front** always work in front.

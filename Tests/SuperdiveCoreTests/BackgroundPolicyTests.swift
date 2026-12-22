@@ -77,7 +77,7 @@ private func items(for chord: KeyChord?) -> [MenuCommand?] {
     return Array(commandItems.prefix(2))
 }
 
-/// Every request over StepKind × AppClass × target × key chord × menu item × the three switches.
+/// Every request over StepKind × AppClass × target × key chord × menu item × the two switches.
 private func everyRequest() -> [BackgroundPolicy.Request] {
     var requests: [BackgroundPolicy.Request] = []
     for kind in StepKind.allCases {
@@ -85,10 +85,10 @@ private func everyRequest() -> [BackgroundPolicy.Request] {
             for target in allTargets {
                 for keys in kind == .key ? chords : [nil] {
                     for item in kind == .key ? items(for: keys) : [commandItems[1]] {
-                        for flags in 0..<8 {
+                        for flags in 0..<4 {
                             requests.append(BackgroundPolicy.Request(
                                 kind: kind, appClass: appClass, target: target, keys: keys, commandItem: item, teach: false,
-                                postedClicks: flags & 1 != 0, classCleared: flags & 2 != 0, keyWindow: flags & 4 == 0))
+                                postedClicks: flags & 1 != 0, keyWindow: flags & 2 == 0))
                         }
                     }
                 }
@@ -307,7 +307,6 @@ private func menuItem(of request: BackgroundPolicy.Request) -> MenuCommand? {
         // A launched app's window, and a running app's new window or sheet, lands just behind the user's front window,
         // above all their others (measured): launching and window-opening commands always ask.
         let bad = breaking { request, decision in
-            if decision.techniques.contains(.launchInBackground) { return false }
             if request.kind == .openApp { return decision.isForeground }
             // A submenu's leaves (Open Recent, Share) and Help's items open windows or apps whatever their title says.
             guard let item = menuItem(of: request), item.opensWindow || item.path.count > 2 || item.inHelpMenu else {
@@ -465,15 +464,21 @@ private func menuItem(of request: BackgroundPolicy.Request) -> MenuCommand? {
         #expect(bad.isEmpty, examples(bad))
     }
 
-    @Test func unmeasuredClassesRunInFrontUntilClearedAndThenOnlyWithAccessibility() {
+    @Test func unmeasuredClassesRunInFront() {
         let bad = breaking { request, decision in
             guard AppClass.unmeasured.contains(request.appClass) else { return true }
-            if !request.classCleared {
-                // A point step is the user's either way.
-                let reason = request.kind == .point ? BackgroundPolicy.Reason.teach : BackgroundPolicy.Reason.unmeasured
-                return decision == .foreground(reason: reason)
-            }
-            return !decision.techniques.contains(.postedKeys) && !decision.techniques.contains(.postedClick)
+            // A point step is the user's either way.
+            let reason = request.kind == .point ? BackgroundPolicy.Reason.teach : BackgroundPolicy.Reason.unmeasured
+            return decision == .foreground(reason: reason)
+        }
+        #expect(bad.isEmpty, examples(bad))
+    }
+
+    /// A press that shows nothing may have worked, and a click after it would press again. (Typing has a ladder, which looks
+    /// at the field in between.)
+    @Test func aClickOrAMenuCommandHasOneWayAndNoSecondTry() {
+        let bad = breaking { request, decision in
+            ![.click, .key].contains(request.kind) || decision.techniques.count <= 1
         }
         #expect(bad.isEmpty, examples(bad))
     }
@@ -485,16 +490,12 @@ private func menuItem(of request: BackgroundPolicy.Request) -> MenuCommand? {
             for target in [BackgroundPolicy.Target.element(secure), .focus(secure)] {
                 // In the key window too, where keys and edit commands would otherwise go.
                 for keyWindow in [false, true] {
-                    for classCleared in [false, true] {
-                        let type = BackgroundPolicy.Request(kind: .type, appClass: appClass, target: target,
-                                                            classCleared: classCleared, keyWindow: keyWindow)
-                        #expect(BackgroundPolicy.decide(type).isForeground)
-                        for keys in ["a", "return", "cmd+a", "cmd+c", "cmd+x", "cmd+v"] {
-                            let key = BackgroundPolicy.Request(kind: .key, appClass: appClass, target: target,
-                                                               keys: KeyChord(parsing: keys), commandItem: ordinary,
-                                                               classCleared: classCleared, keyWindow: keyWindow)
-                            #expect(BackgroundPolicy.decide(key).isForeground, "\(keys) \(appClass) keyWindow \(keyWindow)")
-                        }
+                    let type = BackgroundPolicy.Request(kind: .type, appClass: appClass, target: target, keyWindow: keyWindow)
+                    #expect(BackgroundPolicy.decide(type).isForeground)
+                    for keys in ["a", "return", "cmd+a", "cmd+c", "cmd+x", "cmd+v"] {
+                        let key = BackgroundPolicy.Request(kind: .key, appClass: appClass, target: target,
+                                                           keys: KeyChord(parsing: keys), commandItem: ordinary, keyWindow: keyWindow)
+                        #expect(BackgroundPolicy.decide(key).isForeground, "\(keys) \(appClass) keyWindow \(keyWindow)")
                     }
                 }
             }
@@ -528,7 +529,7 @@ private func menuItem(of request: BackgroundPolicy.Request) -> MenuCommand? {
     @Test(arguments: [
         // (shape, posted clicks on, expected)
         (ElementShape(hasPress: true), false, BackgroundPolicy.Decision.background([.axPress])),
-        (ElementShape(hasPress: true), true, .background([.axPress, .postedClick])),
+        (ElementShape(hasPress: true), true, .background([.axPress])),
         (ElementShape(hasPress: true, inWebArea: true), true, .background([.axPress])),
         (ElementShape(hasPress: false), true, .background([.postedClick])),
         (ElementShape(hasPress: false), false, .foreground(reason: BackgroundPolicy.Reason.nativeClick)),
@@ -602,6 +603,7 @@ private func menuItem(of request: BackgroundPolicy.Request) -> MenuCommand? {
         }
         // Select All only selects.
         #expect(click(["Edit", "Select All"], "cmd+a") == .background([.axMenuItem]))
+        #expect(click(["Ansicht", "Einstellungen"], "cmd+,") == .foreground(reason: BackgroundPolicy.Reason.settings))
     }
 
     @Test func commandKeysWithoutAnEnabledMenuItemAsk() throws {
@@ -629,13 +631,6 @@ private func menuItem(of request: BackgroundPolicy.Request) -> MenuCommand? {
         #expect(decide(.element(ElementShape(inWebArea: true))) == .background([.axFocus, .postedKeys]))
         #expect(decide(.focus(nil)) == .foreground(reason: BackgroundPolicy.Reason.noFocus))
         #expect(decide(.none) == .foreground(reason: BackgroundPolicy.Reason.noFocus))
-        // A cleared Catalyst app types with Accessibility only, never posted keys.
-        var cleared = BackgroundPolicy.Request(kind: .type, appClass: .catalyst, target: .element(ElementShape()), keyWindow: true)
-        cleared.classCleared = true
-        #expect(BackgroundPolicy.decide(cleared) == .background([.axFocus, .axInsertText]))
-        // ... and a document there would need posted keys, so it asks.
-        cleared.target = .element(ElementShape(isDocument: true))
-        #expect(BackgroundPolicy.decide(cleared) == .foreground(reason: BackgroundPolicy.Reason.unmeasured))
     }
 
     @Test(arguments: [
@@ -664,7 +659,7 @@ private func menuItem(of request: BackgroundPolicy.Request) -> MenuCommand? {
         #expect(BackgroundPolicy.decide(web) == .background([.axPress]))
         let toolbar = BackgroundPolicy.Request(kind: .click, appClass: .webKit, target: .element(ElementShape(hasPress: true)),
                                                postedClicks: true, keyWindow: true)
-        #expect(BackgroundPolicy.decide(toolbar) == .background([.axPress, .postedClick]))
+        #expect(BackgroundPolicy.decide(toolbar) == .background([.axPress]))
     }
 
     // MARK: Shapes, paths and commands

@@ -827,8 +827,8 @@ public actor Pilot {
     ///   never over a sensitive app, system prompt, or secure input. Nothing that clicks, types, presses keys,
     ///   scrolls, drags, points, waits, says, or is risky ever runs before commit. The pointer may glide to a safe
     ///   control the words name (`preLocateAndGlide`). It emits no events and never asks the Guard before commit.
-    /// - With background mode on it only plans (`actsAhead`): no app comes to the front and the pointer stays the
-    ///   user's, as the finished request may well run behind their windows.
+    /// - With background mode on it plans nothing and does nothing (`actsAhead`): the finished request may well run
+    ///   behind the user's windows, and then no picture of theirs is sent. It only looks a named control up, on this Mac.
     /// - A newer partial that extends the current prefix preserves already-completed leading steps; one that
     ///   contradicts or diverges from it drops the previous speculation immediately.
     /// - `run` adopts the speculation on an exact match or a non-contradicting prefix extension (continuing the Brain
@@ -1006,6 +1006,9 @@ public actor Pilot {
             // Trailing joiner after a locked click clause ("click Compose and"): pre-located & glided; wait for remainder.
             return
         }
+
+        // Only the finished request says where it runs, and what the Brain gets to see (`mayRunBehind`).
+        if settings.backgroundMode, ports.stage != nil { return }
 
         // Brain-planned partial: requires at least `minimumWords` (3) words.
         guard trimmed.split(whereSeparator: \.isWhitespace).count >= SpeculationPrefix.minimumWords else { return }
@@ -2313,11 +2316,12 @@ public actor Pilot {
                             }
                         }
                     }
-                } else if turns < settings.maxTurns, await canRaceRouter() {
+                } else if turns < settings.maxTurns, !mayRunBehind(request), await canRaceRouter() {
                     // Streaming Brain (cold or matching warm session): race Turn 1 concurrently with the Jev Router at t ≈ 0.
                     first = try await raceRouterAndBrain(request: request, task: task, deep: deep, apps: apps)
                 } else {
-                    // One-shot Brain, carried warm session, or maxTurns == 0: run Router first, then Turn 1.
+                    // One-shot Brain, carried warm session, maxTurns == 0, or a task the Router may still place behind
+                    // the user's windows: run Router first, then Turn 1.
                     let (route, elapsed) = await callRouter(request, apps: apps)
                     try Task.checkCancellation()
                     if let route { recordRoute(route, elapsed: elapsed) }
@@ -2555,6 +2559,13 @@ public actor Pilot {
         return outcome
     }
 
+    /// Whether the Router may still place `request` behind the user's windows (`maybePromoteToBackground`). Until it has
+    /// answered, nobody gets a picture of the user's screen.
+    private func mayRunBehind(_ request: String) -> Bool {
+        settings.backgroundMode && ports.stage != nil
+            && !Grammar.isTeachRequest(request) && !Grammar.refersToUserScreen(request)
+    }
+
     /// Whether Turn 1 may race concurrently with the Jev Router: requires a streaming Brain and either no parked
     /// warm session or one matching the current Brain/instructions that supports per-turn effort or is at default
     /// (`low`) or `medium` effort.
@@ -2607,9 +2618,8 @@ public actor Pilot {
     /// app's background venue before the Brain starts planning.
     @discardableResult
     private func maybePromoteToBackground(request: String, route: Route) async -> Bool {
-        guard venue == .foreground, settings.backgroundMode, let stage = ports.stage,
+        guard venue == .foreground, mayRunBehind(request), let stage = ports.stage,
               route.intent != .openApp, route.intent != .point,
-              !Grammar.isTeachRequest(request), !Grammar.refersToUserScreen(request),
               let app = route.app, (route.appProbability ?? 0) >= settings.routeThreshold,
               let chosen = await resolveBackgroundVenue(appName: app, stage: stage) else {
             return false
@@ -4163,7 +4173,7 @@ public actor Pilot {
     private func perform(_ step: Step, nextStepIndex: Int?, userDirected: Bool, explicitOnly: Bool) async throws -> StepResult {
         if case .background(let target) = venue {
             switch step.kind {
-            case .scroll, .drag, .rightClick, .doubleClick, .point:
+            case .scroll, .drag, .rightClick, .doubleClick, .point, .draw:
                 if case .foreground(let reason) = BackgroundPolicy.decide(
                     .init(kind: step.kind, appClass: venueAppClass, keyWindow: true)) {
                     throw NeedsForeground(reason: reason)
@@ -4219,9 +4229,12 @@ public actor Pilot {
             // Asked for before anything else about it is (`CGEventHands` refuses to open one too).
             if let hidden = await hiddenApp(called: app) { throw HiddenAppInTheWay(app: hidden, wanted: true) }
             let front = await accessibility.frontmostApp()
+            // By the app it would open: a step may give only part of a name.
+            var opening = step
+            opening.app = AppMatcher.match(app, in: await ports.apps.appNames()) ?? step.app
             // "The hidden app" opens nothing: Hands ask about the one in front.
             let drift = app == AppInfo.hiddenAppName ? nil
-                : ScopeGuard.check(step, scope: requestScope, app: front, initialApp: initialApp,
+                : ScopeGuard.check(opening, scope: requestScope, app: front, initialApp: initialApp,
                                    sensitiveApps: allSensitiveApps, userDirected: userDirected)
             // Don't re-run a leading `open_app` that already completed speculatively if that app is still in front.
             if !step.risky, drift == nil,
@@ -4534,7 +4547,7 @@ public actor Pilot {
                 if let existing = place.window {
                     windowTitle = existing
                 } else {
-                    windowTitle = await ports.accessibility.focusedWindowTitle()
+                    windowTitle = await accessibility.focusedWindowTitle()
                 }
                 if SafetyRules.isPaymentPage(window: windowTitle, app: front?.name) {
                     payment = true
@@ -4545,7 +4558,7 @@ public actor Pilot {
             } else {
                 payment = false
             }
-            let recipient = isSend && !payment ? await ports.accessibility.recipientFieldValue() : nil
+            let recipient = isSend && !payment ? await accessibility.recipientFieldValue() : nil
             let newRecipient = isSend && !payment ? isNewRecipient(recipient) : false
             // Deletes and sends by key are risky by rule, whatever the plan says, in the app in front or the one with
             // the keyboard focus, and so is a delete after select-all unless it only clears a text field. Deleting
@@ -4680,6 +4693,7 @@ public actor Pilot {
         guard let target = step.target else { return .replan("The step had no target.") }
         if case .background(let window) = venue, step.kind == .click, let path = MenuPath.parse(target),
            let result = try await backgroundMenuCommand(step, target: target, path: path, window: window,
+                                                        nextStepIndex: nextStepIndex, userDirected: userDirected,
                                                         explicitOnly: explicitOnly) {
             return result
         }
@@ -4859,7 +4873,7 @@ public actor Pilot {
             if let given {
                 let now = await destination(of: located)
                 let landing = await landing(at: located.point)
-                let currentRecipient = sends ? await ports.accessibility.recipientFieldValue() : nil
+                let currentRecipient = sends ? await accessibility.recipientFieldValue() : nil
                 elsewhere = (window: now.window, owners: now.owners, landing: landing, recipient: currentRecipient) != given
             }
             // So is a delete whose selection the user changed while the Guard asked (a countdown is long): several
@@ -4885,12 +4899,13 @@ public actor Pilot {
             }
             emit(.target(rect, label: label ?? target))
             let action = venue != .foreground
-                ? Self.backgroundClickAction(step.kind, point: located.point, element: located.element, refire: false)
+                ? Self.backgroundClickAction(point: located.point, element: located.element)
                 : Self.clickAction(step.kind, point: located.point, element: located.element, preferPress: false)
             // A click that shows no effect may go once more by the other method (`Refire`), when there is one: the
             // same actuation twice would be a second click. The focus is read first, to tell whether the click moved it.
+            // Behind the user's windows there is none (`BackgroundPolicy`): a press there may have worked unseen.
             let other = venue != .foreground
-                ? Self.backgroundClickAction(step.kind, point: located.point, element: located.element, refire: true)
+                ? action
                 : Self.clickAction(step.kind, point: located.point, element: located.element, preferPress: true)
             let before = !risky && step.doneWhen != nil && other != action ? await readFocus() : nil
             // A send counts as fired once any part of it lands (a double-click cut off after its first click), as it
@@ -5320,7 +5335,7 @@ public actor Pilot {
                 emit(.target(rect, label: label ?? item.target))
                 let action = venue == .foreground
                     ? Self.clickAction(.click, point: item.located.point, element: item.located.element, preferPress: false)
-                    : Self.backgroundClickAction(.click, point: item.located.point, element: item.located.element, refire: false)
+                    : Self.backgroundClickAction(point: item.located.point, element: item.located.element)
                 riskyInFlight = risky || Self.sends(item.target)
                 do {
                     try await fire(action, pauseMark: mark, begun: !clicked.isEmpty, cursorHint: rect)
@@ -5346,51 +5361,129 @@ public actor Pilot {
         }
     }
 
-    /// Background menu command named by its path ("View > RPN Mode"): found through `ScopedAccessibility.labelled`
-    /// without opening any menu, validated by `BackgroundPolicy`, and pressed via AXPress (never re-fired). Returns nil
-    /// when no menu item matches so normal visual grounding runs.
+    /// A menu command named by its path ("View > RPN Mode"), found and pressed once without opening its menu. Where it is
+    /// and what it is comes from the app (`Accessibility.menuCommand`), so `BackgroundPolicy` has its say before anyone is
+    /// asked about it. Then it is judged as a click on it would be. Nil when the app has no such command, so the step looks
+    /// for it on the screen.
     private func backgroundMenuCommand(_ step: Step, target: String, path: [String], window: TargetWindow,
-                                       explicitOnly: Bool) async throws -> StepResult? {
-        let candidates = await accessibility.labelled(target, near: nil)
-        guard let item = candidates.first(where: { $0.role == "AXMenuItem" }) else { return nil }
-        let top = path[0].trimmingCharacters(in: .whitespacesAndNewlines)
-        let barIndex: Int = if top.caseInsensitiveCompare("Apple") == .orderedSame {
-            0
-        } else if Self.sameApp(top, window.app.name) {
-            1
-        } else {
-            2
-        }
-        let command = MenuCommand(path: path, enabled: item.isEnabled, barIndex: barIndex,
-                                  inWindowMenu: MenuCommand.isWindowMenu(title: top, keyEquivalents: []),
-                                  inHelpMenu: MenuCommand.isHelpMenu(title: top, isLast: false, holdsSearchField: false))
-        if case .foreground(let reason) = BackgroundPolicy.decide(
-            .init(kind: .click, appClass: venueAppClass, target: .menuCommand(command), keyWindow: true)) {
-            throw NeedsForeground(reason: reason)
-        }
-        let apps = [window.app.bundleID, item.ownerBundleID]
-        if SafetyRules.isSystemPrompt(apps) { throw SuperdiveError.refused(SafetyRules.promptMessage) }
-        if let refusal = SafetyRules.refusal(control: item.label, target: target, apps: apps) {
-            throw SuperdiveError.refused(refusal)
-        }
-        let risky = step.risky || RiskWords.isRisky(item.label)
-        if risky || isSensitive(window.app, owners: [item.ownerBundleID]) {
-            guard try await approve(Self.asFound(step, label: item.label, owners: [item.ownerBundleID], app: window.app),
-                                    risky: risky, app: window.app, owners: [item.ownerBundleID],
-                                    explicitOnly: explicitOnly) else {
-                return .declined
+                                       nextStepIndex: Int?, userDirected: Bool, explicitOnly: Bool) async throws -> StepResult? {
+        if let problem = try await readyUnaimed(focusMatters: false, display: step.display) { return problem }
+        var mark = checkMark
+        var clearance = Clearance()
+        /// The window (the conversation or document) the last OK was given in.
+        var approvedWindow: String?
+        var asks = 0
+        while true {
+            guard let found = await accessibility.menuCommand(path: path) else { return nil }
+            if case .foreground(let reason) = BackgroundPolicy.decide(
+                .init(kind: .click, appClass: venueAppClass, target: .menuCommand(found.command), keyWindow: found.inKeyWindow)) {
+                throw NeedsForeground(reason: reason)
             }
+            let app = window.app
+            let owners = [found.element.ownerBundleID]
+            let label = found.command.path.last
+            // Its shortcut says what it does in every language (⇧⌘D sends in Mail).
+            let chord = found.command.keyEquivalent
+            if SafetyRules.isSystemPrompt([app.bundleID] + owners) { throw SuperdiveError.refused(SafetyRules.promptMessage) }
+            if let refusal = SafetyRules.refusal(control: label, target: target, apps: [app.bundleID] + owners) {
+                throw SuperdiveError.refused(refusal)
+            }
+            // A check mark: the mode may be on already, and choosing it again would turn it off.
+            if found.isChecked, let doneWhen = step.doneWhen, !clearance.asked {
+                let start = now()
+                let observation = try await observe(after: lastAction, detail: settings.verifyDetail, display: step.display)
+                noteObserved(observation)
+                let observed = now()
+                let verdict = try await ports.reflexes.verdict(ReflexAsk(doneWhen: doneWhen), in: observation)
+                let answered = now()
+                usage = usage + verdict.usage
+                report(.look, observe: start.duration(to: observed), reflex: observed.duration(to: answered))
+                let isOn = (verdict.done ?? 0) >= settings.doneThreshold
+                diagnosticsRun?.recordJevCall(kind: .look, stepKind: .click, stepIndex: currentStepIndex,
+                                              observe: start.duration(to: observed), jev: observed.duration(to: answered),
+                                              usage: verdict.usage, passed: isOn, appClass: classify(app))
+                if isOn { return .skipped }
+            }
+            let drift = ScopeGuard.check(step, scope: requestScope, label: label, app: app, owners: owners,
+                                         initialApp: initialApp, sensitiveApps: allSensitiveApps, userDirected: userDirected)
+            let flagged = step.risky || RiskWords.isRisky(found.element.label) || drift != nil
+                || chord.map { SafetyRules.isRisky($0, app: app.bundleID) } ?? false
+            let deletes = SafetyRules.deletesSelection(label: label, target: target)
+            let many = deletes ? await manyItemsSelected(in: app, unreadMayBeMany: true) : nil
+            var rawFindings = step.text.map { SafetyRules.sensitiveData(in: $0).map(\.finding) } ?? []
+            if SafetyRules.sendsContent(label: label, target: target) {
+                rawFindings += typedSensitive + (await focusedSensitiveFindings())
+            } else if step.risky {
+                rawFindings += typedSensitive
+            }
+            let sensitiveFindings = SensitiveDataScanner.unique(rawFindings)
+            let title = await accessibility.focusedWindowTitle()
+            var payment = SafetyRules.isPaymentControl(label: label, target: target)
+            if !payment, SafetyRules.mayConfirmPayment(step: step, label: label, flagged: flagged) {
+                payment = SafetyRules.isPaymentPage(window: title, elements: await paymentElements(for: app), app: app.name)
+            }
+            let sends = !payment && (RiskWords.sends(label) || Self.sends(target)
+                || chord.map { SafetyRules.isSendChord($0, app: app.bundleID) } ?? false)
+            let recipient = sends ? await accessibility.recipientFieldValue() : nil
+            let risky = flagged || many != nil || payment || !sensitiveFindings.isEmpty
+            let explicitly = many != nil || payment || (sends && isNewRecipient(recipient)) || !sensitiveFindings.isEmpty || drift != nil
+            let sensitive = explicitly || isSensitive(app, owners: owners)
+            let place = Focus.steadyTitle(title)
+            let sendRecord = sends || (risky && RiskWords.describesSendResult(step.doneWhen))
+                ? Self.clickSendStep(step, target: target, label: label, app: app) : nil
+            pendingSendStep = sendRecord
+            if clearance.needsAsking(risky: risky, sensitive: sensitive, many: many, recipient: recipient,
+                                     sensitiveFindings: sensitiveFindings)
+                || ((risky || sensitive) && place != approvedWindow) {
+                asks += 1
+                if asks > settings.maxRetries + 1 { return .replan("\(target) kept changing.", look: true) }
+                var asked = Self.asFound(step, label: MenuPath.text(found.command.path), owners: owners, app: app)
+                if let many { asked.target = "\(asked.target ?? target) (\(many.deleting))" }
+                if !sensitiveFindings.isEmpty {
+                    asked = Self.highlightingSensitive(asked, findings: sensitiveFindings)
+                    emit(.note(Self.sensitiveNote(sensitiveFindings)))
+                }
+                guard try await approve(asked, risky: risky, app: app, owners: owners,
+                                        sensitiveContext: !sensitiveFindings.isEmpty, explicitly: explicitly,
+                                        hand: payment ? .payment : many != nil ? .severalItems : nil,
+                                        drift: drift, explicitOnly: explicitOnly) else {
+                    if let sendRecord { recordSendBlocked(sendRecord) }
+                    return .declined
+                }
+                clearance.cleared(risky: risky, sensitive: sensitive, many: many, recipient: recipient,
+                                  sensitiveFindings: sensitiveFindings,
+                                  mode: confirmMode(sensitive: sensitive, explicitOnly: explicitOnly || drift != nil))
+                approvedWindow = place
+                // The OK may take long: it is judged again on what is there now, and asks again only if that changed.
+                if risky || sensitive { continue }
+            }
+            riskyInFlight = risky || sends
+            sendInFlight = sendRecord
+            unclassifiedRiskyInFlight = (riskyInFlight && sendRecord == nil && !deletes) ? step.summary : nil
+            do {
+                try await fire(.press(found.element, clickIfFails: false), pauseMark: mark)
+            } catch is Interrupted {
+                // In front since: it is clicked there like anything else on the screen.
+                guard venue != .foreground else { return nil }
+                switch try await reobserve(app: app, focusMatters: false, display: step.display) {
+                case .problem(let result): return result
+                case .ready(let fresh): mark = fresh
+                }
+                continue
+            }
+            if risky || sends { firedRisky = true }
+            if sends { rememberApprovedRecipient(recipient) }
+            let firedSendIndex = sendRecord != nil ? sentSteps.indices.last : nil
+            lastActedLabel = label
+            report(.click, act: lastActDuration)
+            diagnosticsRun?.recordAction(stepKind: .click, stepIndex: currentStepIndex, act: lastActDuration,
+                                         risky: risky || sends, appClass: classify(app))
+            let result = try await verifyDone(step, nextStepIndex: nextStepIndex, refire: nil)
+            if result == .done, step.doneWhen != nil, let firedSendIndex {
+                sentSteps[firedSendIndex].status = .verified
+            }
+            return result
         }
-        riskyInFlight = risky || Self.sends(target)
-        do {
-            try await fire(.press(item, clickIfFails: false), pauseMark: checkMark)
-        } catch is Interrupted {
-            return .replan("The screen changed before running \(target).", look: true)
-        }
-        if risky || Self.sends(target) { firedRisky = true }
-        report(.click, act: lastActDuration)
-        // Menu commands are never re-fired.
-        return try await verifyDone(step, refire: nil)
     }
 
     /// A drag through the step's path, placed on the screenshot its turn was planned on (`turnLook`): the path is
@@ -5831,7 +5924,7 @@ public actor Pilot {
             let appChanged = await frontmostChanged(from: app)
             let recipientChanged: Bool
             if sends && !payment {
-                recipientChanged = await ports.accessibility.recipientFieldValue() != recipient
+                recipientChanged = await accessibility.recipientFieldValue() != recipient
             } else {
                 recipientChanged = false
             }
@@ -5850,7 +5943,7 @@ public actor Pilot {
             }
         } else if let place, !mailComposeBody, await drifted(from: app, focus: place) {
             return .replan(Self.driftedReason, look: true)
-        } else if sends && !payment, await ports.accessibility.recipientFieldValue() != recipient {
+        } else if sends && !payment, await accessibility.recipientFieldValue() != recipient {
             guard moved < settings.maxRetries else { return .replan("The recipient changed before typing.") }
             return try await typeStep(step, nextStepIndex: nextStepIndex, userDirected: userDirected,
                                       explicitOnly: explicitOnly, moved: moved + 1)
@@ -7687,7 +7780,7 @@ public actor Pilot {
 
     /// Sensitive findings currently sitting in the focused text field (when readable; secure fields return nil).
     private func focusedSensitiveFindings() async -> [SensitiveDataScanner.Finding] {
-        guard let value = await ports.accessibility.focusedValue(), !value.isEmpty else { return [] }
+        guard let value = await accessibility.focusedValue(), !value.isEmpty else { return [] }
         return SensitiveDataScanner.scan(value).map(\.finding)
     }
 
@@ -7775,6 +7868,7 @@ public actor Pilot {
             let finished = ContinuousClock.now
             lastAction = finished
             lastActDuration = started.duration(to: finished)
+            if let pending = sendInFlight { recordSendFired(pending) }
             if riskyInFlight { firedRisky = true }
             inTheWay = nil
             focus = nil
@@ -8825,15 +8919,10 @@ public actor Pilot {
         }
     }
 
-    /// Background click actuation order (docs/background-mode.md): AXPress first (native and Safari web buttons),
-    /// with posted click as the single re-fire alternative on native controls only (never web content).
-    static func backgroundClickAction(_ kind: StepKind, point: CGPoint, element: UIElement?, refire: Bool) -> Action {
-        if let element, element.actions.contains("AXPress") {
-            if refire, !element.inWebArea {
-                return .click(at: point, button: .left, count: 1)
-            }
-            return .press(element, clickIfFails: false)
-        }
+    /// How background mode clicks (docs/background-mode.md): an AXPress where the control takes one, else a click for
+    /// `BackgroundHands` to place. Once either way.
+    static func backgroundClickAction(point: CGPoint, element: UIElement?) -> Action {
+        if let element, element.actions.contains("AXPress") { return .press(element, clickIfFails: false) }
         return .click(at: point, button: .left, count: 1)
     }
 
