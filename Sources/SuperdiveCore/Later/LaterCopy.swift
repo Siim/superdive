@@ -275,7 +275,7 @@ public struct LaterCopy: Sendable {
     public func fact(_ condition: String) -> String {
         let words = LaterWords(condition)
         let now = ["replies": "has replied", "answers": "has answered", "responds": "has responded", "writes": "has written", "get": "got", "comes": "has come",
-                   "vastab": "vastas", "kirjutab": "kirjutas", "lõpetab": "lõpetas", "lõppeb": "lõppes", "saabub": "saabus", "ilmub": "ilmus", "tuleb": "tuli",
+                   "vastab": "vastas", "kirjutab": "kirjutas", "lõpetab": "lõpetas", "lõpeb": "lõppes", "lõpevad": "lõppesid", "lõppeb": "lõppes", "saabub": "saabus", "ilmub": "ilmus", "tuleb": "tuli",
                    "muutub": "muutus", "ebaõnnestub": "ebaõnnestus", "õnnestub": "õnnestus", "peatub": "peatus", "algab": "algas", "valmib": "sai valmis",
                    "avaneb": "avanes", "sulgub": "sulgus", "jõuab": "jõudis"]
         var said = echoed(condition)

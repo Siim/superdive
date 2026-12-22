@@ -401,13 +401,14 @@ final class LaterCenter {
     }
 
     /// "Wait", "not now", "hiljem". One that repeats skips this time. A one-time one was put off, not called off: it counts
-    /// down again in ten minutes, or at the time the user said. That one is kept for one that repeats too, once.
+    /// down again in ten minutes, or at the time the user said. That one is kept for one that repeats too, once, unless it
+    /// comes up by then anyway: "not now, tomorrow" to a daily one.
     @discardableResult
     func putOff(until: Date? = nil) -> String? {
         guard let schedule = takeShown() else { return nil }
         let now = ports.now()
         if schedule.when.repeats {
-            guard let until, book.add(Schedule(request: schedule.request, context: schedule.context, when: .moment(until), estonian: schedule.estonian, createdAt: now)) else {
+            guard let until, next(of: schedule).map({ $0 > until + Self.putOffFor }) ?? true, book.add(Schedule(request: schedule.request, context: schedule.context, when: .moment(until), estonian: schedule.estonian, createdAt: now)) else {
                 return skipped(schedule)
             }
         }

@@ -92,10 +92,10 @@ public enum SpokenTime {
         return best?.match
     }
 
-    /// "17.30", written like a date or a version, and an hour all the same: there is no thirtieth month.
+    /// "17.30" and "17.00", written like a date or a version, and an hour all the same: there is no thirtieth month.
     static func isWrittenHour(_ word: String) -> Bool {
         guard let match = word.wholeMatch(of: /([0-9]{1,2})\.([0-9]{2})/), let hour = Int(match.1), let minute = Int(match.2) else { return false }
-        return hour < 24 && (13...59).contains(minute)
+        return hour < 24 && (minute == 0 || (13...59).contains(minute))
     }
 
     /// The time `text` is, when all of it is one.
@@ -142,13 +142,37 @@ public enum SpokenTime {
         }
     }
 
+    /// "Tomorrow open Mail | around five", "| before lunch", "| kella viieks", "| lõuna ajal": an hour, and not one that is
+    /// read.
+    static func saysAnUnreadHour(_ words: [String]) -> Bool {
+        words.indices.dropFirst().contains { index in
+            let word = words[index], before = words[index - 1]
+            if isNearAnHour(words, at: index) || ["paiku", "õhtupoole", "hommikupoole", "lunchtime", "bedtime", "dinnertime"].contains(word) { return true }
+            if index + 1 == words.count, ["early", "late", "later", "hiljem", "varem", "vara", "hilja"].contains(word) { return true }
+            if word == "ajal", ["lõuna", "õhtusöögi", "hommikusöögi", "lõunasöögi"].contains(before) || isClock(before) { return true }
+            guard ["around", "about", "by", "before", "after", "at", "past", "umbes", "enne", "pärast", "peale"].contains(before) else { return false }
+            // "At nine" is read.
+            return meals.contains(word) || before != "at" && (isClock(word) || isClock(word, estonian: true)) || word.hasSuffix("t") && SpokenNumber.single(word.dropLast()) != nil
+        }
+    }
+    private static let meals: Set<String> = [
+        "lunch", "dinner", "breakfast", "work", "noon", "midnight", "sunset", "sunrise", "lõunat", "lõunasööki", "õhtusööki", "hommikusööki", "tööd", "keskpäeva", "südaööd", "viit", "kuut", "seitset", "kümmet",
+    ]
+
+    /// "In the evening", "at night", "õhtul", and not "Good Morning": only a part of the day, said so that it is when.
+    static func isWhenInTheDay(_ text: String, now: Date, calendar: Calendar) -> Bool {
+        let words = Word.split(text).map(\.key)
+        guard let said = said(text, now: now, calendar: calendar), said.partOfDay, !said.day, !said.hour, !said.isLength else { return false }
+        return words.count > 1 || words[0].hasSuffix("l")
+    }
+
     /// The word names a day, a part of one or a part of the week.
     static func isDayOrPart(_ word: String) -> Bool {
         Days.named[word] != nil || PartOfDay.named[word] != nil || PartOfDay.habitual[word] != nil || daysOfAWeek.contains(word)
     }
     private static let daysOfAWeek: Set<String> = [
-        "weekend", "weekends", "weekday", "weekdays", "christmas", "holidays",
-        "nädalavahetus", "nädalavahetusel", "nädalavahetuseti", "nädalavahetustel", "tööpäeval", "tööpäeviti", "tööpäevadel", "pühade", "pühadel",
+        "weekend", "weekends", "weekday", "weekdays", "workday", "workdays", "christmas", "holiday", "holidays",
+        "nädalavahetus", "nädalavahetusel", "nädalavahetuseti", "nädalavahetustel", "tööpäeval", "tööpäeviti", "tööpäevadel", "argipäeval", "argipäeviti", "argipäevadel", "pühade", "pühadel",
     ]
 
     /// What an "until" ends with: an hour or a part of the day ("until seven", "until the morning", "kella seitsmeni"). An
@@ -158,11 +182,38 @@ public enum SpokenTime {
         let words = words.drop { lead.contains($0) }
         // "Until tomorrow"
         guard let first = words.first else { return true }
-        if words.dropFirst().first.map(months.contains) == true { return false }
+        if words.dropFirst().first.map(months.contains) == true || isWrittenDate(first) { return false }
         if first == "homseni" || PartOfDay.named[first] != nil || ["midnight", "keskööni", "keskpäevani", "lõunani", "pärastlõunani", "hommikuni", "õhtuni", "ööni", "lunch", "lunchtime", "dinner", "bedtime", "breakfast", "sunrise", "sunset"].contains(first) { return true }
         let hour = first.hasSuffix("ni") ? String(first.dropLast(2)).trimmingCharacters(in: CharacterSet(charactersIn: "-")) : first
         return Clock.read([hour], said: true, hasDay: false) != nil
     }
+
+    /// "24.12", "until 10.01": an hour to some, and a day to most.
+    private static func isWrittenDate(_ word: String) -> Bool {
+        guard let match = word.wholeMatch(of: /([0-9]{1,2})\.([0-9]{1,2})\.?/), let day = Int(match.1), let month = Int(match.2) else { return false }
+        return (1...31).contains(day) && (1...12).contains(month)
+    }
+
+    /// "Nine", "9:30": the hour in "between nine and five". "Üheksast", "viieni" and "9-st" in Estonian.
+    static func isClock(_ word: String, estonian: Bool = false) -> Bool {
+        guard estonian else { return Clock.read([word], said: true, hasDay: false) != nil }
+        guard word.hasSuffix("st") || word.hasSuffix("ni") else { return false }
+        return Clock.read([String(word.dropLast(2)).trimmingCharacters(in: CharacterSet(charactersIn: "-"))], said: true, hasDay: false) != nil
+    }
+
+    /// A day, or a time of the year: "Friday", "tomorrow", "July", "Christmas", "reedest", "nädalavahetuseta", "juulis".
+    static func namesADay(_ word: String) -> Bool {
+        // "Ava Mail" is the app, and hardly ever the month.
+        guard !["mail", "mails"].contains(word) else { return false }
+        func isNamed(_ word: String) -> Bool {
+            Days.named[word] != nil || daysOfAWeek.contains(word) || holidays.contains(word) || seasons.contains(word) || months.contains(word) && !["may", "mar"].contains(word)
+                || ["today", "tomorrow", "täna", "homme", "ülehomme", "nädalavahetuse", "tööpäeva", "tööpäevade", "argipäeva", "jõulude", "jõule", "jõulusid", "pühad", "pühi", "puhkus", "puhkuse"].contains(word)
+        }
+        return isNamed(word) || word == "homsest" || ["st", "ni", "ta", "ks", "le", "l", "s"].contains { word.count > $0.count + 2 && word.hasSuffix($0) && isNamed(String(word.dropLast($0.count))) }
+    }
+    private static let seasons: Set<String> = [
+        "spring", "summer", "autumn", "winter", "kevad", "suvi", "sügis", "talv", "kevade", "suve", "sügise", "talve", "kevadel", "suvel", "sügisel", "talvel",
+    ]
 
     /// "Reedeni", "juunini", "aasta lõpuni": until then, in one word.
     static func isUntilADay(_ words: [String], at index: Int) -> Bool {
@@ -175,6 +226,9 @@ public enum SpokenTime {
 
     /// "Weeks", "nädalat": a day or longer.
     static func isDays(_ words: [String], at index: Int) -> Bool { Units.days[words[index]] != nil }
+
+    /// How many minutes a word like "hour" or "minutit" counts.
+    static func minutes(in unit: String) -> Int? { Units.minutes[unit] }
 
     /// Whether the time goes on after `count` words in a way that isn't read: "tomorrow 1 | to 2", "kell kakskümmend | seitse".
     private static func goesOn(_ words: [String], after count: Int) -> Bool {
@@ -229,7 +283,9 @@ public enum SpokenTime {
         if ["today", "tomorrow"].contains(word), before(1) == "for" { return false }
         if always.contains(word) || dayNames.contains(where: { word.count > $0.count && word.hasSuffix($0) }) { return true }
         // "Send this" is a thing. "Send it next" isn't all there was.
-        if ["next", "this", "coming"].contains(word) {
+        if ["next", "this", "coming", "following", "upcoming"].contains(word) {
+            // "Next time I'm there"
+            if word == "next", next == "time" { return true }
             // "Click Next"
             return next.map(isPeriod) ?? (word != "this" && !["click", "press", "tap", "hit"].contains(before(1)))
         }
@@ -247,11 +303,19 @@ public enum SpokenTime {
         if PartOfDay.named[word] != nil || word == "midnight" || word == "weekend" {
             return openers.contains(before(1)) || before(1) == "the" && openers.contains(before(2))
         }
-        if Days.named[word] != nil { return next == nil || openers.contains(before(1)) || next.map { PartOfDay.named[$0] != nil } == true }
+        // "The report Friday | to Karin"
+        if Days.named[word] != nil { return next == nil || next == "to" || openers.contains(before(1)) || next.map { PartOfDay.named[$0] != nil } == true }
         // "In Mail" is the app: Estonian says "5. mail".
-        if months.contains(word) { return isDayNumber(before(1)) || next.map(isDayNumber) == true || word != "mail" && openers.contains(before(1)) }
+        if months.contains(word) { return isDayNumber(before(1)) || next.map(isDayNumber) == true || word != "mail" && openers.contains(before(1)) || ["early", "mid", "late"].contains(before(1)) }
+        if word.hasPrefix("mid-"), months.contains(String(word.dropFirst(4))) { return true }
+        // "Jaanuari keskel", "nädala keskel", and not "ekraani keskel"
+        if word == "keskel" { return Units.days[before(1)] != nil || months.contains(before(1)) || seasons.contains(before(1)) }
+        // "Varakevadel", "hilissügisel"
+        if ["kevadel", "suvel", "sügisel", "talvel"].contains(where: word.hasSuffix) { return true }
         // "Open Mail at 9 and Slack | at 10"
         if clockLeads.contains(before(1)), isNumeric(word) || ["noon", "midnight"].contains(word) { return true }
+        // "At the latest | at nine"
+        if ["latest", "earliest"].contains(word), before(1) == "the", before(2) == "at" { return true }
         // "At the end of the day", "by end of June"
         if word == "end", ["at", "by", "before"].contains(before(1)) || before(1) == "the" && ["at", "by", "before"].contains(before(2)) {
             return next == nil || next == "of" && words[(index + 2)...].prefix(3).contains { isPeriod($0) || ["business", "play", "shift", "quarter"].contains($0) }
@@ -290,10 +354,13 @@ public enum SpokenTime {
     /// "On the fifth", "viiendal", "24-ndal", and not "teisel korrusel".
     private static func isDayOfTheMonth(_ words: [String], at index: Int) -> Bool {
         let word = words[index], next = index + 1 < words.count ? words[index + 1] : nil
-        if englishOrdinals.contains(word) {
-            return (next == nil || next == "of") && index > 1 && words[index - 1] == "the" && openers.contains(words[index - 2])
+        // "The twenty fifth", "the twenty-fifth"
+        if let last = word.split(separator: "-").last, englishOrdinals.contains(String(last)) {
+            let start = index > 0 && ["twenty", "thirty"].contains(words[index - 1]) ? index - 1 : index
+            // "Pay the rent | the fifth"
+            return (next == nil || next == "of") && start > 1 && words[start - 1] == "the" && (openers.contains(words[start - 2]) || next == nil && start > 2)
         }
-        guard ["esimesel", "teisel", "kolmandal"].contains(word) || word.hasSuffix("ndal") && word.count > 4 else { return false }
+        guard ["esimesel", "teisel", "kolmandal"].contains(word) || word.hasSuffix("ndal") && (word.first?.isNumber == true || SpokenNumber.single(word.dropLast(4)) != nil) else { return false }
         return next?.hasSuffix("l") != true
     }
     private static let englishOrdinals: Set<String> = [
@@ -318,7 +385,7 @@ public enum SpokenTime {
         "afternoons", "weekends", "weekdays", "shortly", "eventually", "someday", "sometime", "asap", "eod",
         "täna", "tänaseks", "homme", "homseks", "ülehomme", "ülehomseks", "eile", "kell", "kella", "kl", "paiku", "pärast", "hiljem", "varsti", "peagi", "nüüd", "praegu", "kohe",
         "hommikul", "hommikuks", "hommikuti", "lõunal", "pärastlõunal", "õhtul", "õhtuks", "õhtuti", "öösel", "öösiti", "keskpäeval", "keskööl", "ajal",
-        "igal", "igas", "sel", "järgmisel", "järgmiseks", "ülejärgmisel", "ülejärgmiseks", "nädalal", "kuul", "aastal", "nädalas", "päevas", "ülepäeviti",
+        "igal", "igas", "sel", "tuleval", "tulevasel", "eeloleval", "eelseisval", "järgmisel", "järgmiseks", "ülejärgmisel", "ülejärgmiseks", "nädalal", "kuul", "aastal", "nädalas", "päevas", "ülepäeviti",
         "lõpus", "lõpuks", "alguses", "alguseks", "jooksul", "nädalavahetusel", "nädalavahetuseks", "nädalavahetuseti", "tööpäeviti", "tööpäeval", "iganädalaselt", "igakuiselt", "igapäevaselt", "igapäev",
         "õhtupoole", "hommikupoole", "pärastlõunaks", "lähipäevil", "lähiajal", "uusaastal", "kevadel", "suvel", "sügisel", "talvel", "kevadeks", "suveks", "sügiseks", "talveks",
         "hiljemalt", "alates", "enne", "reedet", "jõuludel", "jõululaupäeval", "jaanipäeval", "sünnipäeval", "aastavahetusel",
@@ -332,7 +399,7 @@ public enum SpokenTime {
         "minute", "minutes", "min", "mins", "hour", "hours", "hr", "hrs", "day", "days", "week", "weeks", "fortnight", "month", "months", "year", "years",
     ]
     private static let cadences: Set<String> = ["daily", "weekly", "monthly", "yearly", "hourly", "nightly", "annually", "regularly"]
-    private static let counted: Set<String> = ["other", "second", "third", "fourth", "few", "couple", "half", "quarter", "teine", "kolmas", "neljas", "poole", "pool"]
+    private static let counted: Set<String> = ["other", "first", "second", "third", "fourth", "last", "few", "couple", "half", "quarter", "esimene", "viimane", "esimesel", "viimasel", "teine", "kolmas", "neljas", "poole", "pool"]
     private static let openers: Set<String> = [
         "in", "on", "at", "by", "until", "till", "before", "after", "since", "from", "around", "during", "over", "this", "next", "every", "each", "coming",
     ]
@@ -437,10 +504,11 @@ public enum SpokenTime {
                 // "Every 30 minutes", "every half hour", "iga kahe tunni tagant"
                 if let (minutes, count) = Length.again(words.dropFirst()) { interval = minutes; return 1 + count }
                 if let next, ["day", "päev", "päeval"].contains(next) { days = Set(1...7); return 2 }
+                if let next, ["working", "business", "work"].contains(next), afterNext == "day" { days = Recurrence.weekdays; return 3 }
                 if let next, let part = PartOfDay.named[next] { (days, partOfDay, isPartOfThatDay) = (Set(1...7), part, true); return 2 }
                 return next == nil ? nil : 1
             }
-            if ["daily", "igapäev", "igapäevaselt"].contains(word), !every { every = true; days = Set(1...7); return 1 }
+            if ["daily", "everyday", "igapäev", "igapäevaselt"].contains(word), !every { every = true; days = Set(1...7); return 1 }
             if ["hourly"].contains(word), !every { every = true; interval = 60; return 1 }
 
             // "Friday, 25 December", "on the 5th of January", "5. jaanuaril". Before the hour, which "5" could be too.
@@ -489,7 +557,7 @@ public enum SpokenTime {
                     (date, partOfDay, isPartOfThatDay) = (today, part, true)
                     return 2
                 }
-                if ["weekday", "weekdays", "tööpäev", "tööpäeva", "tööpäeval", "tööpäevadel", "tööpäeviti", "argipäeviti"].contains(word) {
+                if ["weekday", "weekdays", "workday", "workdays", "tööpäev", "tööpäeva", "tööpäeval", "tööpäevadel", "tööpäeviti", "argipäev", "argipäeva", "argipäeval", "argipäevadel", "argipäeviti"].contains(word) {
                     every = true; days = Recurrence.weekdays; return 1
                 }
                 if ["weekend", "weekends", "nädalavahetus", "nädalavahetusel", "nädalavahetuseti"].contains(word) {
@@ -504,7 +572,7 @@ public enum SpokenTime {
             // "Õhtusöök on reedel": there "on" is "is".
             if word == "on", let next, Days.english.contains(next) { return 1 }
             if ["this", "sel", "see"].contains(word), let next, Days.named[next] != nil { return 1 }
-            if word == "on", ["weekdays", "weekends"].contains(next) { return 1 }
+            if word == "on", ["weekdays", "workdays", "weekends"].contains(next) { return 1 }
             if word == "on", next == "next", let afterNext, Days.named[afterNext] != nil { return 1 }
             if let day = Days.named[word], date == nil {
                 if Days.plural.contains(word) { every = true }

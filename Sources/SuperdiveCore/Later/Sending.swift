@@ -15,6 +15,22 @@ enum Sending {
 
     static func isAMessage(_ request: LaterWords) -> Bool { Sent(request)?.isAMessage ?? false }
 
+    /// "Save a note call Anna | at three", "avalda postitus pood avatakse | reedel kell kümme", "update my status to back | at
+    /// three": the time is most likely in what it says. "Publish the post on LinkedIn" says where.
+    static func isANoteWithItsWords(_ request: LaterWords) -> Bool {
+        let keys = request.keys
+        guard let verb = keys.first, ["save", "publish", "post", "update", "do", "put", "change", "salvesta", "avalda", "uuenda", "tee", "pane"].contains(verb),
+              let index = keys.indices.dropFirst().first(where: { notes.contains(keys[$0]) }), index + 1 < keys.count else { return false }
+        let after = keys[(index + 1)...], next = keys[index + 1]
+        if verb.last == "a" || ["tee", "pane"].contains(verb) {
+            return !after.allSatisfy { key in ["ära", "üles", "uuesti", "välja", "valmis", "kinni", "kausta", "lahti"].contains(key) || ["sse", "s", "le", "l"].contains(where: key.hasSuffix) }
+        }
+        // "The post draft", "the note app"
+        if copies.contains(next) || ["app", "file", "page", "document", "window"].contains(next) { return false }
+        guard ["on", "in", "to", "for", "from", "with", "again", "about", "and", "back", "up", "away"].contains(next) else { return true }
+        return ["status", "title", "headline"].contains(keys[index]) && next == "to" || after.contains(where: LaterGrammar.verbs.contains)
+    }
+
     private struct Sent {
         /// A letter, a message: it has words of its own. A report has them already.
         var isAMessage = false
@@ -72,6 +88,8 @@ enum Sending {
             let isNamed = ["the", "my", "our", "all", "everyone"].contains(keys[start])
             guard isAMessage else { return isNamed || keys.count <= 2 || keys.indices.dropFirst().allSatisfy { words.isName($0) || LaterGrammar.joiners.contains(keys[$0]) } }
             if isNamed, keys.count <= 2 || keys.count == 3 && groups.contains(keys[start + 2]) { return true }
+            // "My best friend", "my sister Karin"
+            if isNamed, let person = keys.indices.dropFirst().last(where: { people.contains(keys[$0]) }), keys[(person + 1)...].indices.allSatisfy(words.isName) { return true }
             return keys.indices.dropFirst().allSatisfy { words.isName($0) || LaterGrammar.joiners.contains(keys[$0]) || LaterGrammar.joiners.contains(keys[$0 - 1]) }
         }
 
@@ -123,9 +141,12 @@ enum Sending {
         }
     }
 
-    /// "By email", "on WhatsApp", "Slackis", "meiliga" say how, and leave the rest as it is.
+    /// "By email", "on WhatsApp", "Slackis", "meiliga", "for review" say how and what for, and leave the rest as it is.
     private static func withoutItsWay(_ request: LaterWords) -> LaterWords {
         guard request.count > 3, let last = request.keys.last else { return request }
+        // "Send it to Karin | too", "send the draft to Karin | for review", "saada leping Karinile | allkirjastamiseks"
+        if ["too", "again", "also", "instead"].contains(last) || purposes.contains(last) && last.hasSuffix("ks") { return withoutItsWay(LaterWords(request.text(0..<request.count - 1))) }
+        if request.has(["as", "well"], at: request.count - 2) || purposes.contains(last) && request.keys[request.count - 2] == "for" { return withoutItsWay(LaterWords(request.text(0..<request.count - 2))) }
         if ways.contains(last), ["by", "via", "in", "on", "over", "with", "through", "using"].contains(request.keys[request.count - 2]) { return LaterWords(request.text(0..<request.count - 2)) }
         if ["is", "ga"].contains(where: last.hasSuffix), ways.contains(where: last.hasPrefix) { return LaterWords(request.text(0..<request.count - 1)) }
         return request
@@ -138,6 +159,21 @@ enum Sending {
     private static let letters: Set<String> = ["message", "email", "e-mail", "mail", "text", "note", "letter", "reply", "sms", "dm", "answer", "response"]
     private static let copies: Set<String> = ["draft", "drafts", "attachment", "attachments", "template", "thread", "list", "export"]
     private static let groups: Set<String> = ["team", "group", "boss", "manager", "class", "channel", "family", "board", "department", "list", "client", "clients", "customer", "customers"]
+    private static let people: Set<String> = [
+        "friend", "friends", "sister", "brother", "wife", "husband", "mother", "father", "mum", "mom", "dad", "son", "daughter", "partner", "girlfriend", "boyfriend", "cousin", "aunt", "uncle",
+        "grandma", "grandmother", "grandfather", "parents", "colleague", "colleagues", "coworker", "assistant", "boss", "manager", "landlord", "accountant", "lawyer", "neighbour", "neighbor", "teacher",
+        "doctor", "dentist", "client", "customer",
+    ]
+    private static let purposes: Set<String> = [
+        "review", "approval", "feedback", "comments", "signing", "signature", "information", "reference", "checking", "editing", "printing",
+        "ülevaatamiseks", "läbivaatamiseks", "allkirjastamiseks", "allkirjaks", "kinnitamiseks", "kinnituseks", "kommenteerimiseks", "kontrollimiseks", "kontrolliks", "tutvumiseks",
+        "parandamiseks", "täiendamiseks", "toimetamiseks", "trükkimiseks", "printimiseks", "teadmiseks",
+    ]
+    /// They have words of their own, and are put somewhere, not sent.
+    private static let notes: Set<String> = [
+        "note", "post", "tweet", "status", "comment", "headline", "title", "caption", "announcement",
+        "märge", "märkme", "märget", "märkus", "märkuse", "märkust", "postitus", "postituse", "postitust", "staatus", "staatuse", "staatust", "kommentaar", "kommentaari", "pealkiri", "pealkirja", "teadaanne",
+    ]
     private static let notInARecipient: Set<String> = [
         "to", "for", "with", "about", "regarding", "at", "in", "on", "by", "if", "so", "but", "because", "when", "no", "not",
     ]

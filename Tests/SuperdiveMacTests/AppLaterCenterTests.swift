@@ -372,6 +372,20 @@ private final class BusyWindow: WatchEyes {
         #expect(rig.center.book.nextDue(now: rig.now, calendar: calendar) == Self.at(24, 9))
     }
 
+    /// It comes up by then anyway: it isn't done twice.
+    @Test(arguments: [("every weekday at 9 open Calendar", "not now, tomorrow", "Skipped. Next: tomorrow at 09:00."),
+                      ("every 30 minutes open Calendar", "not now, in an hour", "Skipped. Next: ")])
+    func oneThatRepeatsComesUpBeforeThat(request: String, answer: String, told: String) async {
+        let rig = LaterRig()
+        await rig.launch()
+        _ = await rig.ask(request)
+        rig.set(request.contains("weekday") ? Self.at(23, 9) : start + 1800)
+        await rig.pass(2)
+        #expect(await rig.ask(answer) == "")
+        #expect(rig.told.count == 1 && rig.told[0].hasPrefix(told), "\(rig.told)")
+        #expect(rig.center.book.schedules.count == 1)
+    }
+
     /// The countdown is over and the due time is being written down: "wait" still puts it off.
     @Test func putOffJustAsItStartsItComesAgain() async {
         let (folder, file) = temporary()

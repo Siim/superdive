@@ -461,7 +461,7 @@ private func book(_ when: LaterWhen, created: Date = now) -> (book: LaterBook, i
     }
 
     @Test func aDownloadsNameIsOnlyInWhatIsShown() {
-        for (estonian, condition) in [(false, "the download finishes"), (true, "allalaadimine lõppeb")] {
+        for (estonian, condition) in [(false, "the download finishes"), (true, "allalaadimine lõpeb")] {
             let watch = Watch(condition: condition, place: .downloads, estonian: estonian, startedAt: now, until: now + 7200)
             for already in [false, true] {
                 let copy = copy(estonian: estonian), end = WatchEnd.happened(already: already)

@@ -224,7 +224,11 @@ extension CalendarCommand {
             // "Tuleta mulle meelde homme, | et pean Annale helistama"
             if title.count > 1, title[0].key == "et" { title.removeFirst() }
             let said = first + last
+            // "Every Thursday at four | send the agenda to Karin | on Monday" has two days, and both would count.
+            if !first.isEmpty, !last.isEmpty, let front = halves(first), let back = halves(last), !front.isCompleted(by: back) { return nil }
             let when = said.isEmpty ? nil : time(said)
+            // "… for two weeks", "… but not on weekends": it would come back all the same.
+            if case .every(let recurrence)? = when, LaterGrammar.hasALimit(LaterWords(Self.text(title)), on: recurrence) { return nil }
             // "Berlin trip for two days" isn't on for one.
             if isEvent, SpokenTime.saysHowLong(title.map(\.key)) { return nil }
             // "At five | or six", "kella viie | paiku": the time goes on, and the name would begin with the rest of it.
@@ -252,11 +256,20 @@ extension CalendarCommand {
             SpokenTime.whole(Self.timeText(words), now: now, calendar: calendar)
         }
 
+        /// Which parts of a time `words` say.
+        private func halves(_ words: [Word]) -> SpokenTime.Said? { SpokenTime.said(Self.timeText(words), now: now, calendar: calendar) }
+
         /// The words with "at" before a written hour that stands there without it: "call mum 17:30", "17.30 jaama minna". A
         /// verse and the size of a picture look the same: "read John 3:16".
         private static func timeText(_ words: [Word]) -> String {
             let text = text(words)
             if let first = words.first, SpokenTime.isWrittenHour(first.key) { return "at " + text }
+            // "Call mum | ten to six", and not "chapters ten to twelve"
+            let tail = words.suffix(3).map(\.key), before = words.dropLast(3).last?.key ?? ""
+            if tail.count == 3, tail[1] == "to", ["five", "ten", "twenty"].contains(tail[0]), SpokenNumber.single(tail[2][...]).map({ (1...12).contains($0) }) == true,
+               !numbered.contains(before), !["at", "for", "from", "between"].contains(before) {
+                return Self.text(words.dropLast(3)) + " at " + Self.text(words.suffix(3))
+            }
             guard words.count > 1, let last = words.last, last.key.wholeMatch(of: /[0-9]{1,2}:[0-5][0-9]/) != nil, !readers.contains(words[0].key),
                   words[words.count - 2].key.first?.isLetter == true, !["at", "kell", "kella", "kl"].contains(words[words.count - 2].key) else { return text }
             return Self.text(words.dropLast()) + " at " + last.said
@@ -273,7 +286,7 @@ extension CalendarCommand {
             if case .once(_, timed: false)? = when, words.contains(where: { Self.mealtimes.contains($0.key) }) { return nil }
             guard let last = words.last, words.count <= 40, !Self.openEnds.contains(last.key), !SpokenTime.saysMore(words.map(\.key)) else { return nil }
             // "First thing | tomorrow", "nine | sharp": it says when, too.
-            if Self.nearTimes.contains(last.key) || words.suffix(2).map(\.key) == ["first", "thing"] || Self.mayBeAnHour(words.map(\.key)) { return nil }
+            if Self.nearTimes.contains(last.key) || words.suffix(2).map(\.key) == ["first", "thing"] || Self.mayBeAnHour(words) { return nil }
             for (index, word) in words.enumerated() {
                 let before = index > 0 ? words[index - 1].key : "", after = index + 1 < words.count ? words[index + 1].key : ""
                 if Self.unsure.contains(word.key) { return nil }
@@ -305,13 +318,19 @@ extension CalendarCommand {
 
         /// Whether a number at an end of the name is most likely an hour: "call mum | five thirty", "call mum | 5 30", "9 | emale
         /// helistada", "koosolek | 10-11". "Two pizzas", "page 5" and "a table for seven" count or name something.
-        private static func mayBeAnHour(_ keys: [String]) -> Bool {
+        private static func mayBeAnHour(_ words: [Word]) -> Bool {
+            let keys = words.map(\.key)
             // "Laud neljale" is for four people.
             func isHour(_ word: String) -> Bool { !word.hasSuffix("le") && (Int(word) ?? SpokenNumber.single(word[...])).map { (0...59).contains($0) } ?? false }
+            // "Call mum | 5 to 6", and not "pages 5 to 10"
+            if keys.count > 3, keys[keys.count - 2] == "to", isHour(keys[keys.count - 3]), isHour(keys[keys.count - 1]), !numbered.contains(keys[keys.count - 4]) { return true }
             if keys.contains(where: { $0.wholeMatch(of: /[0-9]{1,2}[-–][0-9]{1,2}/) != nil }), !keys.contains(where: numbered.contains) { return true }
             if keys.count > 1, isHour(keys[0]), isHour(keys[1]) || keys[1].hasSuffix("le") && keys[1].count > 3 { return true }
             guard keys.count > 1, isHour(keys[keys.count - 1]) else { return false }
             let before = keys[keys.count - 2]
+            // "Pay 50", "iPhone 17"
+            if Int(keys[keys.count - 1]).map({ $0 > 24 }) == true, !isHour(before) { return false }
+            if words[words.count - 2].said.dropFirst().contains(where: \.isUppercase), words[words.count - 2].said.first?.isLowercase == true { return false }
             return !numbered.contains(before) && !["for", "of", "with", "than", "and", "to", "ja", "kuni"].contains(before)
         }
         /// A number after one of these is its own.
