@@ -438,7 +438,7 @@ public enum LaterGrammar {
     /// These need no "it": "repeat every day at nine".
     private static let repeatsByItself: Set<String> = ["repeat", "redo", "rerun", "korda", "korrata"]
     private static let onceMore: Set<String> = ["again", "uuesti", "jälle", "taas", "veelkord"]
-    /// Or to what was just done.
+    /// Or about what was just done. Alone they ask for nothing that can be done again.
     private static let saidToAQuestion: Set<String> = [
         "yes", "yeah", "yep", "no", "nope", "ok", "okay", "sure", "please", "again", "try", "continue", "go", "on", "ahead", "keep", "going", "undo", "the", "one", "ones", "first", "second", "third", "last", "other", "both", "more",
         "jah", "jaa", "ei", "uuesti", "proovi", "jätka", "edasi", "esimene", "teine", "kolmas", "viimane", "mõlemad", "see",

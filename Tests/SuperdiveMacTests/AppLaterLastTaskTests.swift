@@ -210,7 +210,7 @@ private struct Unlocked: SuiteTrait, TestTrait, TestScoping {
         #expect(!rig.session.noTask, "it is still on its way out")
         rig.session.submit("do it again")
         rig.session.submit(everyMorning)
-        #expect(await rig.until { rig.hud.reply?.isEmpty == false && !rig.requests.isEmpty || rig.session.noTask })
+        #expect(await rig.until { !rig.requests.isEmpty })
         #expect(rig.requests == [folder])
     }
 
@@ -305,6 +305,24 @@ private struct Unlocked: SuiteTrait, TestTrait, TestScoping {
         rig.mac.holds = false
         #expect(await rig.until { rig.posted == ["Done."] && rig.ends == ["Done."] })
         #expect(rig.mac.done == 1, "it went on, and wasn't begun again")
+    }
+
+    /// A correction begins the task anew: what it replaced has no end to tell, and the task has one.
+    @Test func theEndOfACorrectedTaskIsToldOnce() async throws {
+        let rig = try await LastTaskRig()
+        defer { rig.end() }
+        rig.isAway = true
+        rig.mac.holds = true
+        rig.session.submit(folder)
+        #expect(await rig.until { rig.mac.begun == 1 })
+        rig.session.submit("let me know when it's done")
+        // Nothing here can plan that, so the task ends with a reason once the step under way is done.
+        rig.session.submit("sort it by date as well")
+        rig.mac.holds = false
+        #expect(await rig.until { rig.session.noTask && !rig.posted.isEmpty })
+        #expect(rig.posted.count == 1 && rig.ends == rig.posted && rig.posted != ["Done."], "\(rig.posted), \(rig.ends)")
+        await rig.does("louder")
+        #expect(rig.posted.count == 1 && rig.ends.count == 1, "the next task wasn't asked about")
     }
 
     /// With spoken replies on, an end without a reply has words too. One that the session has said isn't said again.
