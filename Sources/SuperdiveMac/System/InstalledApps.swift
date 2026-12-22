@@ -434,15 +434,18 @@ public final class InstalledApps: AppCatalog, Sendable {
         }
 
         func visit(_ folder: URL, depth: Int) {
-            let keys: [URLResourceKey]? = depth < 2 ? [.isDirectoryKey] : nil
+            // Hidden files are listed too: macOS flags its own link to Safari in /Applications as hidden, and without it
+            // Safari is only found while it runs.
+            let keys: [URLResourceKey]? = depth < 2 ? [.isDirectoryKey, .isHiddenKey] : nil
             guard let entries = try? manager.contentsOfDirectory(
                 at: folder,
                 includingPropertiesForKeys: keys,
-                options: [.skipsHiddenFiles]
+                options: []
             ) else { return }
 
             for entry in entries {
                 let filename = entry.lastPathComponent
+                if filename.hasPrefix(".") { continue }
                 if let name = appDisplayName(from: filename) {
                     let lowerKey = lowercaseFast(name)
                     if let existing = found[lowerKey] {
@@ -454,7 +457,8 @@ public final class InstalledApps: AppCatalog, Sendable {
                         displayNames.append(name)
                     }
                 } else if depth < 2,
-                          (try? entry.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true,
+                          let values = try? entry.resourceValues(forKeys: [.isDirectoryKey, .isHiddenKey]),
+                          values.isDirectory == true, values.isHidden != true,
                           excludedPaths.isEmpty || !excludedPaths.contains(entry.resolvingSymlinksInPath().standardizedFileURL.path) {
                     visit(entry, depth: depth + 1)
                 }
