@@ -37,7 +37,12 @@ struct JevLiveTests {
         }
     }
 
-    @Test func verdictOnRealScreenshot() async throws {
+    /// A locked screen shows no menu bar, so there is nothing to find on it.
+    private static var isScreenLocked: Bool {
+        (CGSessionCopyCurrentDictionary() as? [String: Any])?["CGSSessionScreenIsLocked"] as? Bool ?? false
+    }
+
+    @Test(.enabled(if: !isScreenLocked, "the screen is locked")) func verdictOnRealScreenshot() async throws {
         let key = try key()
         let directory = FileManager.default.temporaryDirectory.appending(path: "superdive-live-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
