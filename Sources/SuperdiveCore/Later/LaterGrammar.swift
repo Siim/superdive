@@ -244,7 +244,9 @@ public enum LaterGrammar {
     }
 
     private static func schedule(_ words: LaterWords, taskRunning: Bool, now: Date, calendar: Calendar) -> LaterCommand? {
-        guard words.count >= 3, let timed = leadingTime(words, now: now, calendar: calendar) ?? trailingTime(words, now: now, calendar: calendar)
+        // Its time is when the reminder is due or the event is on.
+        guard words.count >= 3, !CalendarCommand.isAddition(words.text(from: 0)),
+              let timed = leadingTime(words, now: now, calendar: calendar) ?? trailingTime(words, now: now, calendar: calendar)
         else { return nil }
         let start = skipFillers(timed.rest, from: 0)
         let rest = start == 0 ? timed.rest : LaterWords(timed.rest.text(from: start))
