@@ -257,6 +257,27 @@ import Testing
         #expect(await client.answer(to: 1) != nil)
     }
 
+    // MARK: What is missing
+
+    @Test func aMissingVisionEngineIsSaidBeforeAnythingStarts() async throws {
+        host.blind.set("Superdive has no vision engine yet. Add your Jev key in Setup first.")
+        let client = await connect()
+        await client.call("status", id: 1)
+        let status = try #require(await client.answer(to: 1))
+        #expect(status.toolFields?["state"] == "free" && status.toolFields?["problem"]?.string?.contains("Jev key") == true)
+        #expect(status.toolText.contains("can't act yet"))
+        await client.call("do", ["task": "x"], id: 2)
+        await client.call("steps", ["app": "MyApp", "steps": [["action": "key", "keys": "cmd+s"]]], id: 3)
+        await client.call("check", ["app": "MyApp", "statements": ["a"]], id: 4)
+        for id in 2...4 {
+            let answer = try #require(await client.answer(to: .int(Int64(id))))
+            #expect(answer.toolText.contains("Jev key") && answer["result"]?["isError"] == true)
+        }
+        #expect(host.runs.get().isEmpty && host.checks.get().isEmpty)
+        await client.call("see", ["app": "MyApp"], id: 5)
+        #expect(await client.answer(to: 5)?["result"]?["content"]?.array?.first?["type"] == "image", "a picture needs nobody to judge it")
+    }
+
     // MARK: The app at the other end
 
     @Test func aConnectionLetGoOfIsOpenedAgainAndNothingIsLost() async throws {

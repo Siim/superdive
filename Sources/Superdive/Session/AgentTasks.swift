@@ -3,6 +3,7 @@ import SuperdiveMac
 import enum SuperdiveCore.AgentCheck
 import enum SuperdiveCore.AgentEnd
 import protocol SuperdiveCore.AgentHost
+import enum SuperdiveCore.AgentNeed
 import struct SuperdiveCore.AgentProblem
 import struct SuperdiveCore.AgentTask
 import struct SuperdiveCore.AgentView
@@ -19,6 +20,7 @@ final class AgentTasks: AgentHost {
     private let settings: SettingsStore
     private let keys: KeyStore
     private let isComposing: @MainActor () -> Bool
+    private let isGranted: @MainActor (Permission) -> Bool
     /// The vision engine for checks, kept while the settings and keys it was made from hold.
     private var vision: (config: VisionConfig, services: Services)?
 
@@ -29,10 +31,12 @@ final class AgentTasks: AgentHost {
     }
 
     init(session: LiveSessionController, settings: SettingsStore, keys: KeyStore = KeyStore(),
+         isGranted: @escaping @MainActor (Permission) -> Bool = { Permissions.status($0) == .granted },
          isComposing: @escaping @MainActor () -> Bool) {
         self.session = session
         self.settings = settings
         self.keys = keys
+        self.isGranted = isGranted
         self.isComposing = isComposing
     }
 
@@ -46,11 +50,14 @@ final class AgentTasks: AgentHost {
         return nil
     }
 
-    func problem(acting: Bool) -> String? {
+    func problem(for need: AgentNeed) -> String? {
         if ScreenLock.isLocked() { return "The Mac is locked. Nothing can be seen or done until the user unlocks it." }
-        let needed: [Permission] = acting ? Permission.setupRows.filter(\.isRequired) : [.screenRecording, .accessibility]
-        guard let missing = needed.first(where: { Permissions.status($0) != .granted }) else { return nil }
-        return "Superdive needs \(missing.title) first. Ask the user to allow it: Superdive in the menu bar, then Setup."
+        let needed: [Permission] = need == .act ? Permission.setupRows.filter(\.isRequired) : [.screenRecording, .accessibility]
+        if let missing = needed.first(where: { !isGranted($0) }) {
+            return "Superdive needs \(missing.title) first. Ask the user to allow it: Superdive in the menu bar, then Setup."
+        }
+        guard need != .look, let missing = session.visionProblem else { return nil }
+        return "Superdive has no vision engine to judge the screen with yet. Tell the user: \(missing)"
     }
 
     func runningApps() -> [RunningApp] { AgentSight.runningApps() }

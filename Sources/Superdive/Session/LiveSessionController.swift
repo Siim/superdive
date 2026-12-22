@@ -1354,6 +1354,20 @@ final class LiveSessionController: SessionController {
         )
     }
 
+    /// What the user has to do before the vision engine they chose can be asked. Nil when it can be now.
+    private func visionProblem(jevKey: String?, groqKey: String?) -> String? {
+        guard !isVisionReady(jevKey: jevKey, groqKey: groqKey) else { return nil }
+        return switch settings.service.localVision.backend {
+        case .localMLX: "Download the local vision model first, or add a Jev key in Setup."
+        case .ollama: "Set an Ollama server URL and model in Settings → Vision & Reflexes."
+        case .groq: "Add your Groq API key in Settings → Vision & Reflexes first."
+        case .jev: "Add your Jev key in Setup first."
+        }
+    }
+
+    /// The same with the keys as they are, for a coding agent that asks before it starts anything.
+    var visionProblem: String? { visionProblem(jevKey: keys.key(.jev), groqKey: keys.key(.groq)) }
+
     func prewarm() {
         let now = ContinuousClock.now
         prewarmVoiceReplyIfEnabled(now: now)
@@ -1814,18 +1828,10 @@ final class LiveSessionController: SessionController {
         }
         let jevKey = keys.key(.jev)
         let groqKey = keys.key(.groq)
-        guard isVisionReady(jevKey: jevKey, groqKey: groqKey) else {
-            switch settings.service.localVision.backend {
-            case .localMLX:
-                fail("Download the local vision model first, or add a Jev key in Setup.", setup: false, fresh: !continuing)
-                if agent == nil { onNeedsVisionDownload() }
-            case .ollama:
-                fail("Set an Ollama server URL and model in Settings → Vision & Reflexes.", setup: false, fresh: !continuing)
-            case .groq:
-                fail("Add your Groq API key in Settings → Vision & Reflexes first.", setup: false, fresh: !continuing)
-            case .jev:
-                fail("Add your Jev key in Setup first.", setup: true, fresh: !continuing)
-            }
+        if let problem = visionProblem(jevKey: jevKey, groqKey: groqKey) {
+            let backend = settings.service.localVision.backend
+            fail(problem, setup: backend == .jev, fresh: !continuing)
+            if backend == .localMLX, agent == nil { onNeedsVisionDownload() }
             return nil
         }
         // Reuse the engine only when its config still matches; if Settings or keys changed (even while paused),
@@ -3644,7 +3650,7 @@ final class LiveSessionController: SessionController {
     }
 
     /// Whether the vision engine the user chose, or Jev, can be asked now.
-    var canSee: Bool { isVisionReady(jevKey: keys.key(.jev), groqKey: keys.key(.groq)) }
+    var canSee: Bool { visionProblem == nil }
 
     /// The vision engine for a watch. During a task it is that task's: a new engine would take the place of its own.
     func watchReflexes() -> (any Reflexes)? {

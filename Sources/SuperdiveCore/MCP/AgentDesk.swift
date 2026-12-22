@@ -1,12 +1,22 @@
 import Foundation
 
+/// What a coding agent's call takes: more for each than for the one before.
+public enum AgentNeed: Sendable, Equatable {
+    /// A picture of a window (`see`).
+    case look
+    /// Someone to judge that picture (`check`): the vision engine the user chose.
+    case judge
+    /// Working in an app (`do`, `steps`).
+    case act
+}
+
 /// What the app does for coding agents. The app's own implementation runs tasks on the user's session and looks at real
 /// windows; tests use a fake one.
 public protocol AgentHost: Sendable {
     /// What the user is doing with Superdive now ("The user's own task is running"), nil when nothing. An agent waits.
     func userActivity() async -> String?
-    /// Why Superdive can't look (or, with `acting`, act) at all now: a locked Mac, a permission, a key. Nil when it can.
-    func problem(acting: Bool) async -> String?
+    /// Why Superdive can't do that now: a locked Mac, a permission, a missing key or model. Nil when it can.
+    func problem(for need: AgentNeed) async -> String?
     func runningApps() async -> [RunningApp]
     /// The user's list of private apps (`PilotSettings.sensitiveApps`).
     func sensitiveApps() async -> [String]
@@ -76,13 +86,13 @@ public actor AgentDesk {
         case .run(let task):
             return await run(task, client: client, link: link, progress: progress)
         case .check(let app, let window, let statements, let within):
-            return await look(at: app, progress: progress) { found in
+            return await look(at: app, for: .judge, progress: progress) { found in
                 let checked = try await self.host.check(statements, in: found.app.info, window: window, within: .seconds(within))
                 return AgentCheck.answer(checked.results, place: AgentView.place(app: found.app.name, title: checked.title),
                                          note: found.note)
             }
         case .see(let app, let window):
-            return await look(at: app, progress: progress) { found in
+            return await look(at: app, for: .look, progress: progress) { found in
                 try await self.host.see(found.app.info, window: window).answer(app: found.app.name, note: found.note)
             }
         case .status:
@@ -94,12 +104,12 @@ public actor AgentDesk {
 
     // MARK: Looking
 
-    private func look(at query: String, progress: @escaping @Sendable (String) -> Void,
+    private func look(at query: String, for need: AgentNeed, progress: @escaping @Sendable (String) -> Void,
                       _ look: (AgentAppMatch.Found) async throws -> AgentAnswer) async -> AgentAnswer {
         do {
             let found = try await find(query)
             if let busy = await waitForTurn(nil, progress: progress) { return busy }
-            if let problem = await host.problem(acting: false) { return .problem(problem) }
+            if let problem = await host.problem(for: need) { return .problem(problem) }
             return try await look(found)
         } catch {
             return .problem(Self.words(for: error))
@@ -139,7 +149,7 @@ public actor AgentDesk {
         let deadline = ContinuousClock.now + timing.patience
         while true {
             if let busy = await waitForTurn(turn, until: deadline, progress: progress) { return busy }
-            if let problem = await host.problem(acting: true) { return .problem(problem) }
+            if let problem = await host.problem(for: .act) { return .problem(problem) }
             if Task.isCancelled { return .problem("Cancelled.", outcome: "stopped") }
             let (end, log, waitedOut) = await start(task, in: found?.app.info, client: client, link: link, progress: progress)
             // The user got in between the look and the start: wait again, as long as there is time.
@@ -269,7 +279,7 @@ public actor AgentDesk {
         }
         var fields: [String: MCPValue] = ["state": .string(state)]
         var text = who
-        if let problem = await host.problem(acting: true) {
+        if let problem = await host.problem(for: .act) {
             fields["problem"] = .string(problem)
             text += " But it can't act yet: \(problem)"
         }
