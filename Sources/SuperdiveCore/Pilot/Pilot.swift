@@ -178,6 +178,8 @@ public actor Pilot {
     static let recipeRetryWindow: Duration = .seconds(120)
     /// Provenance of the current task (`RequestOrigin`), downgraded if a live steer arrives from the open mic.
     private var taskOrigin: RequestOrigin = .openMic
+    /// Set while a coding agent's task runs (`RequestOrigin.agent`): it gets nothing of the user's (`AgentScope`).
+    private var agentScope: AgentScope?
     /// Scope inferred from the user's original request before the Brain sees untrusted screen or audio content.
     private var requestScope = ScopeGuard.scope(for: "")
     /// The app in front as the task began, so drifting into an unrequested sensitive app is spotted even when the
@@ -681,11 +683,12 @@ public actor Pilot {
     /// `origin` records how the request reached Superdive (typed, push-to-talk, CLI vs open mic), defaulting to
     /// `.openMic` (fail-closed) so unknown provenance never enters the Brain's trusted user-history block.
     /// `isContinuation`: an open-mic `.continueLast` follow-up that continues cleanly on the warm session or recap
-    /// without duplicating the original request.
+    /// without duplicating the original request. `agent`: what a coding agent's task (`origin` `.agent`) is for.
     @discardableResult
     public func run(_ request: String, asked: String? = nil, task: Int? = nil,
                     origin: RequestOrigin = .openMic, isContinuation: Bool = false,
-                    sessionKind: DiagnosticSessionKind = .other, preset: Plan? = nil) async -> Outcome {
+                    sessionKind: DiagnosticSessionKind = .other, preset: Plan? = nil,
+                    agent: AgentScope? = nil) async -> Outcome {
         // Any speculation still being prepared is now out of date; a stored one is adopted or dropped by the task.
         speculationGeneration += 1
         // The newest request wins: one that came in while this one waited for the running task to end supersedes it.
@@ -709,7 +712,7 @@ public actor Pilot {
         let userTask = task
         let task = Task {
             await self.drive(request, asked: asked ?? request, task: userTask, origin: origin,
-                             isContinuation: isContinuation, sessionKind: sessionKind, preset: preset)
+                             isContinuation: isContinuation, sessionKind: sessionKind, preset: preset, agent: agent)
         }
         current = task
         let result = await task.value
@@ -1711,6 +1714,8 @@ public actor Pilot {
 
     /// The tasks that ended in the last `recentWindow`, oldest first, each with how long ago (`TaskRecap.secondsAgo`).
     func recentTasks(now: ContinuousClock.Instant? = nil) -> [TaskRecap] {
+        // What the user did before is theirs: an agent could ask the Brain for it.
+        guard agentScope == nil else { return [] }
         let currentNow = now ?? self.now()
         recent.removeAll { $0.endedAt.duration(to: currentNow) > Self.recentWindow }
         return recent.map { entry in
@@ -1849,7 +1854,7 @@ public actor Pilot {
     // MARK: - Task
 
     private func drive(_ request: String, asked: String, task: Int?, origin: RequestOrigin, isContinuation: Bool,
-                       sessionKind: DiagnosticSessionKind, preset: Plan?) async -> DriveResult {
+                       sessionKind: DiagnosticSessionKind, preset: Plan?, agent: AgentScope?) async -> DriveResult {
         startedAt = clockNow()
         excluded = .zero
         inReview = false
@@ -1865,6 +1870,7 @@ public actor Pilot {
             cancelReminder()
         }
         runOrigin = origin
+        agentScope = origin == .agent ? agent ?? AgentScope() : nil
         lastAction = nil
         firedRisky = false
         touchedSensitive = false
@@ -1971,6 +1977,11 @@ public actor Pilot {
         if paused {
             diagnosticsRun?.transition(to: .paused, appClass: classify(taskApp))
         }
+        if agentScope != nil {
+            // Neither a plan made ahead for the user's words nor a session that heard their earlier tasks is an agent's.
+            await discardSpeculation(preserveWarm: false, detached: false)
+            await clearWarmSession()
+        }
         let outcome = await plan(request, isCorrection: isCorrection, isContinuation: isContinuation, preset: preset)
         taskRunning = false
         cancelReminder()
@@ -1985,7 +1996,8 @@ public actor Pilot {
             diagnosticsToFlush = run.sink
         }
         await settleRecipe(outcome: outcome)
-        if !ranMemoryCommand && !answeredQuickly && !fatalBrainError {
+        // An agent's task isn't one of the user's: "do that again" never means it.
+        if !ranMemoryCommand && !answeredQuickly && !fatalBrainError && agentScope == nil {
             remember(TaskCorrection.asked(original: asked, corrections: appliedSteers), outcome: outcome,
                      task: task, origin: taskOrigin)
         }
@@ -1995,6 +2007,7 @@ public actor Pilot {
         }
         venue = .foreground
         venuePorts = nil
+        agentScope = nil
         return DriveResult(outcome: outcome, diagnosticsToFlush: diagnosticsToFlush)
     }
 
@@ -2084,10 +2097,12 @@ public actor Pilot {
             let normalized = Grammar.normalize(request)
             taskInstalledApps = Self.prioritizedInstalledApps(for: task, from: apps)
             isRepeatedRequest = isCorrection || detectRepeatedRequest(task)
-            if settings.backgroundMode, let stage = ports.stage {
+            if let agentScope {
+                if let problem = await placeAgentTask(agentScope) { return .failed(problem) }
+            } else if settings.backgroundMode, let stage = ports.stage {
                 await chooseInitialVenue(for: request, apps: apps, stage: stage)
             }
-            if settings.reuseSteps, ports.recipes != nil, !deep, !isCorrection, !isContinuation, preset == nil,
+            if settings.reuseSteps, ports.recipes != nil, !deep, !isCorrection, !isContinuation, preset == nil, agentScope == nil,
                let app = Recipe.appKey(for: speculation?.app ?? initialApp) {
                 let key = Recipe.key(for: task)
                 if !key.isEmpty { recipeRun = RecipeRun(key: key, app: app, request: task) }
@@ -2102,8 +2117,10 @@ public actor Pilot {
                 notePath(.preset)
                 emit(.note("Fast path"))
                 first = TurnFeed.finished(preset, emit: emitter)
-                userDirected = true
-            } else if !isContinuation, let command = Grammar.parse(request, apps: apps) {
+                // An agent's steps are its own words, never the user's say-so.
+                userDirected = agentScope == nil
+            } else if !isContinuation, agentScope == nil, let command = Grammar.parse(request, apps: apps) {
+                // Not for an agent: among the commands are ones that change what Superdive remembers.
                 recipeRun = nil
                 if await adoptSingleStepSpeculation(for: request, step: command.step) {
                     return .done(nil)
@@ -2126,7 +2143,7 @@ public actor Pilot {
                 emit(.note("Reusing the steps that worked last time"))
                 first = TurnFeed.finished(recipe, emit: emitter)
                 userDirected = false
-            } else if !deep, !isCorrection, !Grammar.isCompound(normalized),
+            } else if !deep, !isCorrection, agentScope == nil, !Grammar.isCompound(normalized),
                       let answer = try await quickFollowUp(request) {
                 await discardSpeculation()
                 emit(.note("Quick answer"))
@@ -2381,6 +2398,7 @@ public actor Pilot {
             return
         }
         guard case .done = outcome, turns > 0, venue == .foreground, !touchedSensitive, !ranMemoryCommand, !Task.isCancelled,
+              agentScope == nil,
               sessionGeneration == warmGeneration, let currentSession = session, currentSession.supportsWarmCarryOver,
               sessionTurnsStarted < Self.maxWarmCarryOverTurns,
               !lastFeedFailed, lastFeedEnded else {
@@ -2471,7 +2489,7 @@ public actor Pilot {
     }
 
     private func relevantMemory(for task: String) async -> [String] {
-        guard settings.memoryEnabled, let store = ports.memory else { return [] }
+        guard settings.memoryEnabled, agentScope == nil, let store = ports.memory else { return [] }
         return await store.relevant(for: task, maxEntries: BrainPrompt.maxMemoryEntries,
                                     maxCharacters: BrainPrompt.maxMemoryCharacters)
             .map(\.fact)
@@ -2569,12 +2587,52 @@ public actor Pilot {
         emit(.venue(.foreground))
     }
 
+    /// Where a coding agent's task runs: behind the user's windows when its app allows it, whatever the setting for the
+    /// user's own tasks, else in front. Returns why it can't run, if it can't: never in a private app (`AgentAccess`).
+    private func placeAgentTask(_ scope: AgentScope) async -> String? {
+        guard let app = scope.app else {
+            if let refusal = AgentAccess.refusal(for: taskApp, sensitiveApps: allSensitiveApps) {
+                return "\(refusal) It is in front now: say which app you mean with `app`."
+            }
+            if let stage = ports.stage { venuePorts = stage.ports(for: .foreground) }
+            emit(.venue(.foreground))
+            return nil
+        }
+        if let refusal = AgentAccess.refusal(for: app, sensitiveApps: allSensitiveApps) { return refusal }
+        guard let stage = ports.stage else { return nil }
+        if let chosen = await resolveBackgroundVenue(app: app, stage: stage) {
+            await enterBackground(chosen.target, appClass: chosen.appClass, stage: stage)
+            initialApp = chosen.target.app
+            return nil
+        }
+        venuePorts = stage.ports(for: .foreground)
+        emit(.venue(.foreground))
+        guard await stage.bringForward(TargetWindow(app: app, windowID: 0)) else {
+            return "\(app.name) didn't come to the front."
+        }
+        await notePlace()
+        initialApp = taskApp
+        return nil
+    }
+
+    /// Ends a coding agent's task that finds itself in a private app: the agent gets the reply, so what is on that screen
+    /// must never reach the Brain.
+    private func keepAgentOut(of app: AppInfo?, owners: [String?] = []) throws {
+        guard agentScope != nil,
+              let refusal = AgentAccess.refusal(for: app, owners: owners, sensitiveApps: allSensitiveApps) else { return }
+        touchedSensitive = true
+        throw LimitReached(message: refusal)
+    }
+
     /// Resolves `appName` to an eligible background target window, or nil when the task must stay in front:
     /// no running window, user is in that app (`stage.userPIDs()`), sensitive app, `alwaysInFrontApps`,
     /// game/opaque/sensitive class, or an unmeasured class.
     private func resolveBackgroundVenue(appName: String, stage: any Stage) async -> (target: TargetWindow, appClass: AppClass)? {
+        await resolveBackgroundVenue(app: await ports.apps.runningApp(named: appName) ?? AppInfo(name: appName), stage: stage)
+    }
+
+    private func resolveBackgroundVenue(app candidate: AppInfo, stage: any Stage) async -> (target: TargetWindow, appClass: AppClass)? {
         let userPIDs = await stage.userPIDs()
-        let candidate = await ports.apps.runningApp(named: appName) ?? AppInfo(name: appName)
         if candidate.pid != 0, userPIDs.contains(candidate.pid) { return nil }
         if isSensitive(candidate, owners: []) || isAlwaysInFront(candidate) { return nil }
         guard let target = await stage.target(in: candidate) else { return nil }
@@ -2644,6 +2702,7 @@ public actor Pilot {
         let sensitiveSnapshot = self.allSensitiveApps
         let installedAppsSnapshot = self.taskInstalledApps
         let repeatedRequestSnapshot = self.isRepeatedRequest
+        let overhearingSnapshot = agentScope == nil ? ports.overhearing : nil
         let locateDetail = self.settings.locateDetail
         let maxSteps = self.settings.maxSteps
         let emitter = self.emitter
@@ -2682,7 +2741,7 @@ public actor Pilot {
             async let lookedTask = Self.captureBrainObservation(ports: ports, after: lastAction, detail: detail,
                                                                 sensitiveApps: sensitiveSnapshot)
             async let windowTask = ports.accessibility.focusedWindowFrame()
-            async let heardTask = ports.overhearing?.recentTranscript()
+            async let heardTask = overhearingSnapshot?.recentTranscript()
 
             let opened: any BrainSession
             if let carriedWarm {
@@ -3039,8 +3098,8 @@ public actor Pilot {
         let propagateClosed = venue != .foreground
         let needFreshSession = (session == nil && preAdopted == nil && venue == .foreground)
         let brainPort = ports.brain
-        let overhearingPort = ports.overhearing
-        let memoryPort = settings.memoryEnabled ? ports.memory : nil
+        let overhearingPort = agentScope == nil ? ports.overhearing : nil
+        let memoryPort = settings.memoryEnabled && agentScope == nil ? ports.memory : nil
 
         async let lookedTask = Self.captureBrainObservationResult(
             eyes: eyes, accessibility: accessibility, after: after,
@@ -3076,6 +3135,13 @@ public actor Pilot {
         }
 
         let observation = looked?.observation
+        do {
+            try keepAgentOut(of: observation?.app, owners: [looked?.place.owner])
+        } catch {
+            if let openedSession { await openedSession.close() }
+            if let preAdopted { await preAdopted.close() }
+            throw error
+        }
         if let observation { noteObserved(observation) }
         if let looked { plannedOn(looked.observation, place: looked.place, mark: mark) }
         if let open = session, await !open.isOpen {
@@ -3219,6 +3285,8 @@ public actor Pilot {
 
     private func execute(_ first: TurnFeed, task originalTask: String, userDirected firstUserDirected: Bool,
                          startIndex: Int = 0) async throws -> Outcome {
+        // An agent's exact steps: the first that fails ends the task, and no Brain is asked.
+        let stepsOnly = agentScope?.stepsOnly == true
         var current = first
         feed = first
         var activeTask = originalTask
@@ -3320,7 +3388,7 @@ public actor Pilot {
                 if let said = turnSaid { reply = said }
                 else if let turnReply { reply = turnReply }
                 else if let fallback = restyleFallbackReply { reply = fallback }
-                let autoContinueForDialog = !more
+                let autoContinueForDialog = !more && !stepsOnly
                     && lastStepOpenedNewDialog
                     && dialogContinuations < 2
                     && turns < settings.maxTurns
@@ -3515,6 +3583,7 @@ public actor Pilot {
                 }
             }
 
+            if stepsOnly { return .failed(replan.reason) }
             let nextTurnReason: DiagnosticTurnReason = replanByUser ? .userTakeover : (locateAsk ? .locateAsk : .replan)
             if replanByUser {
                 // The user took over part-way through an action: the plan didn't fail, so this re-plan is free.
@@ -3723,7 +3792,8 @@ public actor Pilot {
             ?? step.targets?.joined(separator: " → ")
             ?? ""
         let locateKey = Self.squash(targetKey)
-        if case .blocked(let reason, missing: true) = result, !userDirected, locateAsks < Self.maxLocateAsks,
+        let stepsOnly = agentScope?.stepsOnly == true
+        if case .blocked(let reason, missing: true) = result, !userDirected, !stepsOnly, locateAsks < Self.maxLocateAsks,
            turns < settings.maxTurns, askedToLocate.insert(locateKey).inserted {
             locateAsk = true
             return .replan(reason, look: true)
@@ -3737,7 +3807,7 @@ public actor Pilot {
         var scrolls = 0
         let maxScrolls = userDirected ? 1 : 2
         let place = LabelMatch(targetKey)
-        let scrolling = venue == .foreground && !place.mentionsMenuBar && !place.mentionsStatusBar
+        let scrolling = venue == .foreground && !stepsOnly && !place.mentionsMenuBar && !place.mentionsStatusBar
             && step.kind != .drag && step.kind != .draw && step.targets == nil
         while case .blocked(_, missing: true) = result, scrolling, scrolls < maxScrolls {
             if !pendingSteers.isEmpty { return .steered }
@@ -3949,6 +4019,7 @@ public actor Pilot {
         return matched
     }
 
+    static let notForAgents = "That step isn't available in a coding agent's task. Use the app's own window instead."
     static let waitingForPlanNote = "Waiting for the whole plan before asking"
 
     /// A contingency runs only when Jev is at least this sure its condition holds.
@@ -4042,6 +4113,9 @@ public actor Pilot {
                 return .skipped
             }
             let targetSensitive = ScopeGuard.sensitiveCanonical(forAppName: app, sensitiveApps: allSensitiveApps) != nil
+            if targetSensitive, agentScope != nil {
+                throw LimitReached(message: "\(app) is a private app. Superdive never opens it for a coding agent.")
+            }
             guard try await approve(step, risky: step.risky, app: nil,
                                     sensitiveContext: targetSensitive && drift != nil,
                                     drift: drift, explicitOnly: explicitOnly) else {
@@ -4204,6 +4278,7 @@ public actor Pilot {
 
     /// Applies a `restyle` step directly to Superdive's own on-screen text style without clicking anything on screen.
     private func restyleStep(_ step: Step) -> StepResult {
+        guard agentScope == nil else { return .replan(Self.notForAgents) }
         guard let spec = step.text, let change = TextStyleChange.parse(spec) else {
             return .replan("Couldn't read the requested text style.")
         }
@@ -4222,6 +4297,8 @@ public actor Pilot {
     /// A `mac` step: macOS does it, so nothing is looked for on screen. It waits out a pause, asks when it is risky or
     /// beyond what the user asked (`ScopeGuard.checkMac`), and believes the adapter, which reads its own work back.
     private func macStep(_ step: Step, nextStepIndex: Int?, userDirected: Bool, explicitOnly: Bool) async throws -> StepResult {
+        // The calendar, the sound and Superdive's own look are the user's, not a tested app's.
+        guard agentScope == nil else { return .replan(Self.notForAgents) }
         guard let command = step.text.flatMap(MacCommand.init(spec:)) else {
             return .replan("Couldn't read the mac command \"\(step.text ?? "")\".")
         }
@@ -7125,6 +7202,7 @@ public actor Pilot {
     private func approve(_ step: Step, risky: Bool, app: AppInfo?, owners: [String?] = [],
                          sensitiveContext: Bool = false, explicitly: Bool = false,
                          drift: ScopeDrift? = nil, explicitOnly: Bool, previewRegion: CGRect? = nil) async throws -> Bool {
+        try keepAgentOut(of: app, owners: owners)
         let offScope = drift != nil
         let sensitive = sensitiveContext || offScope || isSensitive(app, owners: owners)
         if sensitive { touchedSensitive = true }
@@ -7345,7 +7423,7 @@ public actor Pilot {
     /// window), any risky step from the second plan on, or any risky step in a task carrying a recent-task recap
     /// needs an explicit OK (approvals never carry over).
     private func confirmMode(sensitive: Bool, explicitOnly: Bool) -> ConfirmMode {
-        if explicitOnly || sensitive || venue != .foreground { return .explicit }
+        if explicitOnly || sensitive || venue != .foreground || runOrigin.alwaysAsks { return .explicit }
         switch settings.approval {
         case .explicit: return .explicit
         case .countdown(let seconds): return .countdown(.seconds(seconds))
