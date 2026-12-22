@@ -143,12 +143,13 @@ enum SettingsCopy {
             "Superdive shows what it's about to do and waits for you. Return never approves."
         case .countdown:
             "Escape or Cancel declines the step. Touching the mouse stops the countdown, and the card waits for your answer. "
-                + "Your Type and Dictate shortcuts stop it too. A click, scroll or key outside the card also pauses the task. Payments, new recipients, "
-                + "sensitive data, off-scope actions, deleting several files, Terminal, password managers and System "
-                + "Settings always ask."
+                + "Your Type and Dictate shortcuts stop it too. A click, scroll or key outside the card also pauses the task. Restarting, "
+                + "shutting down and logging out, payments, new recipients, sensitive data, off-scope actions, deleting "
+                + "several files, Terminal, password managers and System Settings always wait for your answer."
         case .automatic:
-            "Superdive acts at once, without a review card, also in Terminal and for sending, paying and deleting. It still "
-                + "asks before a task may see an app you hid. What a coding agent, a schedule or a watch asks for still waits "
+            "Superdive acts at once, without a review card, also in Terminal and for sending, paying and deleting. When you "
+                + "ask it to restart, shut down or log out, it does that without a card too. It still asks before a "
+                + "task may see an app you hid. What a coding agent, a schedule or a watch asks for still waits "
                 + "for you. Shell commands that delete folders, wipe a disk or run as an administrator are still refused, and "
                 + "so are macOS password prompts."
         }
