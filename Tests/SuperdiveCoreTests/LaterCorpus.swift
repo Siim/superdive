@@ -44,6 +44,27 @@ import Testing
         #expect(Set(Self.lines.map(\.text)).count == Self.lines.count, "a sentence stands there twice")
     }
 
+    /// People stop in the middle, and the transcription loses words: whatever is left is read, or isn't, and never crashes.
+    @Test func anyWordsInAnyOrder() {
+        let words = """
+            every weekday Friday at nine 9:30 17.30 24.12 on the to for from until but not except open send set move cancel report message Anna with in 20 minutes hour half an and when is done tell me \
+            remind iga igal reedel kell üheksa pool viis kuni mitte peale ava saada kiri aruanne Annale ja kui valmis on tuleta mulle meelde pane lisa tee kohvi jooga homme tomorrow this week January \
+            aega korda , . ! E-R don't skip wait oota jäta vahele edasi tunni pärast järel välja õhtul lülita kinni vahel times
+            """.split(whereSeparator: \.isWhitespace).map(String.init)
+        // The same sentences each time.
+        var seed: UInt64 = 22_12_2026
+        func next(_ limit: Int) -> Int {
+            seed = seed &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+            return Int((seed >> 33) % UInt64(limit))
+        }
+        for _ in 0..<2500 {
+            let text = (0...next(9)).map { _ in words[next(words.count)] }.joined(separator: " ")
+            _ = Self.read(text)
+            _ = LaterAnswer(text, now: Self.now, calendar: Self.calendar)
+            _ = LaterGrammar.mayBecome(text, now: Self.now, calendar: Self.calendar)
+        }
+    }
+
     // MARK: Reading
 
     static func read(_ text: String) -> (what: String, estonian: Bool?) {
@@ -128,6 +149,8 @@ import Testing
     open the scale at nine => at 23.12 09:00 | open the scale
     close Slack in 2 hrs => in 120 min | close Slack
     play the show Friday at nine tomorrow => brain
+    play Midnight City at nine => at 23.12 09:00 | play Midnight City
+    in 20 minutes send Anna a message that I'm late => in 20 min | send Anna a message that I'm late
     play Manic Monday tomorrow at eight => at 23.12 08:00 | play Manic Monday
     open Zoom at two => at 22.12 14:00 | open Zoom
     join Zoom at two => at 22.12 14:00 | join Zoom
@@ -247,6 +270,7 @@ import Testing
     every Sunday at eight open the plan for the next week => sun 08:00 | open the plan for the next week
     every hour play music for ten minutes => each 60 min | play music for ten minutes
     every ten minutes show me the mail from the last hour => each 10 min | show me the mail from the last hour
+    every hour tell me how long until my next meeting => each 60 min | tell me how long until my next meeting
     every hour open the evening news => each 60 min | open the evening news
     everyday at 9 open Mail => daily 09:00 | open Mail
     every working day at nine open Mail => weekdays 09:00 | open Mail
@@ -421,6 +445,9 @@ import Testing
     tomorrow at nine delete the call with Anna => brain
     tomorrow at nine set up the call with Anna => brain
     open John 3:16 => brain
+    play Ruby Tuesday at eight => brain
+    play Manic Monday at nine => brain
+    start the backup at half past midnight => brain
     download Python 3.15 => brain
     send a message to my wife dinner at seven => brain
     send Anna a message in 20 minutes => brain
@@ -617,6 +644,9 @@ import Testing
     saada homme kell üheksa aruanne Karinile => at 23.12 09:00 | saada aruanne Karinile
     pane kell kümme arvuti magama => at 23.12 10:00 | pane arvuti magama
     mängi homme hommikul kell seitse raadiot => at 23.12 07:00 | mängi raadiot
+    lülita tuled kell kümme välja => at 23.12 10:00 | lülita tuled välja
+    pane arvuti tunni pärast magama => in 60 min | pane arvuti magama
+    saada aruanne homme kell neli Karinile => at 23.12 16:00 | saada aruanne Karinile
     ava reede aruanne kell üheksa => at 23.12 09:00 | ava reede aruanne
     lülita küte sisse kell kuus => at 22.12 18:00 | lülita küte sisse
     keera heli maha kell kümme õhtul => at 22.12 22:00 | keera heli maha
@@ -740,8 +770,11 @@ import Testing
     siis homme kell 8 ava Mail ja vasta Annale => at 23.12 08:00 | ava Mail ja vasta Annale
     ## Estonian: again and again
     igal reedel ava Netflix õhtul => fri 19:00 | ava Netflix
+    igal reedel sulge => fri 09:00 | sulge
     igal argipäeval kell 9 ava Mail => weekdays 09:00 | ava Mail
     argipäeva hommikuti ava Mail => weekdays 09:00 | ava Mail
+    lülita tuled igal õhtul kell kümme välja => daily 22:00 | lülita tuled välja
+    igal reedel tee kell neli nädala aruanne => fri 16:00 | tee nädala aruanne
     kontrolli iga tund postkasti => each 60 min | kontrolli postkasti
     kontrolli iga 30 minuti järel ehitust => each 30 min | kontrolli ehitust
     tee igal reedel kell neli nädala aruanne => fri 16:00 | tee nädala aruanne
@@ -851,7 +884,7 @@ import Testing
     ava homme kell üheksa Mail ja kell kümme Slack => brain
     igal õhtul kell kümme keera tuled hämaraks kuni ma ärkan => brain
     iga päev kell viis ava Slack ja kell kuus sulge see => brain
-    homme saada aruanne kell neli Karinile => brain
+    homme saada aruanne kell neli Karinile => at 23.12 16:00 | saada aruanne Karinile
     kaks korda päevas kontrolli meili => brain
     homme pärast lõunat ava plaan => brain
     homme umbes kell üheksa ava plaan => brain
@@ -901,6 +934,10 @@ import Testing
     pane arstiaeg reedel kell üks => brain
     reedel kell kuus pane lõunasöök Annaga => brain
     homme kell üheksa kustuta kõne Annaga => brain
+    saada kiri kohtume kell neli Annale => brain
+    saada link koosolekule kell kolm Annale => brain
+    pane laud kinni reedel kell seitse => brain
+    pane laud reedel kell seitse kinni => brain
     lisa reedel kell kümme arst => brain
     tee homme kell üheksa trenni => brain
     saada homme Annale kiri kohtume kell viis => brain

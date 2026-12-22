@@ -159,6 +159,9 @@ public enum SpokenTime {
         "lunch", "dinner", "breakfast", "work", "noon", "midnight", "sunset", "sunrise", "lõunat", "lõunasööki", "õhtusööki", "hommikusööki", "tööd", "keskpäeva", "südaööd", "viit", "kuut", "seitset", "kümmet",
     ]
 
+    /// "Viie | minuti pärast", "tunni | pärast": a word a delay may begin with.
+    static func startsADelay(_ word: String) -> Bool { Numbers.value(word) != nil || Units.minutes[word] != nil || Units.days[word] != nil || ["poole", "pooleteise", "pooltunni", "veerand", "kolmveerand"].contains(word) }
+
     /// "In the evening", "at night", "õhtul", and not "Good Morning": only a part of the day, said so that it is when.
     static func isWhenInTheDay(_ text: String, now: Date, calendar: Calendar) -> Bool {
         let words = Word.split(text).map(\.key)

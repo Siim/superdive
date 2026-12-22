@@ -365,7 +365,7 @@ extension CalendarCommand {
         private static let mealtimes: Set<String> = ["bedtime", "lunchtime", "dinnertime", "dawn", "sunrise", "sunset", "dusk", "overnight", "lõunaks", "lõunapausil"]
         private static let nearTimes: Set<String> = ["early", "late", "latest", "sharp", "exactly", "promptly", "vara", "varakult", "hilja", "täpselt"]
         private static let partsOfADay: Set<String> = ["lunch", "dinner", "breakfast", "work", "home", "school"]
-        private static let openEnds: Set<String> = ["to", "from", "at", "until", "till", "on", "in", "for", "by", "and", "or", "with", "the", "a", "an", "my",
+        private static let openEnds: Set<String> = ["to", "past", "from", "at", "until", "till", "on", "in", "for", "by", "and", "or", "with", "the", "a", "an", "my",
                                                     "is", "are", "of", "about", "than", "that", "around", "umbes", "oli",
                                                     "ja", "või", "ning", "kuni", "kell", "et", "alates"]
         /// Words that say when, on what condition, or that point at the screen.

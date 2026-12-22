@@ -299,12 +299,15 @@ public enum LaterGrammar {
     }
 
     /// "Ava homme kell üheksa | Mail", "kontrolli iga tund | postkasti": Estonian puts the time right after the verb as often as
-    /// in front. Read as "homme kell üheksa ava Mail". A bare day needs its hour at the end ("ava homme Mail | kell üheksa"):
-    /// "ava homme kalender" may be tomorrow's.
+    /// in front, or before the last word of what to do: "lülita tuled | kell kümme | välja". Read as "homme kell üheksa ava
+    /// Mail". A bare day needs its hour at the end ("ava homme Mail | kell üheksa"): "ava homme kalender" may be tomorrow's.
     private static func withItsTimeInFront(_ words: LaterWords, taskRunning: Bool, now: Date, calendar: Calendar) -> LaterWords? {
-        guard let verb = words.keys.first, estonianVerbs.contains(verb), !neverTimedLast.contains(verb), !onlyPlanners.contains(verb) else { return nil }
+        guard words.count > 2, let verb = words.keys.first, estonianVerbs.contains(verb), !neverTimedLast.contains(verb), !onlyPlanners.contains(verb) else { return nil }
         let start = ["mulle", "palun"].contains(words.keys[1]) ? 2 : 1
-        guard words.count > start + 1, mayOpenTime(words, at: start) || hasDelay(words) else { return nil }
+        guard words.count > start + 1 else { return nil }
+        guard mayOpenTime(words, at: start) || hasDelay(words) && SpokenTime.startsADelay(words.keys[start]) else {
+            return withItsTimeInFront(ofItsLastWord: words, taskRunning: taskRunning, now: now, calendar: calendar)
+        }
         for end in stride(from: min(words.count - 1, start + 8), through: start + 1, by: -1) {
             let said = words.text(start..<end)
             guard let when = SpokenTime.whole(said, now: now, calendar: calendar) ?? SpokenTime.whole(said + usualHour, now: now, calendar: calendar) else { continue }
@@ -323,8 +326,24 @@ public enum LaterGrammar {
             guard !["paiku", "ringis", "kandis", "ajal", "või", "ja", "kuni", "läbi", "järel", "tagant"].contains(words.keys[end]) else { return nil }
             return LaterWords(said + " " + words.text(0..<start) + " " + words.text(from: end))
         }
-        return nil
+        return withItsTimeInFront(ofItsLastWord: words, taskRunning: taskRunning, now: now, calendar: calendar)
     }
+
+    /// "Lülita tuled | kell kümme | välja", "saada aruanne | homme kell neli | Karinile": with that word after it, the time can't
+    /// be a part of anything.
+    private static func withItsTimeInFront(ofItsLastWord words: LaterWords, taskRunning: Bool, now: Date, calendar: Calendar) -> LaterWords? {
+        guard words.count > 3, let verb = words.keys.first, let last = words.keys.last, verb == "saada" ? last.count > 3 && last.hasSuffix("le") : lastWords.contains(last),
+              let timed = lastTime(LaterWords(words.text(0..<words.count - 1)), now: now, calendar: calendar), timed.rest.count > 1, !SpokenTime.saysMore(timed.rest.keys), !belongs(to: timed.rest) else { return nil }
+        if case .once(_, let hasAnHour)? = timed.when { guard hasAnHour, !taskRunning, timedVerbs.contains(verb) else { return nil } }
+        let request = LaterWords(timed.rest.text(from: 0) + " " + words.text(from: words.count - 1))
+        // "Saada link koosolekule | kell kolm | Annale", "saada kiri kohtume | kell neli | Annale"
+        if verb == "saada", !Sending.isAll(request) || names(timed.rest, { key in isAnAppointment(key) || ["koosolek", "kohtumi"].contains(where: key.hasPrefix) }) { return nil }
+        return LaterWords(timed.said + " " + request.text)
+    }
+    /// They end what to do: "pane arvuti … magama", "keera heli … maha".
+    private static let lastWords: Set<String> = [
+        "välja", "sisse", "kinni", "lahti", "maha", "peale", "üles", "alla", "ära", "magama", "käima", "mängima", "põlema", "kustu", "tööle", "seisma", "lukku", "valmis", "vaiksemaks", "valjemaks",
+    ]
 
     /// The time in front with its other half, when that stands at the end: "tomorrow open Mail | at four", "kell neli saada
     /// aruanne | reedel". A whole time there may be what the request is about ("tell Anna that dinner is | at seven", "open the
@@ -344,11 +363,16 @@ public enum LaterGrammar {
                 if both.when != nil, !SpokenTime.saysAnUnreadHour(both.rest.keys), saysWhenToDo(both, taskRunning: false, dayIsSaid: true) { return both }
                 return belongs(to: both.rest) ? timed : nil
             }
-            let hasItsHour = SpokenTime.said(timed.said, now: now, calendar: calendar)?.hour == true
+            let front = SpokenTime.said(timed.said, now: now, calendar: calendar), hasItsHour = front?.hour == true || front?.isLength == true
+            // "Homme lülita tuled | kell kümme | välja"
+            if !hasItsHour, let front, let moved = withItsTimeInFront(timed.rest, taskRunning: false, now: now, calendar: calendar), let hour = leadingTime(moved, now: now, calendar: calendar),
+               let back = SpokenTime.said(hour.said, now: now, calendar: calendar), front.isCompleted(by: back), let when = SpokenTime.whole(timed.said + " " + hour.said, now: now, calendar: calendar) {
+                return Timed(when: when, said: hour.said, rest: hour.rest)
+            }
             // "Tomorrow open Mail | around five": not at nine.
-            if !hasItsHour, timedVerbs.contains(timed.rest.keys[0]), SpokenTime.saysAnUnreadHour(timed.rest.keys) { return nil }
+            if !hasItsHour, !belongs(to: timed.rest), timedVerbs.contains(timed.rest.keys[0]), SpokenTime.saysAnUnreadHour(timed.rest.keys) { return nil }
             // "Tomorrow send the report | at four | to Karin": not at nine, and not whenever that is.
-            let isElsewhere = SpokenTime.saysAnHour(timed.rest.keys) && !belongs(to: timed.rest) && (timedVerbs.contains(timed.rest.keys[0]) || !hasItsHour)
+            let isElsewhere = SpokenTime.saysAnHour(timed.rest.keys) && !belongs(to: timed.rest) && (timedVerbs.contains(timed.rest.keys[0]) || front?.hour != true)
             return isElsewhere ? nil : timed
         }
         // "Play Manic | Monday"
@@ -542,6 +566,8 @@ public enum LaterGrammar {
         guard let verb = request.keys.first, !attending.contains(verb) else { return false }
         let plans = ["put", "pane", "push", "do", "tee", "set", "märgi"].contains(verb)
         guard !repeats || plans else { return false }
+        // "Pane laud kinni | reedel kell seitse" books it.
+        if verb == "pane", request.keys.contains("kinni"), request.keys.contains(where: ["laud", "laua", "aeg", "aja", "pilet", "piletid", "tuba", "toa", "koht", "koha", "ruum", "ruumi", "saal", "saali"].contains) { return true }
         return request.keys.indices.dropFirst().contains { index in
             let key = request.keys[index]
             guard names(request, at: index, isAnAppointment) else { return false }
@@ -616,7 +642,7 @@ public enum LaterGrammar {
     private static let tellers: Set<String> = ["tell", "show", "read", "give", "check", "find", "get", "list", "ütle", "näita", "loe", "vaata", "kontrolli", "otsi", "leia"]
     /// With one of these at the end the request isn't whole: what follows belongs to it.
     private static let openEnds: Set<String> = [
-        "to", "by", "for", "until", "till", "at", "in", "on", "of", "from", "with", "before", "after", "about", "around", "than", "and", "or", "the", "a", "an",
+        "to", "by", "for", "until", "till", "past", "at", "in", "on", "of", "from", "with", "before", "after", "about", "around", "than", "and", "or", "the", "a", "an",
         "my", "our", "over", "under", "between", "since", "as", "is", "due",
         "ja", "või", "ning", "kuni", "enne", "peale", "umbes", "alates", "et", "paari", "mõne", "kui",
     ]
@@ -724,6 +750,8 @@ public enum LaterGrammar {
             var when = SpokenTime.whole(said, now: now, calendar: calendar)
             if when == nil, case .every(let recurrence)? = SpokenTime.whole(said + usualHour, now: now, calendar: calendar) { when = .every(recurrence) }
             guard let when else { continue }
+            // "Play Ruby | Tuesday at eight", "mängi laulu | Homme kell üheksa": the day may be a part of the name.
+            if ["play", "mängi"].contains(words.keys[0]), words.isName(start), !SpokenTime.isBareDay(words.keys[start]) || words.isName(start - 1), words.text != words.text.uppercased() { return nil }
             if SpokenTime.startsEarlier(words.keys, before: start) { return nil }
             // "Start the backup exactly | at nine"
             let end = start > 1 && ["exactly", "täpselt"].contains(words.keys[start - 1]) ? start - 1 : start

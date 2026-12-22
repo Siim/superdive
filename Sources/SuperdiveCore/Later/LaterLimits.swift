@@ -11,7 +11,8 @@ extension LaterGrammar {
         // "Every hour check the mail until five" ends at five. "Every day" can't.
         let step: Int? = if case .interval(let minutes) = recurrence { minutes } else { nil }
         return keys.indices.dropFirst().contains { index in
-            leavesOutADay(request, at: index) || untils.contains(keys[index]) && (step != nil || index + 1 == keys.count || !SpokenTime.isAnHour(keys[(index + 1)...]))
+            // "How long | until my next meeting"
+            leavesOutADay(request, at: index) || untils.contains(keys[index]) && !["long", "time", "left", "days", "hours", "minutes"].contains(keys[index - 1]) && (step != nil || index + 1 == keys.count || !SpokenTime.isAnHour(keys[(index + 1)...]))
                 || SpokenTime.isUntilADay(keys, at: index) || isAStretchOfDays(keys, at: index) || startsOnADay(keys, at: index, on: recurrence)
         } || saysForHowLong(keys, verb: verb, isInterval: step != nil) || saysHowManyTimes(keys, verb: verb) || step.map { isOnlyAPartOfADay(request, every: $0) } ?? false
     }
@@ -145,7 +146,7 @@ extension LaterGrammar {
         return keys.indices.dropFirst().contains { index in
             let key = keys[index], before = keys[index - 1]
             if ["from", "between"].contains(key), next(keys, index).map({ SpokenTime.isClock($0) }) == true { return true }
-            if SpokenTime.isClock(key, estonian: true) { return true }
+            if SpokenTime.isClock(key, estonian: true) || key == "vahel" && SpokenTime.isClock(before) { return true }
             let isEnd = index == last || request.pauses[index]
             if isEnd, SpokenTime.isDayOrPart(key) || ["daytime", "päeval", "päevasel"].contains(key), !(index > 1 && about.contains(keys[index - 2])), !about.contains(before) {
                 // "The evening" is one after "in" or "this". The Estonian words say when by themselves.
