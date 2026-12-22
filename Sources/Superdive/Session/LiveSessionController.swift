@@ -1042,7 +1042,7 @@ final class LiveSessionController: SessionController {
             case .stop, .pause:
                 if !taskRunning {
                     if voice.checking { voice.cancelChecks() }
-                    if scheduleStarts { skipSchedule() }
+                    if scheduleStarts { if control == .stop { skipSchedule() } else { putOffSchedule(command) } }
                 } else if control == .stop { stop() } else { pause() }
             case .resume:
                 if taskRunning, (watch.paused || pausePending), !reviewWaiting { resume() }
@@ -3615,7 +3615,7 @@ final class LiveSessionController: SessionController {
             guard let self, self.dictationDrops == drops, !self.listener.dictating else { return }
             self.isFinishingDictation = false
             // Last, once the HUD has what is said below: it may send what the words went into.
-            defer { self.hud?.dictationIsOver(whole: problem == nil && tally.notTaken.isEmpty) }
+            defer { self.hud?.dictationIsOver(whole: problem == nil && !tally.isKept && tally.missed == nil) }
             // Asked only now: muting, talking or typing meanwhile has settled it.
             let owesOpenMic = self.dictationOwesOpenMic
             self.dictationOwesOpenMic = false
@@ -4620,6 +4620,12 @@ extension LiveSessionController: SpokenRouterHost {
         stopSpeaking()
         clearListeningSubtitle()
         later?.skipAloud()
+    }
+
+    func putOffSchedule(_ words: String) {
+        stopSpeaking()
+        clearListeningSubtitle()
+        later?.answerAloud(words)
     }
 
     func answerReview(_ approved: Bool, request: Int) {

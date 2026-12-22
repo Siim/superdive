@@ -275,26 +275,10 @@ private final class BusyWindow: WatchEyes {
         #expect(rig.center.banner?.kind != .countdown && rig.submitted.isEmpty)
     }
 
-    /// Whatever stops a task skips what is about to start, and so does a no. Anything more than that is a request.
-    @Test func whatSkipsAndWhatDoesNot() {
-        for no in ["Stop.", "stop", "Cancel", "Wait!", "wait a second", "Superdive, stop", "Hey Superdive, cancel that", "No.", "no no", "No, stop.", "No, skip it",
-                   "Skip.", "skip this one, please", "Not now", "not now, thanks", "no thank you", "Don’t.", "don't start it", "Superdive, no", "never mind", "pause", "abort",
-                   "Peata", "peata see", "Tühista.", "oota", "oota hetk", "Ei.", "ei aitäh", "ei praegu", "Mitte praegu", "jäta vahele", "jäta see vahele, palun", "ära tee",
-                   "ära alusta", "ei, jäta vahele", "lõpeta", "katkesta", "Superdive, oota", "ei ole vaja"] {
-            #expect(LaterCenter.answer(no) == false, "\(no)")
-        }
-        for yes in ["start now", "Do it now.", "go", "Superdive, start now", "alusta kohe"] { #expect(LaterCenter.answer(yes) == true, "\(yes)") }
-        for other in ["", "no, open Mail", "no problem", "stop the music", "stop watching", "stop all schedules", "cancel the meeting", "cancel the Friday report", "wait for the page to load",
-                      "wait until it's done, then close it", "skip to the next song", "skip the intro", "skip this song", "next", "not that one", "don't forget the milk", "don't send it to Anna",
-                      "now", "praegu", "go to apple.com", "go ahead and open Mail", "continue", "start the timer", "leave it open", "pause the video", "hold the shift key",
-                      "ei tea", "ei, ava Mail", "peata muusika", "oota kuni leht on laetud", "tühista koosolek", "jäta see meelde", "jäta meelde, et mu koer on Pontu",
-                      "ära kustuta seda", "lõpeta jälgimine", "yes", "open Notes", "no one called", "what's scheduled", "not bad"] {
-            #expect(LaterCenter.answer(other) == nil, "\(other)")
-        }
-    }
-
     /// Said or typed, it is skipped, and it says so: on the HUD, and aloud where replies are.
-    @Test(arguments: ["Stop.", "cancel", "wait", "no", "not now", "skip", "peata", "tühista", "oota", "ei", "mitte praegu", "jäta vahele"])
+    @Test(arguments: ["Stop.", "cancel", "wait", "no", "not now", "skip", "peata", "tühista", "oota", "ei", "mitte praegu", "jäta vahele",
+                      "Not right now.", "no, not right now", "don't do that", "don't start now", "skip it today", "not now, later", "cancel this",
+                      "praegu ei", "ära praegu tee", "jäta täna vahele", "ei, ära tee"])
     func anAnswerSkipsAndSaysSo(word: String) async {
         let rig = LaterRig()
         await rig.launch()
@@ -307,6 +291,118 @@ private final class BusyWindow: WatchEyes {
         await rig.pass(30)
         #expect(rig.submitted.isEmpty && !rig.center.isAboutToStart)
         #expect(await rig.ask(word) == nil, "nothing is about to start any more")
+    }
+
+    /// "No" to a one-time schedule is never, and it says so.
+    @Test(arguments: ["Stop.", "no", "skip", "cancel", "don't do that", "tühista", "ei, ära tee", "jäta vahele"])
+    func aNoDropsAOneTimeSchedule(word: String) async {
+        let rig = LaterRig()
+        await rig.launch()
+        _ = await rig.ask("in 20 minutes check the build")
+        rig.set(start + 1200)
+        rig.center.tick()
+        #expect(await rig.ask(word) == "")
+        #expect(rig.told == ["Skipped. It won't run."] && rig.said == rig.told && rig.center.book.schedules.isEmpty)
+        await rig.pass(30)
+        rig.set(start + 86400)
+        await rig.pass(30)
+        #expect(rig.submitted.isEmpty)
+    }
+
+    /// "Wait" and "not now" are later, and not never: it counts down again in ten minutes, once.
+    @Test(arguments: ["Wait!", "not now", "Not right now.", "not yet", "later", "oota", "mitte praegu", "hiljem", "praegu ei"])
+    func notNowPutsAOneTimeScheduleOff(word: String) async {
+        let rig = LaterRig()
+        await rig.launch()
+        _ = await rig.ask("in 20 minutes check the build")
+        rig.set(start + 1200)
+        await rig.pass(3)
+        #expect(await rig.ask(word) == "")
+        #expect(rig.told == ["Put off until 14:30."] && rig.said == rig.told, "\(rig.told)")
+        #expect(rig.center.book.schedules.map(\.request) == ["check the build"] && !rig.center.isAboutToStart)
+        await rig.pass(60)
+        #expect(rig.submitted.isEmpty)
+        rig.set(start + 1804)
+        rig.center.tick()
+        #expect(rig.center.banner?.text == "Check the build starts in 10 s")
+        await rig.pass(11)
+        #expect(await rig.until { rig.submitted == ["check the build"] })
+        rig.finish(.done(nil))
+        await rig.pass(60)
+        #expect(rig.submitted.count == 1 && rig.center.book.schedules.isEmpty)
+    }
+
+    /// In the language it was asked in, on a time of its own, and also when Superdive restarts meanwhile.
+    @Test func itIsPutOffUntilTheTimeThatWasSaid() async {
+        let (folder, file) = temporary()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let rig = LaterRig(file: file)
+        await rig.launch()
+        _ = await rig.ask("20 minuti pärast kontrolli ehitust")
+        rig.set(start + 1200)
+        rig.center.tick()
+        #expect(await rig.ask("mitte praegu, tunni pärast") == "")
+        #expect(rig.told == ["Lükatud edasi: kell 15:20."])
+        #expect(await rig.until { text(of: file).contains("kontrolli ehitust") && !text(of: file).contains("\"started\"") })
+        await rig.pass(1)
+        await rig.relaunch()
+        rig.set(start + 4799)
+        rig.center.tick()
+        #expect(rig.center.banner?.kind != .countdown)
+        rig.set(start + 4800)
+        await rig.pass(12)
+        #expect(await rig.until { rig.submitted == ["kontrolli ehitust"] })
+    }
+
+    /// One that repeats comes up at its next time as well: the hour that was said is once.
+    @Test func oneThatRepeatsIsDoneOnceAtTheTimeThatWasSaid() async {
+        let rig = LaterRig()
+        await rig.launch()
+        _ = await rig.ask("every weekday at 9 open Calendar")
+        rig.set(Self.at(23, 9))
+        rig.center.tick()
+        #expect(await rig.ask("not now, in an hour") == "")
+        #expect(rig.told == ["Put off until 10:00. Next: tomorrow at 09:00."])
+        rig.set(Self.at(23, 10))
+        await rig.pass(12)
+        #expect(await rig.until { rig.submitted == ["open Calendar"] })
+        rig.finish(.done(nil))
+        await rig.pass(30)
+        #expect(rig.submitted.count == 1 && rig.center.book.schedules.count == 1)
+        #expect(rig.center.book.nextDue(now: rig.now, calendar: calendar) == Self.at(24, 9))
+    }
+
+    /// It comes up by then anyway: it isn't done twice.
+    @Test(arguments: [("every weekday at 9 open Calendar", "not now, tomorrow", "Skipped. Next: tomorrow at 09:00."),
+                      ("every 30 minutes open Calendar", "not now, in an hour", "Skipped. Next: ")])
+    func oneThatRepeatsComesUpBeforeThat(request: String, answer: String, told: String) async {
+        let rig = LaterRig()
+        await rig.launch()
+        _ = await rig.ask(request)
+        rig.set(request.contains("weekday") ? Self.at(23, 9) : start + 1800)
+        await rig.pass(2)
+        #expect(await rig.ask(answer) == "")
+        #expect(rig.told.count == 1 && rig.told[0].hasPrefix(told), "\(rig.told)")
+        #expect(rig.center.book.schedules.count == 1)
+    }
+
+    /// The countdown is over and the due time is being written down: "wait" still puts it off.
+    @Test func putOffJustAsItStartsItComesAgain() async {
+        let (folder, file) = temporary()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let rig = LaterRig(file: file)
+        await rig.launch()
+        _ = await rig.ask("in 20 minutes check the build")
+        rig.set(start + 1200)
+        rig.center.tick()
+        rig.center.startNow()
+        #expect(await rig.ask("wait") == "")
+        #expect(await rig.until { !rig.center.isAboutToStart })
+        await rig.pass(30)
+        #expect(rig.submitted.isEmpty && rig.told == ["Put off until 14:30."] && rig.center.book.schedules.count == 1)
+        rig.set(start + 1800)
+        await rig.pass(12)
+        #expect(await rig.until { rig.submitted == ["check the build"] })
     }
 
     /// While the user types, the countdown waits, and is still what "no" is about.
@@ -541,6 +637,31 @@ private final class BusyWindow: WatchEyes {
         #expect(rig.center.book.records.map(\.text) == ["Couldn't find the build."])
         rig.center.forgetResults()
         #expect(rig.center.book.records.isEmpty)
+    }
+
+    /// The schedules that couldn't be read are the user's words too: what forgets everything forgets them.
+    @Test func whatCouldNotBeReadIsForgottenToo() async throws {
+        let (folder, file) = temporary()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data("{\"schedules\": \"send the offer to Jane Doe".utf8).write(to: file)
+        let aside = folder.appending(path: "later-unreadable.json")
+        let rig = LaterRig(file: file)
+        await rig.launch()
+        #expect(rig.center.keepsUnreadable && text(of: aside).contains("Jane Doe"))
+        // Also with no results to clear.
+        rig.center.forgetResults()
+        #expect(await rig.until { !rig.center.keepsUnreadable })
+        #expect(!FileManager.default.fileExists(atPath: aside.path))
+        // Right after a launch, before the file was even tried.
+        try Data("not a book: Jane Doe".utf8).write(to: file)
+        rig.center.shutdown()
+        let next = rig.makeCenter()
+        next.start()
+        next.forgetResults()
+        await next.untilLoaded()
+        #expect(await rig.until { !FileManager.default.fileExists(atPath: aside.path) && !next.keepsUnreadable })
+        next.shutdown()
     }
 
     /// Set back five hours: the next time isn't put off again at every look.
@@ -918,13 +1039,15 @@ private final class BusyWindow: WatchEyes {
     @Test func stopInAnyFormSkipsWhatCountsDown() async throws {
         let ways: [(String, @MainActor (LiveSessionController) -> Void)] = [
             ("typed", { $0.submit("stop") }), ("said", { $0.skipSchedule() }), ("button", { $0.stop() }),
-            ("a word that only a countdown takes", { $0.submit("not now") }), ("said to push to talk", { $0.runSpoken(.newTask("Cancel."), origin: .pushToTalk) }),
+            ("words that only a countdown takes", { $0.submit("don't do that") }), ("said to push to talk", { $0.runSpoken(.newTask("Cancel."), origin: .pushToTalk) }),
+            ("typed to wait", { $0.submit("not now") }), ("said to wait", { $0.putOffSchedule("Not right now.") }),
         ]
         for (name, stop) in ways {
             let (controller, _, rig, cleanup) = try await counting()
             defer { cleanup() }
             stop(controller)
-            #expect(await rig.until { rig.told == ["Skipped."] }, "\(name)")
+            let told = name.hasSuffix("wait") ? "Put off until 14:30." : "Skipped. It won't run."
+            #expect(await rig.until { rig.told == [told] }, "\(name): \(rig.told)")
             #expect(!controller.scheduleStarts && !controller.hasTask, "\(name)")
             await rig.pass(30)
             #expect(rig.submitted.isEmpty, "\(name)")

@@ -227,7 +227,7 @@ struct ReviewSummary: Equatable, Sendable {
             let phrase = " " + words.joined(separator: " ") + " "
             // Whole words and phrases only, so "unsubscribe" is not "subscribe" and "postcode" is not "post".
             func has(_ candidates: String...) -> Bool { candidates.contains { phrase.contains(" \($0) ") } }
-            let estonian = step.target.flatMap(EstonianControls.act(of:))
+            let estonian = step.target.map(MenuPath.command(in:)).flatMap(EstonianControls.act(of:))
             let appName = (app ?? "").lowercased()
             let noun: String? = mailApps.contains(where: appName.contains) ? "email"
                 : messagingApps.contains(where: appName.contains) ? "message" : nil

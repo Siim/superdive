@@ -5,6 +5,7 @@ import struct SuperdiveCore.AppInfo
 import struct SuperdiveCore.DownloadsLoop
 import protocol SuperdiveCore.DownloadsListing
 import struct SuperdiveCore.DownloadsTally
+import enum SuperdiveCore.LaterAnswer
 import struct SuperdiveCore.LaterBook
 import enum SuperdiveCore.LaterCommand
 import struct SuperdiveCore.LaterCopy
@@ -19,10 +20,8 @@ import enum SuperdiveCore.PilotEvent
 import enum SuperdiveCore.Recurrence
 import enum SuperdiveCore.RequestOrigin
 import struct SuperdiveCore.Schedule
-import enum SuperdiveCore.SpokenControl
 import enum SuperdiveCore.SpokenTime
 import struct SuperdiveCore.TargetWindow
-import enum SuperdiveCore.WakePhrase
 import struct SuperdiveCore.Watch
 import enum SuperdiveCore.WatchEnd
 import protocol SuperdiveCore.WatchEyes
@@ -103,6 +102,8 @@ final class LaterCenter {
     private(set) var loginState: LoginItem.State
     /// Another copy of Superdive is open and has the schedules and watches: this one runs, shows and saves none.
     private(set) var isElsewhere = false
+    /// The schedules of an earlier start couldn't be read, and that file is still kept.
+    private(set) var keepsUnreadable = false
 
     @ObservationIgnored private var ports: LaterPorts
     @ObservationIgnored private let store: LaterStore
@@ -146,6 +147,8 @@ final class LaterCenter {
     /// The shortest interval: each one takes the HUD for ten seconds, and the Mac for as long as it runs.
     static let shortestInterval = 5
     static let loginOfferLasts: Duration = .seconds(45)
+    /// How long "wait" and "not now" put off a one-time schedule.
+    static let putOffFor: TimeInterval = 600
 
     init(ports: LaterPorts, store: LaterStore = LaterStore()) {
         self.ports = ports
@@ -193,11 +196,22 @@ final class LaterCenter {
         changed()
     }
 
-    /// What is kept about how the last ones went goes: "Clear results", "forget everything", and an app hidden from now on.
+    /// What is kept about how the last ones went goes, and the file with schedules that couldn't be read: "Clear results",
+    /// "forget everything", and an app hidden from now on.
     func forgetResults() {
+        forgetUnreadable()
         guard !book.records.isEmpty else { return }
         book.clearRecords()
         changed()
+    }
+
+    private func forgetUnreadable() {
+        let loading = loading
+        Task {
+            // Said right after a launch, before the file was even tried.
+            await loading?.value
+            keepsUnreadable = !(await store.forgetUnreadable())
+        }
     }
 
     func setWatchHours(_ hours: Int) {
@@ -227,6 +241,7 @@ final class LaterCenter {
             let read = await store.load()
             book = read.book
             isLoaded = true
+            keepsUnreadable = await store.keepsUnreadable()
             if read.lost {
                 await announce("Superdive", "Your schedules couldn't be read. They are in later-unreadable.json; set them again.", about: UUID())
             }
@@ -264,10 +279,9 @@ final class LaterCenter {
     func take(_ text: String, origin: RequestOrigin, taskRunning: Bool) -> (() async -> String)? {
         // Its own requests run now; a schedule never makes another.
         guard !origin.isLater else { return nil }
-        if isAboutToStart, let answer = Self.answer(text) {
+        if isAboutToStart, let answer = LaterAnswer(text, now: ports.now(), calendar: ports.calendar()) {
             // Now, not when the reply is asked for: the countdown could run out in between.
-            let said = answer ? nil : skip()
-            if answer { startNow() }
+            let said = act(on: answer)
             return { [ports] in
                 if let said { ports.say(said) }
                 return ""
@@ -289,32 +303,16 @@ final class LaterCenter {
         }
     }
 
-    /// Said while the countdown shows: true to start now, false to skip. The whole sentence only: "no, open Mail" and "stop
-    /// the music" are requests. Whatever stops or pauses a task skips, as there is no task to do it to yet.
-    static func answer(_ text: String) -> Bool? {
-        let text = WakePhrase.request(in: text) ?? text
-        if let control = SpokenControl.parse(text), control != .resume { return false }
-        let words = VoiceRouting.words(text.replacingOccurrences(of: "\u{2019}", with: "'")).filter { !courtesies.contains($0) }
-        let said = words.joined(separator: " ")
-        if starts.contains(said) { return true }
-        if skips.contains(said) { return false }
-        // "No, skip it", "no no", "ei praegu".
-        guard let first = words.first, noes.contains(first) else { return nil }
-        let rest = words.drop(while: noes.contains).joined(separator: " ")
-        return rest.isEmpty || skips.contains(rest) || afterNo.contains(rest) ? false : nil
+    /// Returns what it told the user.
+    private func act(on answer: LaterAnswer) -> String? {
+        switch answer {
+        case .start:
+            startNow()
+            return nil
+        case .skip: return skip()
+        case .later(let until): return putOff(until: until)
+        }
     }
-
-    private static let starts: Set<String> = ["start now", "start it now", "do it now", "start", "go", "alusta", "alusta kohe", "tee kohe"]
-    private static let noes: Set<String> = ["no", "nope", "ei"]
-    private static let skips: Set<String> = [
-        "skip", "skip it", "skip that", "skip this", "skip this one", "skip this time", "skip it this time", "skip for now", "skip it for now",
-        "not now", "not yet", "not today", "not this time", "don't", "don't start", "don't start it", "don't do it", "don't run it", "leave it",
-        "jäta vahele", "jäta see vahele", "jäta seekord vahele", "jäta see seekord vahele", "jäta ära", "jäta see ära",
-        "mitte praegu", "praegu mitte", "mitte veel", "mitte täna", "mitte seekord", "ära", "ära alusta", "ära alusta seda", "ära käivita",
-        "ära tee seda", "pole vaja",
-    ]
-    private static let afterNo: Set<String> = ["praegu", "ole vaja", "way"]
-    private static let courtesies: Set<String> = ["please", "okay", "ok", "oh", "hey", "superdive", "thanks", "thank", "you", "palun", "okei", "kuule", "aitäh"]
 
     private func reply(to command: LaterCommand) async -> String {
         let now = ports.now(), calendar = ports.calendar()
@@ -399,29 +397,67 @@ final class LaterCenter {
     /// Skip on the HUD, "skip", "stop" or "no", or Escape. Returns what it told the user; nil when nothing was about to start.
     @discardableResult
     func skip() -> String? {
-        let now = ports.now(), calendar = ports.calendar()
-        let schedule: Schedule
-        if let starting {
-            // Written down already: only the start itself is left out.
-            guard !starting.isSkipped else { return nil }
-            self.starting?.isSkipped = true
-            book.started = nil
-            schedule = starting.schedule
-        } else {
-            guard let item = queue.take(), let shown = book.schedules.first(where: { $0.id == item.id }) else { return nil }
-            book.handled(item.id, due: item.due, calendar: calendar)
-            schedule = shown
-        }
-        let next = book.schedules.first { $0.id == schedule.id }?.next(after: now, calendar: calendar)
-        let text = copy(schedule.estonian).skippedByUser(next: next, now: now)
+        guard let schedule = takeShown() else { return nil }
+        return skipped(schedule)
+    }
+
+    private func skipped(_ schedule: Schedule) -> String {
+        let now = ports.now()
+        let text = copy(schedule.estonian).skippedByUser(next: next(of: schedule), now: now)
         book.record(LaterRecord(about: schedule.id, title: LaterCopy.title(schedule.request), text: text, at: now))
         ports.tell(text)
         changed()
         return text
     }
 
+    /// "Wait", "not now", "hiljem". One that repeats skips this time. A one-time one was put off, not called off: it counts
+    /// down again in ten minutes, or at the time the user said. That one is kept for one that repeats too, once, unless it
+    /// comes up by then anyway: "not now, tomorrow" to a daily one.
+    @discardableResult
+    func putOff(until: Date? = nil) -> String? {
+        guard let schedule = takeShown() else { return nil }
+        let now = ports.now()
+        if schedule.when.repeats {
+            guard let until, next(of: schedule).map({ $0 > until + Self.putOffFor }) ?? true, book.add(Schedule(request: schedule.request, context: schedule.context, when: .moment(until), estonian: schedule.estonian, createdAt: now)) else {
+                return skipped(schedule)
+            }
+        }
+        let date = until ?? now + Self.putOffFor
+        if !schedule.when.repeats { book.putOff(schedule, until: date, now: now) }
+        let text = copy(schedule.estonian).putOff(until: date, next: next(of: schedule), now: now)
+        ports.tell(text)
+        changed()
+        return text
+    }
+
+    /// What is about to start is dealt with for this time. Nil when nothing is.
+    private func takeShown() -> Schedule? {
+        if let starting {
+            // Written down already: only the start itself is left out.
+            guard !starting.isSkipped else { return nil }
+            self.starting?.isSkipped = true
+            book.started = nil
+            return starting.schedule
+        }
+        guard let item = queue.take(), let shown = book.schedules.first(where: { $0.id == item.id }) else { return nil }
+        book.handled(item.id, due: item.due, calendar: ports.calendar())
+        return shown
+    }
+
+    /// When one that repeats comes up again.
+    private func next(of schedule: Schedule) -> Date? {
+        guard schedule.when.repeats else { return nil }
+        return book.schedules.first { $0.id == schedule.id }?.next(after: ports.now(), calendar: ports.calendar())
+    }
+
     /// The user said it: the answer is said too.
     func skipAloud() { if let text = skip() { ports.say(text) } }
+
+    /// The same, for words that may ask for later ("wait", "not now, in an hour").
+    func answerAloud(_ words: String) {
+        guard let answer = LaterAnswer(words, now: ports.now(), calendar: ports.calendar()), let text = act(on: answer) else { return }
+        ports.say(text)
+    }
 
     /// One Escape while it counts down. While it waits for the user to stop typing, their Escape is for what they type in.
     var escapeSkips: Bool { banner?.kind == .countdown || starting != nil }

@@ -39,6 +39,20 @@ private func book(_ when: LaterWhen, created: Date = now) -> (book: LaterBook, i
         #expect(book.schedules.isEmpty)
     }
 
+    /// Put off, a one-off comes again at its new time, also when its due time was dealt with already.
+    @Test func aOneOffPutOffComesAgain() {
+        for isDealtWith in [false, true] {
+            var book = LaterBook()
+            let schedule = Schedule(request: "open it", context: "The export has finished.", when: .moment(now), estonian: true, createdAt: now)
+            book.add(schedule)
+            if isDealtWith { book.handled(schedule.id, due: now, calendar: tallinn) }
+            book.putOff(schedule, until: now + 600, now: now)
+            #expect(book.schedules.count == 1 && book.schedules[0].context == schedule.context && book.schedules[0].estonian)
+            #expect(book.due(now: now + 599, calendar: tallinn).isEmpty)
+            #expect(book.due(now: now + 600, calendar: tallinn).map(\.at) == [now + 600])
+        }
+    }
+
     /// The Mac was off for a week: the last one missed comes up, once, not seven of them.
     @Test func manyMissedComeUpAsOne() {
         var (book, id) = book(Self.daily)
@@ -233,6 +247,10 @@ private func book(_ when: LaterWhen, created: Date = now) -> (book: LaterBook, i
         let read = await LaterStore(fileURL: url).load()
         #expect(read.lost && read.book.isEmpty)
         #expect(FileManager.default.fileExists(atPath: url.deletingLastPathComponent().appending(path: "later-unreadable.json").path))
+        // Forgotten with everything else.
+        #expect(await LaterStore(fileURL: url).keepsUnreadable())
+        #expect(await LaterStore(fileURL: url).forgetUnreadable())
+        #expect(!FileManager.default.fileExists(atPath: url.deletingLastPathComponent().appending(path: "later-unreadable.json").path))
     }
 
     /// An entry of a kind this build doesn't know doesn't take the others with it.
@@ -325,6 +343,55 @@ private func book(_ when: LaterWhen, created: Date = now) -> (book: LaterBook, i
     }
 }
 
+/// Whatever Superdive says about when is said in words it reads itself: the user copies them, or says them back.
+@Suite struct LaterCopyIsReadTests {
+    private static let recurrences: [Recurrence] = [5, 30, 45, 60, 90, 120, 180, 1440].map { .interval(minutes: $0) } + [
+        .daily(hour: 9, minute: 0), .daily(hour: 0, minute: 0), .daily(hour: 12, minute: 0), .daily(hour: 16, minute: 5), .weekly(days: [6], hour: 16, minute: 0),
+        .weekly(days: [2, 5], hour: 10, minute: 30), .weekly(days: [2, 4, 6], hour: 8, minute: 0), .weekly(days: Recurrence.weekdays, hour: 9, minute: 0),
+        .weekly(days: Recurrence.weekend, hour: 11, minute: 0), .weekly(days: [1], hour: 0, minute: 0),
+    ] + (1...31).map { .monthly(day: $0, hour: 9, minute: 0) }
+    private static let dates = [date(12, 22, 16), date(12, 22, 23, 55), date(12, 23, 0), date(12, 23, 9), date(12, 25, 16), date(12, 27, 0, 5), date(1, 5, 9, year: 2027), date(2, 28, 12, year: 2027),
+                                date(5, 1, 7, 30, year: 2027), date(8, 31, 0, year: 2027)]
+
+    @Test(arguments: [(false, false), (false, true), (true, false)])
+    func everyTimeItSays(estonian: Bool, twelve: Bool) {
+        let copy = LaterCopy(estonian: estonian, calendar: tallinn, twelveHours: twelve)
+        for recurrence in Self.recurrences {
+            let said = copy.when(.every(recurrence), now: now)
+            #expect(SpokenTime.whole(said, now: now, calendar: tallinn) == .every(recurrence), "\(said)")
+            #expect(SpokenTime.whole(LaterCopy.capitalized(said), now: now, calendar: tallinn) == .every(recurrence), "\(said)")
+        }
+        for date in Self.dates {
+            let said = copy.when(.clock(WallTime(date, calendar: tallinn)), now: now)
+            #expect(SpokenTime.whole(said, now: now, calendar: tallinn) == .once(date, timed: true), "\(said)")
+            #expect(copy.date(date, now: now) == said)
+            let putOff = copy.putOff(until: date, now: now)
+            let when = putOff.dropLast().replacingOccurrences(of: estonian ? "Lükatud edasi: " : "Put off until ", with: "")
+            #expect(SpokenTime.whole((estonian ? "" : "at ") + when, now: now, calendar: tallinn) == .once(date, timed: true)
+                    || SpokenTime.whole(when, now: now, calendar: tallinn) == .once(date, timed: true), "\(putOff)")
+        }
+    }
+
+    /// The line in the list, said again with what to do: the same schedule.
+    @Test func aLineOfTheListMakesTheSameSchedule() {
+        for (estonian, request) in [(false, "open Calendar"), (true, "ava Kalender")] {
+            let copy = LaterCopy(estonian: estonian, calendar: tallinn, twelveHours: false)
+            for recurrence in Self.recurrences {
+                let schedule = Schedule(request: request, when: .every(recurrence), estonian: estonian, createdAt: now)
+                let line = copy.when(schedule.when, now: now) + ": " + request + "."
+                #expect(LaterGrammar.parse(line, now: now, calendar: tallinn) == .schedule(request: request, when: .every(recurrence), estonian: estonian), "\(line)")
+            }
+            for date in Self.dates {
+                let line = copy.added(Schedule(request: request, when: .clock(WallTime(date, calendar: tallinn)), estonian: estonian, createdAt: now), now: now)
+                #expect(LaterGrammar.parse(line, now: now, calendar: tallinn) == .schedule(request: request, when: .once(date, timed: true), estonian: estonian), "\(line)")
+            }
+        }
+        for copy in [LaterCopy(estonian: false, calendar: tallinn, twelveHours: false).tooOften, LaterCopy(estonian: true, calendar: tallinn, twelveHours: false).tooOften] {
+            #expect(copy.contains("every 5 minutes") || copy.contains("iga 5 minuti järel"))
+        }
+    }
+}
+
 @Suite struct LaterCopyTests {
     private func copy(estonian: Bool = false, twelve: Bool = false) -> LaterCopy { LaterCopy(estonian: estonian, calendar: tallinn, twelveHours: twelve) }
 
@@ -394,7 +461,7 @@ private func book(_ when: LaterWhen, created: Date = now) -> (book: LaterBook, i
     }
 
     @Test func aDownloadsNameIsOnlyInWhatIsShown() {
-        for (estonian, condition) in [(false, "the download finishes"), (true, "allalaadimine lõppeb")] {
+        for (estonian, condition) in [(false, "the download finishes"), (true, "allalaadimine lõpeb")] {
             let watch = Watch(condition: condition, place: .downloads, estonian: estonian, startedAt: now, until: now + 7200)
             for already in [false, true] {
                 let copy = copy(estonian: estonian), end = WatchEnd.happened(already: already)

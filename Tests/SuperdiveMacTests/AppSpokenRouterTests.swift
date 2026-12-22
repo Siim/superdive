@@ -87,6 +87,10 @@ private final class FakeHost: SpokenRouterHost {
         calls.append("skipSchedule")
         scheduleStarts = false
     }
+    func putOffSchedule(_ words: String) {
+        calls.append("putOffSchedule \(words)")
+        scheduleStarts = false
+    }
 
     func stopTask() { calls.append("stopTask") }
     func pauseTask() { calls.append("pauseTask") }
@@ -276,7 +280,8 @@ private func until(_ condition: () async -> Bool) async {
 
     /// No task runs yet, so there is nothing to stop but the schedule: at once, in every mode, with a Jev key and without.
     @Test func stopAndNoSkipAScheduleThatCountsDown() async {
-        let words = ["Stop.", "Cancel", "Wait", "No.", "Not now.", "Skip", "Superdive, stop", "peata", "tühista", "oota", "ei", "mitte praegu", "jäta vahele"]
+        let words = ["Stop.", "Cancel", "No.", "Skip", "Superdive, stop", "Don't do that.", "peata", "tühista", "ei", "Ei, ära tee.", "jäta vahele"]
+        let later = ["Wait", "Not now.", "Not right now.", "oota", "mitte praegu", "Superdive, not now", "Not now, in an hour."]
         for mode in [VoiceMode.openMic, .wakePhrase, .pushToTalk] {
             for word in words {
                 host.scheduleStarts = true
@@ -284,12 +289,32 @@ private func until(_ condition: () async -> Bool) async {
                 await say(word, mode: mode)
                 #expect(host.calls.contains("skipSchedule") && host.calls.contains("addressed"), "\(word) in \(mode)")
             }
+            for word in later {
+                host.scheduleStarts = true
+                host.calls = []
+                await say(word, mode: mode)
+                #expect(host.calls.contains("putOffSchedule \(word)") && !host.calls.contains("skipSchedule"), "\(word) in \(mode)")
+            }
         }
         #expect(host.runs.isEmpty)
         #expect(await jev.asked.isEmpty, "nobody has to say whom it was meant for")
         host.calls = []
         for word in ["Stop.", "Cancel"] { await say(word) }
         #expect(!host.calls.contains("skipSchedule"), "nothing counts down any more")
+    }
+
+    /// "I'm busy" may be for a colleague: whom it was meant for is asked first. With the name, or in push to talk, it is not.
+    @Test func whyNotNowIsCheckedFirst() async {
+        host.scheduleStarts = true
+        await say("I'm busy.")
+        #expect(!host.calls.contains { $0.hasPrefix("putOffSchedule") } && host.scheduleStarts)
+        #expect(await jev.asked.count == 1)
+        for (word, mode) in [("Superdive, I'm busy", VoiceMode.openMic), ("mul pole aega", .pushToTalk)] {
+            host.scheduleStarts = true
+            host.calls = []
+            await say(word, mode: mode)
+            #expect(host.calls.contains("putOffSchedule \(word)"), "\(word)")
+        }
     }
 
     /// Everything else goes where it always goes, and the schedule waits for it by itself.

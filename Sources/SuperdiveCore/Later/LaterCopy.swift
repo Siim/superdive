@@ -99,12 +99,17 @@ public struct LaterCopy: Sendable {
             }
             return pick("every ", "igal ") + named + " " + at(hour, minute)
         case .every(.monthly(let day, let hour, let minute)):
-            return pick("every month on day \(day) ", "iga kuu \(day). kuupäeval ") + at(hour, minute)
+            return pick("every month on the \(day)\(Self.ordinalEnding(day)) ", "iga kuu \(day). kuupäeval ") + at(hour, minute)
         case .every(.interval(let minutes)):
             if minutes == 60 { return pick("every hour", "iga tund") }
             if minutes % 60 == 0 { return pick("every \(minutes / 60) hours", "iga \(minutes / 60) tunni järel") }
             return pick("every \(minutes) minutes", "iga \(minutes) minuti järel")
         }
+    }
+
+    private static func ordinalEnding(_ day: Int) -> String {
+        if (11...13).contains(day) { return "th" }
+        return switch day % 10 { case 1: "st" case 2: "nd" case 3: "rd" default: "th" }
     }
 
     private func list(_ items: [String]) -> String {
@@ -167,7 +172,18 @@ public struct LaterCopy: Sendable {
                     "Jäi vahele. See pidi algama \(date(due, now: now)), aga \(why) kauem kui tund aega pärast seda.") + self.next(next, now: now)
     }
 
-    public func skippedByUser(next: Date?, now: Date) -> String { pick("Skipped.", "Jäi vahele.") + self.next(next, now: now) }
+    /// `next`: when it comes up again. A one-time one doesn't.
+    public func skippedByUser(next: Date?, now: Date) -> String {
+        next == nil ? pick("Skipped. It won't run.", "Jäi vahele. Seda enam ei tehta.") : pick("Skipped.", "Jäi vahele.") + self.next(next, now: now)
+    }
+
+    /// `next`: when one that repeats comes up again after that.
+    public func putOff(until date: Date, next: Date? = nil, now: Date) -> String {
+        let parts = calendar.dateComponents([.hour, .minute], from: date)
+        let isToday = calendar.isDate(date, inSameDayAs: now)
+        let english = isToday ? time(hour: parts.hour ?? 0, minute: parts.minute ?? 0) : self.date(date, now: now)
+        return pick("Put off until \(english).", "Lükatud edasi: \(isToday ? at(parts.hour ?? 0, parts.minute ?? 0) : english).") + self.next(next, now: now)
+    }
 
     public var interrupted: String {
         pick("Superdive closed in the middle of it. It wasn't started again.", "Superdive sulgus poole pealt. Uuesti seda ei alustatud.")
@@ -264,7 +280,7 @@ public struct LaterCopy: Sendable {
     public func fact(_ condition: String) -> String {
         let words = LaterWords(condition)
         let now = ["replies": "has replied", "answers": "has answered", "responds": "has responded", "writes": "has written", "get": "got", "comes": "has come",
-                   "vastab": "vastas", "kirjutab": "kirjutas", "lõpetab": "lõpetas", "lõppeb": "lõppes", "saabub": "saabus", "ilmub": "ilmus", "tuleb": "tuli",
+                   "vastab": "vastas", "kirjutab": "kirjutas", "lõpetab": "lõpetas", "lõpeb": "lõppes", "lõpevad": "lõppesid", "lõppeb": "lõppes", "saabub": "saabus", "ilmub": "ilmus", "tuleb": "tuli",
                    "muutub": "muutus", "ebaõnnestub": "ebaõnnestus", "õnnestub": "õnnestus", "peatub": "peatus", "algab": "algas", "valmib": "sai valmis",
                    "avaneb": "avanes", "sulgub": "sulgus", "jõuab": "jõudis"]
         var said = echoed(condition)

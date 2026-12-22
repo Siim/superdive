@@ -224,19 +224,26 @@ extension CalendarCommand {
             // "Tuleta mulle meelde homme, | et pean Annale helistama"
             if title.count > 1, title[0].key == "et" { title.removeFirst() }
             let said = first + last
+            // "Every Thursday at four | send the agenda to Karin | on Monday" has two days, and both would count.
+            if !first.isEmpty, !last.isEmpty, let front = halves(first), let back = halves(last), !front.isCompleted(by: back) { return nil }
             let when = said.isEmpty ? nil : time(said)
+            // "… for two weeks", "… but not on weekends": it would come back all the same.
+            if case .every(let recurrence)? = when, LaterGrammar.hasALimit(LaterWords(Self.text(title)), on: recurrence) { return nil }
             // "Berlin trip for two days" isn't on for one.
             if isEvent, SpokenTime.saysHowLong(title.map(\.key)) { return nil }
-            guard said.isEmpty || when != nil, let name = name(title, hasTime: when != nil) else { return nil }
+            // "At five | or six", "kella viie | paiku": the time goes on, and the name would begin with the rest of it.
+            if !first.isEmpty, let start = title.first?.key,
+               Self.goingOn.contains(start) || start == "läbi" && title.count > 1 && SpokenNumber.single(title[1].key[...]) != nil { return nil }
+            guard said.isEmpty || when != nil, let name = name(title, when: when) else { return nil }
             // "Buy tickets for the concert | on Friday at seven": then it starts, and nobody wants to be reminded only then.
-            if !isEvent, first.isEmpty, when != nil, let last = title.last?.key, LaterGrammar.isAnAppointment(last),
+            if !isEvent, first.isEmpty, when != nil, let last = title.last?.key, LaterGrammar.isAnEvent(last),
                title.contains(where: { ["for", "about"].contains($0.key) }) || last.hasSuffix("le") { return nil }
             return (name, when)
         }
 
         /// The words `SpokenTime` reads as a time at the start or the end of `words`, and the ones it leaves.
         private func cut(_ words: [Word]) -> (rest: [Word], cut: [Word], atStart: Bool)? {
-            let text = Self.text(words)
+            let text = Self.timeText(words)
             guard let match = SpokenTime.find(in: text, now: now, calendar: calendar) else { return nil }
             let kept = match.rest.split(separator: " ").count
             guard kept > 0, kept < words.count else { return nil }
@@ -246,17 +253,40 @@ extension CalendarCommand {
 
         /// `words` when all of them are one time.
         private func time(_ words: [Word]) -> SpokenTime.When? {
-            SpokenTime.whole(Self.text(words), now: now, calendar: calendar)
+            SpokenTime.whole(Self.timeText(words), now: now, calendar: calendar)
         }
 
-        private static func text(_ words: [Word]) -> String { words.map(\.said).joined(separator: " ") }
+        /// Which parts of a time `words` say.
+        private func halves(_ words: [Word]) -> SpokenTime.Said? { SpokenTime.said(Self.timeText(words), now: now, calendar: calendar) }
+
+        /// The words with "at" before a written hour that stands there without it: "call mum 17:30", "17.30 jaama minna". A
+        /// verse and the size of a picture look the same: "read John 3:16".
+        private static func timeText(_ words: [Word]) -> String {
+            let text = text(words)
+            if let first = words.first, SpokenTime.isWrittenHour(first.key) { return "at " + text }
+            // "Call mum | ten to six", and not "chapters ten to twelve"
+            let tail = words.suffix(3).map(\.key), before = words.dropLast(3).last?.key ?? ""
+            if tail.count == 3, tail[1] == "to", ["five", "ten", "twenty"].contains(tail[0]), SpokenNumber.single(tail[2][...]).map({ (1...12).contains($0) }) == true,
+               !numbered.contains(before), !["at", "for", "from", "between"].contains(before) {
+                return Self.text(words.dropLast(3)) + " at " + Self.text(words.suffix(3))
+            }
+            guard words.count > 1, let last = words.last, last.key.wholeMatch(of: /[0-9]{1,2}:[0-5][0-9]/) != nil, !readers.contains(words[0].key),
+                  words[words.count - 2].key.first?.isLetter == true, !["at", "kell", "kella", "kl"].contains(words[words.count - 2].key) else { return text }
+            return Self.text(words.dropLast()) + " at " + last.said
+        }
+        private static let readers: Set<String> = ["read", "study", "learn", "watch", "play", "open", "export", "crop", "loe", "lugeda", "vaata", "vaadata", "ava", "avada", "õppida"]
+
+        private static func text(_ words: some Sequence<Word>) -> String { words.map(\.said).joined(separator: " ") }
 
         /// The title these words make, or nil when they may say more than what to call it: a time that wasn't read, a
         /// condition, a second sentence, or something only the screen explains ("this").
-        private func name(_ words: [Word], hasTime: Bool) -> String? {
+        private func name(_ words: [Word], when: SpokenTime.When?) -> String? {
+            let hasTime = when != nil
+            // "Tomorrow at lunchtime", "homme lõunaks": the day alone would lose that.
+            if case .once(_, timed: false)? = when, words.contains(where: { Self.mealtimes.contains($0.key) }) { return nil }
             guard let last = words.last, words.count <= 40, !Self.openEnds.contains(last.key), !SpokenTime.saysMore(words.map(\.key)) else { return nil }
             // "First thing | tomorrow", "nine | sharp": it says when, too.
-            if Self.nearTimes.contains(last.key) || words.suffix(2).map(\.key) == ["first", "thing"] { return nil }
+            if Self.nearTimes.contains(last.key) || words.suffix(2).map(\.key) == ["first", "thing"] || Self.mayBeAnHour(words) { return nil }
             for (index, word) in words.enumerated() {
                 let before = index > 0 ? words[index - 1].key : "", after = index + 1 < words.count ? words[index + 1].key : ""
                 if Self.unsure.contains(word.key) { return nil }
@@ -286,6 +316,34 @@ extension CalendarCommand {
             return start.uppercased() + said.dropFirst()
         }
 
+        /// Whether a number at an end of the name is most likely an hour: "call mum | five thirty", "call mum | 5 30", "9 | emale
+        /// helistada", "koosolek | 10-11". "Two pizzas", "page 5" and "a table for seven" count or name something.
+        private static func mayBeAnHour(_ words: [Word]) -> Bool {
+            let keys = words.map(\.key)
+            // "Laud neljale" is for four people.
+            func isHour(_ word: String) -> Bool { !word.hasSuffix("le") && (Int(word) ?? SpokenNumber.single(word[...])).map { (0...59).contains($0) } ?? false }
+            // "Call mum | 5 to 6", and not "pages 5 to 10"
+            if keys.count > 3, keys[keys.count - 2] == "to", isHour(keys[keys.count - 3]), isHour(keys[keys.count - 1]), !numbered.contains(keys[keys.count - 4]) { return true }
+            if keys.contains(where: { $0.wholeMatch(of: /[0-9]{1,2}[-–][0-9]{1,2}/) != nil }), !keys.contains(where: numbered.contains) { return true }
+            if keys.count > 1, isHour(keys[0]), isHour(keys[1]) || keys[1].hasSuffix("le") && keys[1].count > 3 { return true }
+            guard keys.count > 1, isHour(keys[keys.count - 1]) else { return false }
+            let before = keys[keys.count - 2]
+            // "Pay 50", "iPhone 17"
+            if Int(keys[keys.count - 1]).map({ $0 > 24 }) == true, !isHour(before) { return false }
+            if words[words.count - 2].said.dropFirst().contains(where: \.isUppercase), words[words.count - 2].said.first?.isLowercase == true { return false }
+            return !numbered.contains(before) && !["for", "of", "with", "than", "and", "to", "ja", "kuni"].contains(before)
+        }
+        /// A number after one of these is its own.
+        private static let numbered: Set<String> = [
+            "page", "pages", "chapter", "chapters", "episode", "episodes", "season", "part", "number", "room", "level", "step", "version", "volume", "gate", "platform", "line", "bus",
+            "tram", "lesson", "unit", "section", "question", "questions", "exercise", "exercises", "problem", "row", "track", "floor", "size", "form", "article", "block", "door", "building",
+            "phase", "sprint", "task", "ticket", "issue", "invoice", "day", "week", "no",
+            "lehekülg", "leheküljed", "lehed", "leht", "peatükk", "peatükid", "peatükki", "osa", "osad", "hooaeg", "hooaega", "tuba", "ruum", "number", "nr", "buss", "bussi", "ülesanne", "ülesanded", "samm",
+            "arve", "korrus", "uks", "maja", "vihik", "tund", "klass", "tase",
+        ]
+        /// After a time in front these are more of it: "at five | or six", "kell viis | läbi viisteist".
+        private static let goingOn: Set<String> = ["and", "or", "ja", "või", "paiku", "ringis", "kandis", "ajal", "ish", "sharp", "täpselt", "järel", "tagant"]
+
         /// Names of days in both languages, in the forms that say when and the ones that don't.
         private static let days: Set<String> = {
             let english = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
@@ -295,18 +353,19 @@ extension CalendarCommand {
         }()
         /// The forms without an ending belong to a name in Estonian ("reede aruanne").
         private static let estonianDayNames: Set<String> = ["esmaspäeva", "teisipäeva", "kolmapäeva", "neljapäeva", "reede", "laupäeva", "pühapäeva"]
-        private static let timeLeads: Set<String> = ["at", "from", "till", "until", "by", "around", "about", "between", "in", "past", "kell", "kella", "umbes", "kuni", "alates"]
+        private static let timeLeads: Set<String> = ["at", "from", "till", "until", "by", "around", "about", "between", "in", "past", "kell", "kella", "kl", "umbes", "kuni", "alates"]
         /// "At half three".
         private static let halves: Set<String> = ["half", "quarter", "pool", "veerand", "kolmveerand"]
         private static let occasions: Set<String> = [
             "weekend", "weekends", "christmas", "xmas", "easter", "midsummer", "thanksgiving", "halloween", "bedtime", "lunchtime", "dinnertime", "dawn",
             "sunrise", "sunset", "dusk", "overnight", "twice", "often", "sometimes",
             "jõuludel", "jõuluks", "jõuludeks", "jõululaupäeval", "jaanipäeval", "jaanipäevaks", "jaaniõhtul", "sünnipäeval", "sünnipäevaks", "lõunaks", "lõunapausil",
-            "vahel", "tihti", "korda", "kuskil",
+            "vahel", "tihti", "korda", "kuskil", "magamaminekuks", "tööpäeva",
         ]
+        private static let mealtimes: Set<String> = ["bedtime", "lunchtime", "dinnertime", "dawn", "sunrise", "sunset", "dusk", "overnight", "lõunaks", "lõunapausil"]
         private static let nearTimes: Set<String> = ["early", "late", "latest", "sharp", "exactly", "promptly", "vara", "varakult", "hilja", "täpselt"]
         private static let partsOfADay: Set<String> = ["lunch", "dinner", "breakfast", "work", "home", "school"]
-        private static let openEnds: Set<String> = ["to", "from", "at", "until", "till", "on", "in", "for", "by", "and", "or", "with", "the", "a", "an", "my",
+        private static let openEnds: Set<String> = ["to", "past", "from", "at", "until", "till", "on", "in", "for", "by", "and", "or", "with", "the", "a", "an", "my",
                                                     "is", "are", "of", "about", "than", "that", "around", "umbes", "oli",
                                                     "ja", "või", "ning", "kuni", "kell", "et", "alates"]
         /// Words that say when, on what condition, or that point at the screen.
@@ -315,7 +374,9 @@ extension CalendarCommand {
             "monthly", "yearly", "when", "whenever", "after", "before", "until", "till", "once", "if", "while", "unless", "then", "later", "soon",
             "minutes", "hours", "hour", "minute", "this", "these", "those", "it", "here", "them",
             "january", "february", "april", "june", "july", "september", "october", "november", "december",
-            "täna", "homme", "ülehomme", "eile", "homseks", "tänaseks", "kell", "kella", "hommikul", "hommikuks", "õhtul", "õhtuks", "lõunal", "öösel",
+            // "When I get home", in one word.
+            "jõudes", "minnes", "tulles", "lahkudes", "ärgates", "lõpetades",
+            "täna", "homme", "ülehomme", "eile", "homseks", "tänaseks", "kell", "kella", "kl", "hommikul", "hommikuks", "õhtul", "õhtuks", "lõunal", "öösel",
             "pärast", "enne", "peale", "kui", "kuni", "siis", "igal", "iga", "hiljem", "minuti", "minutit", "tunni", "tundi", "keskpäeval", "nädalavahetusel",
             "seda", "see", "selle", "need", "neid", "siia", "siin", "invite", "kutsu",
             "jaanuaril", "veebruaril", "märtsil", "aprillil", "juunil", "juulil", "augustil", "septembril", "oktoobril", "novembril", "detsembril",

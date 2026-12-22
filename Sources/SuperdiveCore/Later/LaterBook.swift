@@ -277,6 +277,18 @@ public struct LaterBook: Codable, Sendable, Equatable {
         }
     }
 
+    /// `schedule`, a one-time one that was about to start, comes up again at `date`. Dealt with already, it is gone from the
+    /// book, and comes back.
+    public mutating func putOff(_ schedule: Schedule, until date: Date, now: Date) {
+        var later = Schedule(id: schedule.id, request: schedule.request, context: schedule.context, when: .moment(date), estonian: schedule.estonian, createdAt: now)
+        if let index = schedules.firstIndex(where: { $0.id == schedule.id }) {
+            later.isOn = schedules[index].isOn
+            schedules[index] = later
+        } else {
+            schedules.append(later)
+        }
+    }
+
     /// The clock was set back: what counts from a time that is ahead now counts from now (`Schedule.countFromNow`). True
     /// when something changed.
     public mutating func countFromNow(ifAheadOf now: Date, calendar: Calendar) -> Bool {
@@ -340,10 +352,24 @@ public actor LaterStore {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .secondsSince1970
         if let book = try? decoder.decode(LaterBook.self, from: data) { return (book, false) }
-        let aside = fileURL.deletingLastPathComponent().appendingPathComponent("later-unreadable.json")
-        try? FileManager.default.removeItem(at: aside)
-        try? FileManager.default.moveItem(at: fileURL, to: aside)
+        if let unreadable {
+            try? FileManager.default.removeItem(at: unreadable)
+            try? FileManager.default.moveItem(at: fileURL, to: unreadable)
+        }
         return (LaterBook(), true)
+    }
+
+    /// The file `load` couldn't read. It holds the user's words too.
+    private var unreadable: URL? { fileURL?.deletingLastPathComponent().appendingPathComponent("later-unreadable.json") }
+
+    /// Whether one is kept.
+    public func keepsUnreadable() -> Bool { unreadable.map { FileManager.default.fileExists(atPath: $0.path) } ?? false }
+
+    /// The user wants what is kept about them forgotten. False when it is still there.
+    @discardableResult
+    public func forgetUnreadable() -> Bool {
+        if let unreadable { try? FileManager.default.removeItem(at: unreadable) }
+        return !keepsUnreadable()
     }
 
     /// Saves `book` unless a newer `revision` was saved already. False when it couldn't be written.
