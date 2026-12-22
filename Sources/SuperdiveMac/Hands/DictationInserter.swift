@@ -13,10 +13,12 @@ public struct DictatingField: DictationTyping {
         var paste: @Sendable (_ text: String, _ keep: Bool) async -> Bool
         /// Presses Delete, which takes the selection away.
         var delete: @Sendable () async -> Void
+        /// Puts text on the clipboard for the user.
+        var copy: @Sendable (_ text: String) async -> Void
 
         static let real = Keys(paste: { text, keep in
             await DictationInserter.paste(text, on: .general, keep: keep, press: DictationInserter.postCommandV)
-        }, delete: { DictationInserter.postDelete() })
+        }, delete: { DictationInserter.postDelete() }, copy: { await DictationInserter.copy($0) })
     }
 
     private let accessibility: any Accessibility
@@ -36,22 +38,29 @@ public struct DictatingField: DictationTyping {
         return await accessibility.dictationTarget()?.isSecure == true
     }
 
+    public func spot() async -> DictationSpot? { await accessibility.dictationSpot() }
+
+    public func keep(_ text: String) async { await keys.copy(text) }
+
     public func type(_ text: String, continues: Bool) async -> DictationInsertion {
         await DictationInserter.insert(text, accessibility: accessibility, continues: continues) { await keys.paste($0, true) }
     }
 
     public func breakLine(_ text: String) async -> DictationInsertion {
-        if await isTerminal() { return .noLineBreaks }
         let target = await accessibility.dictationTarget()
+        if await isTerminal(target) { return .noLineBreaks }
         guard target?.isSecure != true, !accessibility.isSecureInputActive() else { return .blockedSecureInput }
-        let appName = (await accessibility.frontmostApp())?.name
+        let app = await accessibility.frontmostApp()
+        let appName = app?.isHiddenApp == true ? nil : app?.name
         // Pasted, not a Return key: that sends the message in a chat.
         guard await keys.paste(text, false) else { return .notTaken(text: "") }
         return .inserted(DictatedPiece(text: text, place: target?.place), appName: appName)
     }
 
     public func standing(of piece: DictatedPiece) async -> DictationStanding {
-        await accessibility.dictatedStanding(of: piece)
+        // Before a model is asked for text that couldn't go in.
+        if await isTerminal(accessibility.dictationTarget()) { return .unreadable }
+        return await accessibility.dictatedStanding(of: piece)
     }
 
     public func replace(_ piece: DictatedPiece, with text: String) async -> DictationReplacement {
@@ -59,7 +68,9 @@ public struct DictatingField: DictationTyping {
     }
 
     func replace(_ piece: DictatedPiece, with text: String, settle: Duration) async -> DictationReplacement {
-        if text.contains(where: \.isNewline), await isTerminal() { return .refused(.unreadable) }
+        // A terminal shows what the shell holds, and lets it be selected, but Delete and Paste act on the shell's own line:
+        // one letter would go, or the new text come after the old.
+        if await isTerminal(accessibility.dictationTarget()) { return .refused(.unreadable) }
         let selected = await accessibility.selectDictated(piece)
         guard selected == .stands else { return .refused(selected) }
         // Asked last, right before the key, as for typing.
@@ -95,8 +106,10 @@ public struct DictatingField: DictationTyping {
         "org.alacritty", "com.github.wez.wezterm", "co.zeit.hyper", "org.tabby",
     ]
 
-    /// A pasted line break can run the line there, as Return does.
-    private func isTerminal() async -> Bool {
+    /// Where a pasted line break can run the line, as Return does, and text can't be changed by selecting it. `target` knows
+    /// it of a hidden app too, which the others don't name.
+    private func isTerminal(_ target: DictationTarget?) async -> Bool {
+        if target?.isTerminal == true { return true }
         let app = await accessibility.frontmostApp()
         if let bundleID = app?.bundleID, Self.terminals.contains(bundleID) { return true }
         return SafetyRules.isEditorTerminal(await accessibility.focusedElement(), owner: app?.bundleID)

@@ -44,7 +44,8 @@ final class AgentTasks: AgentHost {
         if session.hasTask, !session.agentTaskRunning { return "The user's own task is running." }
         if isComposing() { return "The user is typing to Superdive." }
         // An open mic that only listens doesn't count: it is on for hours, and what the user says to it goes first anyway.
-        if session.isDictating || session.checkingSentences || (session.micLive && !session.micStaysOpen) {
+        if session.isDictating || session.isFinishingDictation || session.checkingSentences
+            || (session.micLive && !session.micStaysOpen) {
             return "The user is talking to Superdive."
         }
         return nil

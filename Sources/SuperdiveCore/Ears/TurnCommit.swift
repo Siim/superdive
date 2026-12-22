@@ -1,5 +1,21 @@
 import Foundation
 
+/// What the microphone is open for: when a stretch of speech ends, and whose words count.
+public enum ListenPurpose: Sendable, Equatable {
+    /// The open mic: it hears the room, and commits as soon as a sentence looks finished (`TurnCommitTracker`), which makes
+    /// it fast. A sentence cut at a pause to think is carried on by the next one.
+    case openMic
+    /// Push to talk: one request. Its first commit ends it, so nothing is committed early: Scribe's own end of turn or its
+    /// silence does it, or the user.
+    case request
+    /// Dictate: text, sentence by sentence.
+    case dictation
+
+    public var commitsEarly: Bool { self != .request }
+    /// The user pressed a key to say it.
+    public var isAsked: Bool { self != .openMic }
+}
+
 /// When the open mic commits a segment itself instead of waiting for Scribe's server VAD silence: adaptive tiered
 /// deadlines driven by Scribe v3 Live's `turn_probability`, complete-command recognition, and the local voice-activity
 /// gate's silence duration (always safely above `SpeechGate.stopDebounce = 250 ms`).

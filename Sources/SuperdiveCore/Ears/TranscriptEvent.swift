@@ -10,6 +10,9 @@ public enum TranscriptEvent: Sendable, Equatable {
     case turn(Double)
     /// The final text of one segment. This is what a Request is made of.
     case committed(String)
+    /// A finished segment the user pressed a key to say (`ListenPurpose.isAsked`), left out because the computer had just
+    /// said the same and the microphone hears its speakers. From `Ears`, never from Scribe.
+    case echo(String)
     /// The same segment again with word timings. Only sent with `includeTimestamps`; `.committed` came first.
     case committedWords(String, [ScribeWord])
     /// Something the session survives, e.g. rejected keyterms.
@@ -53,6 +56,10 @@ public enum ScribeErrorKind: String, Sendable, Equatable, CaseIterable {
     case transcriber = "transcriber_error"
     /// The socket failed or could not open. Not a Scribe message type.
     case connection
+
+    /// Scribe's answer to a commit with no speech since the last one, or with less than the 0.3 s of sound a commit takes
+    /// (it closes the socket then): there are no more words. Some are missing only if they were showing.
+    public var isNothingToCommit: Bool { self == .insufficientAudioActivity || self == .commitThrottled }
 
     /// Worth one fresh connection: the same request may well work again.
     public var isTransient: Bool {

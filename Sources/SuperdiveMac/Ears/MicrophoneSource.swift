@@ -13,7 +13,7 @@ import Synchronization
 /// - A device change (a headset connecting, a new default input) rebuilds a fresh engine after the burst of changes
 ///   settles, trying three more times while the new device still reports no format. The capture's streams carry on
 ///   across the rebuild, so listening doesn't end.
-public actor MicrophoneSource: SoundAnalyzingAudioSource, SelfSpeakingAwareAudioSource {
+public actor MicrophoneSource: SoundAnalyzingAudioSource, SelfSpeakingAwareAudioSource, SpeakerAwareAudioSource {
     private let gate: SpeechGateConfig?
     private let echoCancellation: Bool
     private let soundClassifier = SoundAnalysisClassifier()
@@ -30,6 +30,8 @@ public actor MicrophoneSource: SoundAnalyzingAudioSource, SelfSpeakingAwareAudio
     private var routeWatch: Task<Void, Never>?
     /// When the route check last found the speakers playing another app's sound with nothing cancelling it on the mic.
     private let unprotectedAt = Mutex<ContinuousClock.Instant?>(nil)
+    /// When the route check last found sound going to speakers in the room, or couldn't tell where it goes.
+    private let inRoomAt = Mutex<ContinuousClock.Instant?>(nil)
     /// Bumped by every start and stop. A start that finds it moved on after the permission prompt was stopped (or
     /// replaced) meanwhile, and leaves the microphone closed.
     private var token = 0
@@ -49,6 +51,10 @@ public actor MicrophoneSource: SoundAnalyzingAudioSource, SelfSpeakingAwareAudio
     /// mic heard then may be them. Found as the engine starts, and by the route check once a second.
     public nonisolated func speakersUnprotected(within window: Duration) -> Bool {
         unprotectedAt.withLock { $0.map { .now - $0 < window } ?? false }
+    }
+
+    public nonisolated func outputInRoom(within window: Duration) -> Bool {
+        inRoomAt.withLock { $0.map { .now - $0 < window } ?? false }
     }
 
     /// Whether only speech is sent (the open mic's gate), not everything the mic hears.
@@ -235,6 +241,7 @@ public actor MicrophoneSource: SoundAnalyzingAudioSource, SelfSpeakingAwareAudio
     /// Superdive's own reply is protected by `SpeechGate.setSelfSpeaking` and `VoiceBargeInPolicy.isSelfEcho`, and
     /// never enables hardware voice processing or blocks the open mic (`VoiceProcessingPolicy.speakersUnprotected`).
     private func noteUnprotected(route: OutputRoute, otherPlaying: Bool) {
+        if route.isOpenAir || route == .unknown { inRoomAt.withLock { $0 = .now } }
         if VoiceProcessingPolicy.speakersUnprotected(route: route, otherAppPlaying: otherPlaying,
                                                      voiceProcessing: voiceProcessing) {
             unprotectedAt.withLock { $0 = .now }

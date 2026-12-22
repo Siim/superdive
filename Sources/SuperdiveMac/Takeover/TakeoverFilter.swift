@@ -80,11 +80,9 @@ public struct TakeoverFilter: Sendable {
         }
     }
 
-    /// A global shortcut chord (such as the Type shortcut `⌥⇧Space`) that opens Superdive's HUD without counting as
-    /// a takeover when `KeepFocusMode.automatic` is active.
+    /// One of Superdive's own global shortcuts (such as Type, `⌥⇧Space`).
     public struct ShortcutMatch: Sendable, Equatable {
         public static let modifierMask: CGEventFlags = [.maskCommand, .maskShift, .maskAlternate, .maskControl]
-        public static let nonShiftMask: CGEventFlags = [.maskCommand, .maskAlternate, .maskControl]
 
         public var keyCode: Int64
         public var modifiers: CGEventFlags
@@ -99,13 +97,12 @@ public struct TakeoverFilter: Sendable {
             keyCode == self.keyCode && (flags.rawValue & Self.modifierMask.rawValue) == modifiers.rawValue
         }
 
-        /// True while holding a non-Shift modifier prefix of this shortcut (e.g. `⌥` or `⌥⇧` on the way to `⌥⇧Space`).
-        /// Bare Shift, empty flags, or unrelated modifiers such as `⌘` never match and still trigger takeover.
+        /// True while some of this shortcut's modifiers are held and no other, in whatever order they went down (`⌥`, `⇧` or
+        /// `⌥⇧` on the way to `⌥⇧Space`). No modifier, or one of another shortcut such as `⌘`, never matches.
         @inline(__always)
         public func matchesModifierPrefix(_ flags: CGEventFlags) -> Bool {
             let activeRaw = flags.rawValue & Self.modifierMask.rawValue
-            guard (activeRaw & Self.nonShiftMask.rawValue) != 0 else { return false }
-            return (activeRaw & modifiers.rawValue) == activeRaw
+            return activeRaw != 0 && (activeRaw & modifiers.rawValue) == activeRaw
         }
     }
 
@@ -160,21 +157,22 @@ public struct TakeoverFilter: Sendable {
     /// and a modifier key alone is nothing, but a click or scroll outside the HUD, or any key but Escape, is
     /// `.leftReview`. Escape twice still stops. Takes precedence over `passive`.
     public var reviewing = false
-    /// The card of the review that waits (`reviewing`) counts down. The user moving the mouse beyond the jitter, or
-    /// clicking or scrolling on the HUD, is `.stoppedCountdown`, once: this turns itself off with it.
+    /// The card of the review that waits (`reviewing`) counts down. The user moving the mouse beyond the jitter,
+    /// clicking or scrolling on the HUD, or pressing Type or Dictate is `.stoppedCountdown`, once: this turns itself off
+    /// with it.
     public var countingDown = false
     /// The HUD text field holds keyboard focus during a running task (`KeepFocusMode.automatic`): typing and modifier
     /// keys in the HUD are ignored instead of triggering takeover, while Escape twice still stops and mouse input
     /// outside the HUD still triggers takeover. Ignored while `reviewing`.
     public var hudFocused = false
-    /// The Talk shortcut while a review card can be answered by voice: pressed while `reviewing`, it is the way to the
-    /// answer, not away from the card.
+    /// The Talk shortcut while a review card can be answered by voice. Pressed while the card counts down, it leaves the
+    /// countdown to the talking, which holds it; any other of `ignoredShortcuts` stops it (`.stoppedCountdown`).
     public var answerShortcut: ShortcutMatch?
     /// Whether a small or brief move is only held for (`.hold`). Off, every move beyond the jitter is a takeover: with
     /// nothing to hold back, or paused already, when it is the user's input as any other.
     public var holdsNudges = true
-    /// Global shortcuts (such as Type and Push-to-Talk) whose non-Shift modifier prefix and triggering keyDown are
-    /// ignored instead of triggering takeover. Ignored while `reviewing`.
+    /// Superdive's own global shortcuts (Talk, Type, Dictate). Pressing one is never the user taking over nor leaving a
+    /// review: not its modifiers on the way, not the key, and not the key's repeats while it is held.
     public var ignoredShortcuts: [ShortcutMatch] = []
     /// Convenience single-shortcut view over `ignoredShortcuts` (gets the first shortcut; setting replaces the list).
     public var ignoredShortcut: ShortcutMatch? {
@@ -212,6 +210,9 @@ public struct TakeoverFilter: Sendable {
     /// Superdive's latest move, and the one before it when that was just before (one glide).
     private var lastSyntheticPointer: (point: CGPoint, at: ContinuousClock.Instant, from: CGPoint?)?
     private var firstEscapeAt: Double?
+    /// The key of `ignoredShortcuts` that went down last, until another key does: its repeats may come without the
+    /// modifiers, which are often let go first, and once the card or state it was pressed in is gone.
+    private var shortcutKey: Int64?
     /// The last move of the current trip back from the HUD, and whether that trip is over.
     private var lastTripMove: Double?
     private var tripOver = false
@@ -349,8 +350,7 @@ public struct TakeoverFilter: Sendable {
 
     @inline(__always)
     private func matchesIgnoredShortcutPrefix(activeRaw: UInt64) -> Bool {
-        guard !ignoredShortcuts.isEmpty else { return false }
-        guard (activeRaw & ShortcutMatch.nonShiftMask.rawValue) != 0 else { return false }
+        guard activeRaw != 0 else { return false }
         for shortcut in ignoredShortcuts {
             if (activeRaw & shortcut.modifiers.rawValue) == activeRaw {
                 return true
@@ -359,17 +359,25 @@ public struct TakeoverFilter: Sendable {
         return false
     }
 
+    /// Whether a key that went down is one of Superdive's own shortcuts, or still the last one repeating.
+    private mutating func isOwnShortcut(keyCode: Int64, isRepeat: Bool, flags: CGEventFlags) -> Bool {
+        if isRepeat, keyCode == shortcutKey { return true }
+        let matches = matchesIgnoredShortcutKey(keyCode: keyCode, flags: flags)
+        shortcutKey = matches ? keyCode : nil
+        return matches
+    }
+
     private mutating func handleKeyDown(keyCode: Int64, isRepeat: Bool, input: Input) -> Decision {
-        if reviewing, !escapeOnly, answerShortcut?.matchesKey(keyCode: keyCode, flags: input.flags) == true {
+        if isOwnShortcut(keyCode: keyCode, isRepeat: isRepeat, flags: input.flags) {
             firstEscapeAt = nil
+            // Reaching for Type or Dictate, the user is about to do something else than let the card go ahead by itself.
+            if answerShortcut?.matchesKey(keyCode: keyCode, flags: input.flags) != true, stopsCountdown() { return .stoppedCountdown }
             return .ignore
         }
         if case .background(let targetPID, _) = scope {
             let onTarget = targetPID > 0 && input.frontPID == targetPID
             guard keyCode == Self.escapeKeyCode else {
-                if !escapeOnly, !reviewing,
-                   hudFocused || input.hudFocused
-                       || matchesIgnoredShortcutKey(keyCode: keyCode, flags: input.flags) {
+                if !escapeOnly, !reviewing, hudFocused || input.hudFocused {
                     firstEscapeAt = nil
                     return .ignore
                 }
@@ -388,8 +396,7 @@ public struct TakeoverFilter: Sendable {
             return handleEscape(at: input.time, isRepeat: isRepeat)
         }
         guard keyCode == Self.escapeKeyCode else {
-            if !escapeOnly, !reviewing,
-               hudFocused || matchesIgnoredShortcutKey(keyCode: keyCode, flags: input.flags) {
+            if !escapeOnly, !reviewing, hudFocused {
                 firstEscapeAt = nil
                 return .ignore
             }
@@ -590,7 +597,7 @@ public struct TakeoverFilter: Sendable {
         return takeover(at: input.time, by: cause)
     }
 
-    /// Whether the user's hand on the mouse stops a countdown now: one shows, and nobody has stopped it yet.
+    /// Whether the user stops a countdown now, with the mouse or a shortcut: one shows, and nobody has stopped it yet.
     private mutating func stopsCountdown() -> Bool {
         guard countingDown, reviewing, !escapeOnly else { return false }
         countingDown = false

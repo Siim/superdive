@@ -601,8 +601,13 @@ public enum SafetyRules {
     /// Whether `focus` is an editor's built-in terminal (its input is labelled "Terminal 1, zsh" and the like): keys and
     /// typing there run commands, as in a terminal app.
     public static func isEditorTerminal(_ focus: UIElement?, owner fallbackOwner: String? = nil) -> Bool {
-        guard let focus, let owner = focus.ownerBundleID ?? fallbackOwner, editors.contains(owner),
-              let label = focus.label else { return false }
+        guard let focus else { return false }
+        return isEditorTerminal(label: focus.label, owner: focus.ownerBundleID ?? fallbackOwner)
+    }
+
+    /// `label` is read only in an editor.
+    public static func isEditorTerminal(label: @autoclosure () -> String?, owner: String?) -> Bool {
+        guard let owner, editors.contains(owner), let label = label() else { return false }
         return asciiContainsIgnoreCase(label, "terminal")
     }
 

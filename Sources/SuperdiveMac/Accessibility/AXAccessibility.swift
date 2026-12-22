@@ -161,19 +161,52 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
     /// `focusedElement` leaves password fields out, so it can't tell one from no focus at all: this can.
     ///
     /// The one read in a hidden app: the user dictates into it themselves, and what this says (a password field or not,
-    /// the character before the caret) only decides here, on this Mac, how their words are put in.
+    /// the character before the caret, a terminal or not) only decides here, on this Mac, how their words are put in.
     public func dictationTarget() async -> DictationTarget? {
         await onQueue {
-            guard let focused = self.focusedAXElement(forDictation: true), !AX.isOwnProcess(focused) else { return nil }
+            guard let focused = self.focusedAXElement(forDictation: true), !AX.isOwnProcess(focused) else {
+                // Some terminals tell Accessibility nothing of what is in them.
+                guard Self.isTerminal(owner: self.keyboardPID().flatMap { self.ownerBundleID(pid: $0) }, label: nil) else { return nil }
+                return DictationTarget(isSecure: false, caret: .unknown, isTerminal: true)
+            }
             guard Self.isSecure(focused) != true else { return DictationTarget(isSecure: true, caret: .unknown) }
+            let isTerminal = Self.isTerminal(owner: self.ownerBundleID(of: focused),
+                                             label: self.label(focused, info: AXNodeInfo(focused)))
             guard let text = AX.string(AX.attribute(focused, AX.value)),
                   let selection = AX.range(AX.attribute(focused, AX.selectedTextRange)) else {
-                return DictationTarget(isSecure: false, caret: .unknown)
+                return DictationTarget(isSecure: false, caret: .unknown, isTerminal: isTerminal)
             }
             return DictationTarget(isSecure: false, caret: DictationTarget.caret(in: text, at: selection.location),
-                                   place: Self.place(in: focused, at: selection.location))
+                                   place: Self.place(in: focused, at: selection.location), isTerminal: isTerminal)
         }
     }
+
+    static func isTerminal(owner: String?, label: @autoclosure () -> String?) -> Bool {
+        owner.map(DictatingField.terminals.contains) == true || SafetyRules.isEditorTerminal(label: label(), owner: owner)
+    }
+
+    /// In a hidden app too, as `dictationTarget`: it says only which app and field, not what is in them.
+    public func dictationSpot() async -> DictationSpot? {
+        await onQueue {
+            let secureInput = IsSecureEventInputEnabled()
+            guard let pid = self.keyboardPID() else { return nil }
+            // The field may be another process's than the keyboard's app: Safari's pages have their own.
+            guard pid != AX.ownPID, let focused = self.focusedAXElement(forDictation: true) else {
+                return DictationSpot(pid: pid, isSecure: secureInput)
+            }
+            let selection = AX.range(AX.attribute(focused, AX.selectedTextRange))
+            return DictationSpot(pid: pid, field: CFHash(focused), caret: selection?.location, selects: (selection?.length ?? 0) > 0,
+                                 isSecure: secureInput || Self.isSecure(focused) == true)
+        }
+    }
+
+    /// On `queue`: the process keys go to, Superdive itself while its text field has the keyboard.
+    private func keyboardPID() -> pid_t? {
+        AX.element(AX.attribute(systemWide, AX.cfFocusedApplication)).flatMap { AX.pid($0) }
+            ?? frontPID
+    }
+
+    private var frontPID: pid_t? { NSWorkspace.shared.frontmostApplication?.processIdentifier }
 
     // MARK: Dictated text
 
@@ -580,8 +613,7 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
         // When Superdive's non-activating HUD panel holds key focus (`KeepFocusMode.automatic`),
         // `AXFocusedApplication` is Superdive while `NSWorkspace.shared.frontmostApplication` remains the
         // target app. Fall through to the frontmost app (still returning nil if Superdive itself is frontmost).
-        guard let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier,
-              pid != AX.ownPID else { return nil }
+        guard let pid = frontPID, pid != AX.ownPID else { return nil }
         if isCircuitOpen(for: pid) || (!forDictation && hidden.hides(pid: pid)) { return nil }
         prepare(pid)
         return appElement(pid)

@@ -8,6 +8,7 @@ import enum SuperdiveCore.RequestOrigin
 import struct SuperdiveCore.ScribeConfig
 import enum SuperdiveCore.SpokenControl
 import enum SuperdiveCore.T3CodeVoiceCommand
+import enum SuperdiveCore.Venue
 import enum SuperdiveCore.VoiceMode
 import enum SuperdiveCore.VoiceReplyCommand
 import enum SuperdiveCore.WakePhrase
@@ -338,6 +339,22 @@ enum VoiceRouting {
         return ScribeConfig.openMic(model: model, languageCode: primary, secondaryLanguages: secondary)
     }
 
+    /// The microphone's `ScribeConfig`: the open mic's (`staysOpen`), or push to talk's, which leaves room for a pause to
+    /// think.
+    static func micConfig(staysOpen: Bool, model: String, primarySetting: String, secondarySetting: String,
+                          preferred: [String] = Locale.preferredLanguages) -> ScribeConfig {
+        var config = openMicConfig(model: model, primarySetting: primarySetting, secondarySetting: secondarySetting,
+                                   preferred: preferred)
+        if !staysOpen { config.vadSilenceThresholdSecs = ScribeConfig.pushToTalkSilence }
+        return config
+    }
+
+    /// Whether dictated words go into the app a task works in, `front` being the one with the keyboard: a task in front is
+    /// where the user is, one behind their windows only when they have gone to its app.
+    static func dictationGoesIntoTask(at venue: Venue, front: Int32?) -> Bool {
+        venue.target.map { $0.app.pid == front } ?? true
+    }
+
     static let autoLanguage = "auto"
 
     /// Languages offered in Settings, besides following the system and detecting.
@@ -443,6 +460,14 @@ extension VoiceRouting {
     static let ignoredSentenceWindow: Duration = .seconds(12)
     /// Said when dictated words reached no text field.
     static let dictationCopiedNotice = "No text field took that. It's copied: press ⌘V to paste."
+    /// Said when the user had left the place they dictated into before the words were ready.
+    static let dictationMovedNotice = "You went elsewhere before that was typed. It's copied: press ⌘V to paste."
+    /// Said when a dictated sentence repeats what the computer just said, on speakers the microphone hears.
+    static let dictationEchoNotice = "That sounded like the computer, so it wasn't typed. It's copied: press ⌘V to paste."
+    /// The same for a request in push to talk.
+    static let echoNotice = "That sounded like the computer's own sound, so nothing was done. Say it another way, or use headphones."
+    /// Said when the connection went, or ended, in the middle of what was dictated.
+    static let dictationCutNotice = "Not all of that was heard. What was is copied: press ⌘V to paste."
     /// Said when the open mic dropped a sentence because the speakers may have said it.
     static let speakersNotice =
         "The speakers are playing, so that may not have been you. Say it again with “Superdive” first, or use headphones."

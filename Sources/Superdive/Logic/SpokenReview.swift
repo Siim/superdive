@@ -345,7 +345,7 @@ struct SentenceClock: Equatable, Sendable {
     private var lastStop: ContinuousClock.Instant?
     private var speaking = false
     /// When the last sentence's voice ended.
-    private var previousEnd: ContinuousClock.Instant?
+    private(set) var previousEnd: ContinuousClock.Instant?
 
     mutating func heard(_ event: VoiceActivity, wordsShowing: Bool) {
         switch event {

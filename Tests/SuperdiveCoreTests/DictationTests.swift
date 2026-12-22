@@ -16,6 +16,10 @@ private final class FakeTextField: DictationTyping {
         var terminal = false
         var typed: [String] = []
         var looks = 0
+        var pid: Int32 = 7
+        /// What the user has selected after the caret.
+        var selected = 0
+        var kept: [String] = []
     }
 
     let state = Mutex(State())
@@ -31,12 +35,23 @@ private final class FakeTextField: DictationTyping {
 
     func isSecure() async -> Bool { state.withLock { $0.secure } }
 
+    func spot() async -> DictationSpot? { here }
+    var here: DictationSpot {
+        state.withLock { state in
+            DictationSpot(pid: state.pid, field: state.unreadable ? nil : state.field, caret: state.unreadable ? nil : state.caret,
+                          selects: state.selected > 0, isSecure: state.secure)
+        }
+    }
+
+    func keep(_ text: String) async { state.withLock { $0.kept.append(text) } }
+
     func type(_ text: String, continues: Bool) async -> DictationInsertion {
         state.withLock { state in
             guard !state.secure else { return .blockedSecureInput }
             guard state.takes else { return .notTaken(text: text) }
             let piece = (continues ? " " : "") + text
-            let place = Self.put(piece, over: NSRange(location: state.caret, length: 0), in: &state)
+            let place = Self.put(piece, over: NSRange(location: state.caret, length: state.selected), in: &state)
+            state.selected = 0
             state.typed.append(piece)
             return .inserted(DictatedPiece(text: piece, place: place), appName: "Notes")
         }
@@ -364,6 +379,135 @@ private final class FakeRewriter: DictationRewriting {
         #expect(await dictation.take(.rewrite(.shorter), options: asSpoken) == .refused(.secure))
         #expect(field.text == "Hello.")
         #expect(model.requests.isEmpty)
+    }
+}
+
+/// Text goes only where it was said, however long it takes to get there.
+@Suite struct DictationWhereTests {
+    private let english = Dictation.Options(typeIn: "en")
+    private let asSpoken = Dictation.Options()
+
+    /// The user says "Tere." and does `next` while the model translates it.
+    private func translating(into field: FakeTextField = FakeTextField(), _ next: @escaping @Sendable (FakeTextField) -> Void)
+        async -> (result: DictationResult, field: FakeTextField) {
+        let model = FakeRewriter { _ in next(field); return "Hello." }
+        let dictation = Dictation(field: field, limits: .init(typeIn: .seconds(30))) { model }
+        await dictation.begin()
+        return (await dictation.take(.words("Tere."), options: english, said: field.here), field)
+    }
+
+    @Test func aTranslationIsNotTypedWhereTheUserWentMeanwhile() async {
+        let moves: [(String, @Sendable (inout FakeTextField.State) -> Void)] = [
+            ("another app", { $0.pid = 8; $0.field = 2; $0.text = "Theirs"; $0.caret = 6 }),
+            ("another field", { $0.field = 2; $0.text = "Theirs"; $0.caret = 6 }),
+            ("another place in the same text", { $0.caret = 2 }),
+            ("a selection", { $0.caret = 0; $0.selected = 4 }),
+            ("a selection from the caret on", { $0.selected = 2 }),
+        ]
+        for (where_, move) in moves {
+            let field = FakeTextField()
+            field.change { $0.text = "Mine and more"; $0.caret = 5 }
+            let (result, _) = await translating(into: field) { $0.change(move) }
+            #expect(result == .elsewhere(text: "Hello."), "\(where_)")
+            #expect(field.typed.isEmpty, "\(where_)")
+        }
+        // Still there: it goes in, over what was selected as it was said.
+        let field = FakeTextField()
+        field.change { $0.text = "Mine old"; $0.caret = 5; $0.selected = 3 }
+        #expect(await translating(into: field) { _ in }.result == .typed(appName: "Notes", asSpoken: nil))
+        #expect(field.text == "Mine Hello.")
+    }
+
+    @Test func theSameHoldsForWordsThatNeedNoModel() async {
+        let (field, model) = (FakeTextField(), FakeRewriter { _ in "" })
+        let dictation = Dictation(field: field) { model }
+        await dictation.begin()
+        let said = field.here
+        field.change { $0.pid = 8 }
+        #expect(await dictation.take(.words("Hello."), options: asSpoken, said: said) == .elsewhere(text: "Hello."))
+        let line = await dictation.take(.lineBreak(paragraph: false), options: asSpoken, said: said)
+        #expect(line == .elsewhere(text: ""))
+        #expect(line.notice?.contains("no new line") == true)
+        #expect(field.text.isEmpty)
+        // A moment later, the caret is only the user's next keys; an app that says little is taken as it comes.
+        field.change { $0.pid = 7 }
+        field.userTypes("ok")
+        #expect(await dictation.take(.words("Hello."), options: asSpoken, said: said) == .typed(appName: "Notes", asSpoken: nil))
+        #expect(await dictation.take(.words("Bye."), options: asSpoken, said: DictationSpot(pid: 7)) == .typed(appName: "Notes", asSpoken: nil))
+    }
+
+    /// Said while the one before it was still being translated or changed: that one has moved the caret since.
+    @Test func whatIsTypedHereMeanwhileIsNoMoveOfTheUsers() async {
+        let field = FakeTextField()
+        let model = FakeRewriter { request in request.text.count > 20 ? "Short." : "Translated." }
+        let dictation = Dictation(field: field, limits: .init(typeIn: .seconds(30), edit: .seconds(30))) { model }
+        await dictation.begin()
+        let said = field.here
+        _ = await dictation.take(.words("Üks."), options: english, said: said)
+        #expect(await dictation.take(.words("Kaks."), options: english, said: said) == .typed(appName: "Notes", asSpoken: nil))
+        #expect(field.text == "Translated. Translated.")
+        let before = field.here
+        #expect(await dictation.take(.rewrite(.shorter), options: asSpoken, said: before) == .rewrote(undoable: true))
+        // It waited behind the change for ten seconds.
+        #expect(await dictation.take(.words("And more."), heardAt: .now - .seconds(10), options: asSpoken, said: before)
+                == .typed(appName: "Notes", asSpoken: nil))
+        #expect(field.text == "Short. And more.")
+        // The user clicked back to the start in that time: not there.
+        field.change { $0.caret = 0 }
+        #expect(await dictation.take(.words("Last."), heardAt: .now - .seconds(10), options: asSpoken, said: before)
+                == .elsewhere(text: "Last."))
+    }
+
+    /// The user went to another text and dictates on there: no space before the first word.
+    @Test func theFirstWordsInAnotherFieldFollowNothing() async {
+        let field = FakeTextField()
+        let dictation = Dictation(field: field) { nil }
+        await dictation.begin()
+        for words in ["One.", "Two."] { _ = await dictation.take(.words(words), options: asSpoken, said: field.here) }
+        field.change { $0.pid = 8; $0.field = 2; $0.text = ""; $0.caret = 0 }
+        for words in ["Three.", "Four."] { _ = await dictation.take(.words(words), options: asSpoken, said: field.here) }
+        #expect(field.typed == ["One.", " Two.", "Three.", " Four."])
+    }
+
+    @Test func aPasswordSaidGoesNowhereElse() async {
+        let (field, model) = (FakeTextField(), FakeRewriter { _ in "secret" })
+        let dictation = Dictation(field: field) { model }
+        await dictation.begin()
+        field.change { $0.secure = true }
+        let said = field.here
+        field.change { $0.secure = false; $0.field = 2 }
+        for options in [english, asSpoken] {
+            #expect(await dictation.take(.words("salajane"), options: options, said: said) == .secure)
+        }
+        #expect(field.text.isEmpty && model.requests.isEmpty)
+    }
+
+    @Test func aSentenceBelongsWhereItsVoiceEnded() {
+        let start = ContinuousClock.now
+        func at(_ seconds: Double) -> ContinuousClock.Instant { start + .seconds(seconds) }
+        let notes = DictationSpot(pid: 1, field: 1), slack = DictationSpot(pid: 2, field: 1)
+        var places = DictationWhereabouts()
+        places.saw(notes, askedAt: at(0), seenAt: at(0.01))
+        places.saw(notes, askedAt: at(1), seenAt: at(1.01))
+        // The voice ended at 1.5; the last partial came once the user had switched to Slack.
+        places.saw(slack, askedAt: at(1.8), seenAt: at(1.81))
+        let first = places.sentence(heardAt: at(2), voiceEnded: at(1.5))
+        #expect(places.spot(of: first) == notes)
+        // The next one, said in Slack, too short for a look before its end.
+        places.saw(slack, askedAt: at(5), seenAt: at(5.01))
+        let second = places.sentence(heardAt: at(5.5), voiceEnded: at(4.9))
+        // Looks after it say nothing about it.
+        places.saw(notes, askedAt: at(6), seenAt: at(6.01))
+        #expect(places.spot(of: second) == slack)
+        #expect(places.spot(of: first) == notes)
+        // Without a voice to go by, the last look; without one of its own, where the user was before.
+        var plain = DictationWhereabouts()
+        plain.saw(notes, askedAt: at(0), seenAt: at(0))
+        let one = plain.sentence(heardAt: at(1), voiceEnded: nil), two = plain.sentence(heardAt: at(2), voiceEnded: nil)
+        #expect(plain.spot(of: one) == notes && plain.spot(of: two) == notes)
+        var none = DictationWhereabouts()
+        let unknown = none.sentence(heardAt: at(1), voiceEnded: nil)
+        #expect(none.spot(of: unknown) == nil)
     }
 }
 

@@ -29,6 +29,8 @@ protocol SessionController: AnyObject {
     var micStreaming: Bool { get }
     /// Direct dictation into the active text field is live (`startDictation` / `stopDictation`).
     var isDictating: Bool { get }
+    /// Dictation is over, but its last words are still on their way into the text field (a translation, a change).
+    var isFinishingDictation: Bool { get }
     /// What the HUD says instead of "Dictating…": the language it is typed in, or the change being made. Nil otherwise.
     var dictationLead: String? { get }
     var screenObserved: Bool { get }
@@ -57,6 +59,9 @@ protocol SessionController: AnyObject {
     func submit(_ request: String, origin: RequestOrigin)
     /// Opens the mic. Committed speech is submitted by the controller itself.
     func startListening()
+    /// Push to talk: the Talk key is held down, right after `startListening` (until `stopListening`), or came up again after
+    /// a tap. While it is held, nothing ends the request.
+    func holdTalk(_ held: Bool)
     /// Closes the mic once the words still in flight are committed, and submits that sentence. Partial text is never
     /// submitted.
     func stopListening()
@@ -161,6 +166,7 @@ extension SessionController {
     var micStaysOpen: Bool { false }
     var micStreaming: Bool { false }
     var isDictating: Bool { false }
+    var isFinishingDictation: Bool { false }
     var dictationLead: String? { nil }
     var scribeSeconds: Double { 0 }
     var isSpeakingReply: Bool { false }
@@ -168,6 +174,7 @@ extension SessionController {
     func submit(_ request: String, origin: RequestOrigin) { submit(request) }
     func pauseToCorrect() { pause() }
 
+    func holdTalk(_ held: Bool) {}
     func startDictation() {}
     func stopDictation() {}
 

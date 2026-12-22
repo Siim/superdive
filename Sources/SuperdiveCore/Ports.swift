@@ -94,6 +94,9 @@ public protocol Accessibility: Sendable {
     /// Where dictated text would land: whether that is a password field, and what stands before the caret. Nil when
     /// nothing is known about the focus.
     func dictationTarget() async -> DictationTarget?
+    /// Where the keyboard is, for telling later whether the user has gone elsewhere since. Cheap enough to ask as words
+    /// come. Nil when nothing is known.
+    func dictationSpot() async -> DictationSpot?
     /// Whether `piece`, typed by dictation, still stands right before the caret of the focused field, exactly.
     func dictatedStanding(of piece: DictatedPiece) async -> DictationStanding
     /// Selects `piece` when it stands (`dictatedStanding`) and reads the selection back: `.stands` means that exactly
@@ -135,11 +138,15 @@ public struct DictationTarget: Sendable, Equatable {
     public var caret: Caret
     /// Where typed text would start, nil when the app doesn't say.
     public var place: DictationPlace?
+    /// A terminal, also an editor's: a pasted line break can run the line there, and a selection is only the window's, so
+    /// Delete and Paste don't act on it. Known for a hidden app too, whose name isn't.
+    public var isTerminal: Bool
 
-    public init(isSecure: Bool, caret: Caret, place: DictationPlace? = nil) {
+    public init(isSecure: Bool, caret: Caret, place: DictationPlace? = nil, isTerminal: Bool = false) {
         self.isSecure = isSecure
         self.caret = caret
         self.place = place
+        self.isTerminal = isTerminal
     }
 
     /// What stands before `location` (UTF-16, as Accessibility counts) in `text`.
@@ -165,6 +172,7 @@ extension Accessibility {
     public func selectedItemCount() async -> Int? { nil }
     public func recipientFieldValue() async -> String? { nil }
     public func dictationTarget() async -> DictationTarget? { nil }
+    public func dictationSpot() async -> DictationSpot? { nil }
     public func dictatedStanding(of piece: DictatedPiece) async -> DictationStanding { .unreadable }
     public func selectDictated(_ piece: DictatedPiece) async -> DictationStanding { .unreadable }
     public func deselectDictated(_ piece: DictatedPiece) async {}

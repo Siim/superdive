@@ -1132,8 +1132,7 @@ final class HUDModel {
     }
 
     /// A pause takes the card off the screen, whatever paused the task. The step doesn't go ahead by itself any more, and
-    /// isn't declined either, which would end the task (Talk's own modifier is a takeover): the session holds it for an
-    /// explicit answer after Resume.
+    /// isn't declined either, which would end the task: the session holds it for an explicit answer after Resume.
     private func putReviewAway() {
         guard activeReview != nil else { return }
         if !hasHeldReview { hasHeldReview = true }
@@ -1337,13 +1336,16 @@ final class HUDModel {
     func talkPressed(at now: ContinuousClock.Instant = .now) {
         let mode: VoiceMode = openMic ? .openMic : .pushToTalk
         let action = talk()
-        talkHold.pressed(at: now, holds: VoiceRouting.holdsToTalk(action, mode: mode))
+        let holds = VoiceRouting.holdsToTalk(action, mode: mode)
+        talkHold.pressed(at: now, holds: holds)
+        if holds { session.holdTalk(true) }
     }
 
-    /// The Talk shortcut came up at `now`: after a hold, push to talk sends what was said, as Talk again does. Nothing
-    /// once the mic has closed (the sentence was already sent, or Stop dropped it).
+    /// The Talk shortcut came up at `now`: after a hold, push to talk sends what was said, as Talk again does. After a tap it
+    /// listens on, and the request ends by itself. Nothing once the mic has closed (Stop dropped it).
     func talkReleased(at now: ContinuousClock.Instant = .now) {
-        guard talkHold.released(at: now), session.micLive, !session.micStaysOpen else { return }
+        guard talkHold.released(at: now) else { return session.holdTalk(false) }
+        guard session.micLive, !session.micStaysOpen else { return }
         stopListeningAndSend()
     }
 

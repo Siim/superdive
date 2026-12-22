@@ -81,7 +81,8 @@ public actor Ears: Overhearing {
     public var flushTimeout: Duration = .milliseconds(1500)
     /// How long the mic's socket stays open with nothing sent. Scribe closes an idle socket at 15 s; 12 s leaves a margin.
     public var idleSocketTimeout: Duration = .seconds(12)
-    /// Commit a finished turn before Scribe's silence threshold (`TurnCommitTracker`). Off only to measure without it.
+    /// Commit a finished turn before Scribe's silence threshold (`TurnCommitTracker`), where the listen's purpose allows it.
+    /// Off only to measure without it.
     public var clientTurnCommit = true
     /// Short grace after the speech gate closes (2 s of local silence, so no more audio will reach Scribe) before
     /// committing any remaining pending transcript that neither turn prediction nor server VAD committed.
@@ -152,8 +153,8 @@ public actor Ears: Overhearing {
 
     /// Real microphone (gated, with echo cancellation on the built-in speakers), ScreenCaptureKit system audio and
     /// either ElevenLabs Scribe or on-device streaming ASR (`LocalStreamingSpeechSession`). `microphone` replaces the
-    /// mic, e.g. with `FileAudioSource` for checks without speakers. The mic channel is the open mic's: turn prediction
-    /// with a 1.15 s silence threshold (`ScribeConfig.openMicSilence`).
+    /// mic, e.g. with `FileAudioSource` for checks without speakers. The mic channel is the open mic's until
+    /// `setListenConfig` says otherwise.
     public static func live(
         keys: KeyStore = KeyStore(),
         settings: ServiceSettings = ServiceSettings(),
@@ -164,8 +165,8 @@ public actor Ears: Overhearing {
         secondaryLanguage: @escaping @Sendable () -> String? = { nil },
         localModels: LocalSpeechModelManager = .shared
     ) -> Ears {
-        // Talk: a thinking pause ("open Notes … and make a note") must not end the request. Turn prediction commits a
-        // finished one, and 1.15 s of silence the rest (0.5 s split it; measured in open-mic-neon.md). Talk again sends at once.
+        // Turn prediction commits a finished sentence, and silence the rest (0.5 s of it split a request at a pause to
+        // think; measured in open-mic-neon.md).
         Ears(microphone: microphone, computer: SystemAudioSource(),
              listenConfig: .openMic(model: settings.scribeModel, languageCode: languageCode),
              overhearConfig: ScribeConfig(model: settings.scribeModel, vadSilenceThresholdSecs: 0.8)) { config in
@@ -182,7 +183,7 @@ public actor Ears: Overhearing {
                 ) else {
                     throw SuperdiveError.scribe("No on-device speech model installed. Download one in Settings → Listening.")
                 }
-                return LocalStreamingSpeechSession(model: installed)
+                return LocalStreamingSpeechSession(model: installed, endpoint: .init(config))
             }
 
             if let apiKey = keys.key(.elevenLabs) {
@@ -193,7 +194,7 @@ public actor Ears: Overhearing {
                 secondary: resolvedSecondary,
                 preferredModelID: preferredID
             ) {
-                return LocalStreamingSpeechSession(model: installed)
+                return LocalStreamingSpeechSession(model: installed, endpoint: .init(config))
             }
             return ScribeSession(config: config, apiKey: try keys.require(.elevenLabs))
         }
@@ -230,6 +231,7 @@ public actor Ears: Overhearing {
     private struct Listening {
         var id: Int
         var config: ScribeConfig
+        var purpose: ListenPurpose
         var output: AsyncStream<TranscriptEvent>.Continuation
         var sender: Task<Void, Never>?
         var tasks: [Task<Void, Never>] = []
@@ -322,8 +324,10 @@ public actor Ears: Overhearing {
     /// the rest of what was being said when it was lost is dropped, up to a pause where Scribe would end the turn and
     /// for at most 5 s, so a new socket never commits half of it and speech that holds the gate open can't keep the mic
     /// deaf. A key removed meanwhile ends listening, with `listenFailure` saying so.
+    /// `purpose` decides when a sentence ends and what is taken for the speakers' own (`ListenPurpose`).
     /// Throws `SuperdiveError.permission("Microphone")` or `.missingKey`.
-    public func listen(keyterms: [String] = [], preconnect: Bool = false) async throws -> AsyncStream<TranscriptEvent> {
+    public func listen(keyterms: [String] = [], preconnect: Bool = false,
+                       purpose: ListenPurpose = .openMic) async throws -> AsyncStream<TranscriptEvent> {
         // Claimed before the session this replaces is closed: a stop that comes meanwhile (mute, the screen locking)
         // cancels this listen too.
         listenGeneration += 1
@@ -376,7 +380,7 @@ public actor Ears: Overhearing {
         }
 
         let (stream, output) = AsyncStream.makeStream(of: TranscriptEvent.self, bufferingPolicy: .unbounded)
-        listening = Listening(id: id, config: config, output: output, spare: preconnect ? nil : spare,
+        listening = Listening(id: id, config: config, purpose: purpose, output: output, spare: preconnect ? nil : spare,
                               marks: capture.marks)
         if let preconnectResultTask {
             let initialKeyterms = config.keyterms
@@ -462,6 +466,11 @@ public actor Ears: Overhearing {
     /// (`MicrophoneSource.speakersUnprotected`): what it heard may be them, whether or not computer audio is transcribed.
     public nonisolated var mayHearSpeakers: Bool {
         (microphone as? MicrophoneSource)?.speakersUnprotected(within: EchoFilter.window) ?? false
+    }
+
+    /// The computer's sound came out in the room in the last `EchoFilter.window`. A source that can't say may hear it.
+    private var hearsComputer: Bool {
+        (microphone as? any SpeakerAwareAudioSource)?.outputInRoom(within: EchoFilter.window) ?? true
     }
 
     /// Chunks of this listening session the sender has sent or dropped.
@@ -784,10 +793,11 @@ public actor Ears: Overhearing {
             listening?.sentSinceCommit = false
             listening?.turn.committed()
             scheduleCommitCheck(id: id)
-            if isEcho(text) {
-                // The speakers, not the user: the words shown go, and nothing runs.
+            if isEcho(text, purpose: current.purpose) {
+                // The speakers, not the user: the words shown go, and nothing runs. Said with a key pressed, it may have been
+                // the user all the same: they are told.
                 stats.echoesDropped += 1
-                listening?.output.yield(.partial(""))
+                listening?.output.yield(current.purpose.isAsked ? .echo(text) : .partial(""))
                 resumeFlush(id: id)
                 return
             }
@@ -796,12 +806,17 @@ public actor Ears: Overhearing {
         }
         listening?.output.yield(event)
         if case .committed = event { resumeFlush(id: id) }
+        // Nothing was said since the last commit: there is nothing more to wait for.
+        if case .error(let kind, _) = event, kind.isNothingToCommit, listening?.pendingSpeech == false { resumeFlush(id: id) }
         if case .error(let kind, _) = event, kind.needsUser { endListening(id: id) }
     }
 
-    /// A mic segment that repeats what the computer said in the last 8 s, while computer audio is transcribed.
-    private func isEcho(_ text: String) -> Bool {
+    /// A mic segment that repeats what the computer said in the last 8 s, while computer audio is transcribed. On
+    /// headphones the microphone can't hear the computer, so words the user pressed a key to say are always theirs. The
+    /// open mic goes by the words alone: a Bluetooth or USB output may be a speaker in the room.
+    private func isEcho(_ text: String, purpose: ListenPurpose) -> Bool {
         guard overhearing != nil, SpokenControl.parse(text) == nil else { return false }
+        if purpose.isAsked, !hearsComputer { return false }
         return EchoFilter.isEcho(text, against: log.recent(within: EchoFilter.window, now: now()))
     }
 
@@ -834,11 +849,16 @@ public actor Ears: Overhearing {
         listening?.gateCommitCheck?.cancel()
         listening?.gateCommitCheck = nil
         listening?.turn.committed()
-        if current.pendingSpeech {
-            listening?.pendingSpeech = false
-            listening?.output.yield(.partial(""))
-        }
+        loseWords(current)
         resumeFlush(id: id)
+    }
+
+    /// The words showing go without a commit. Words the user pressed a key to say are missed: that is said.
+    private func loseWords(_ current: Listening) {
+        guard current.pendingSpeech else { return }
+        listening?.pendingSpeech = false
+        if current.purpose.isAsked { listening?.output.yield(.error(.connection, "")) }
+        listening?.output.yield(.partial(""))
     }
 
     private func voiceActivity(_ event: VoiceActivity, id: Int) {
@@ -885,7 +905,7 @@ public actor Ears: Overhearing {
 
     private func scheduleCommitCheck(id: Int) {
         guard let current = listening, current.id == id else { return }
-        guard clientTurnCommit, let deadline = current.turn.deadline else {
+        guard clientTurnCommit, current.purpose.commitsEarly, let deadline = current.turn.deadline else {
             listening?.commitCheck?.cancel()
             listening?.commitCheck = nil
             listening?.commitDeadline = nil
@@ -965,10 +985,7 @@ public actor Ears: Overhearing {
             return .now + .milliseconds(1500)
         }
         // A commit Scribe never answered: the words showing go with the socket.
-        if current.pendingSpeech {
-            listening?.pendingSpeech = false
-            listening?.output.yield(.partial(""))
-        }
+        loseWords(current)
         listening?.sessionToken += 1
         listening?.session = nil
         listening?.sentSinceCommit = false

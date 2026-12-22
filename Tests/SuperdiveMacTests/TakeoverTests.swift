@@ -321,8 +321,8 @@ import Testing
         #expect(filter.handle(key(48, at: 1.0)) == .leftReview, "Cmd-Tab's Tab")
         #expect(filter.handle(key(escape, at: 2.0)) == .ignore)
         #expect(filter.handle(key(escape, at: 2.2)) == .doubleEscape)
-        // The Talk shortcut is how the card is answered by voice; any other key still leaves it.
-        filter.answerShortcut = .init(keyCode: 49, modifiers: [.maskAlternate])
+        // Superdive's own shortcuts are no step away from it (Talk is how it is answered by voice); any other key is.
+        filter.ignoredShortcuts = [.init(keyCode: 49, modifiers: [.maskAlternate])]
         #expect(filter.handle(.init(kind: .flagsChanged, time: 3.0, flags: [.maskAlternate])) == .ignore)
         #expect(filter.handle(.init(kind: .keyDown(keyCode: 49, isRepeat: false), time: 3.1, flags: [.maskAlternate])) == .ignore)
         #expect(filter.handle(.init(kind: .keyDown(keyCode: 49, isRepeat: true), time: 3.6, flags: [.maskAlternate])) == .ignore)
@@ -495,14 +495,98 @@ import Testing
         #expect(filter.handle(.init(kind: .keyDown(keyCode: 49, isRepeat: false), time: 1.1,
                                     flags: [.maskAlternate, .maskShift])) == .ignore)
 
-        // Unrelated modifiers, bare Shift, and non-matching keys still trigger takeover immediately; releasing a
-        // modifier key (empty flags) does not.
+        // Unrelated modifiers and non-matching keys still trigger takeover immediately; releasing a modifier key (empty
+        // flags) does not, nor does its Shift going down first.
         #expect(filter.handle(.init(kind: .flagsChanged, time: 2.0, flags: [.maskCommand])) == .takeover)
-        #expect(filter.handle(.init(kind: .flagsChanged, time: 2.1, flags: [.maskShift])) == .takeover)
+        #expect(filter.handle(.init(kind: .flagsChanged, time: 2.1, flags: [.maskShift])) == .ignore)
         #expect(filter.handle(.init(kind: .flagsChanged, time: 2.2, flags: [])) == .ignore)
+        #expect(filter.handle(.init(kind: .flagsChanged, time: 2.25, flags: [.maskShift, .maskControl])) == .takeover)
         #expect(filter.handle(.init(kind: .keyDown(keyCode: 49, isRepeat: false), time: 2.3, flags: [])) == .takeover)
         #expect(filter.handle(.init(kind: .keyDown(keyCode: 0, isRepeat: false), time: 2.4,
                                     flags: [.maskAlternate, .maskShift])) == .takeover)
+    }
+
+    private func chord(_ code: Int64, _ flags: CGEventFlags, repeats: Bool = false, at time: Double) -> TakeoverFilter.Input {
+        .init(kind: .keyDown(keyCode: code, isRepeat: repeats), time: time, frontPID: 42, flags: flags)
+    }
+
+    /// Holding Talk until a sentence is in, and a little longer: its key repeats all the while, also once the card it
+    /// answered is gone, and after ⌥ was let go before Space.
+    @Test func aHeldShortcutNeverTakesOverHoweverLongItRepeats() {
+        for scope in [TakeoverScope.foreground, .background(targetPID: 42)] {
+            var filter = TakeoverFilter(scope: scope)
+            filter.ignoredShortcuts = [.init(keyCode: 49, modifiers: [.maskAlternate])]
+            filter.reviewing = true
+            #expect(filter.handle(chord(49, [.maskAlternate], at: 1)) == .ignore)
+            #expect(filter.handle(chord(49, [.maskAlternate], repeats: true, at: 1.5)) == .ignore)
+            filter.reviewing = false // answered
+            #expect(filter.handle(chord(49, [.maskAlternate], repeats: true, at: 1.6)) == .ignore)
+            #expect(filter.handle(.init(kind: .flagsChanged, time: 1.65, frontPID: 42)) == .ignore)
+            #expect(filter.handle(chord(49, [], repeats: true, at: 1.7)) == .ignore)
+            // Any other key, a plain Space pressed anew and its repeats are the user's.
+            #expect(filter.handle(chord(0, [], at: 2)) == .takeover)
+            #expect(filter.handle(chord(49, [], repeats: true, at: 2.1)) == .takeover)
+            #expect(filter.handle(chord(49, [], at: 2.2)) == .takeover)
+        }
+    }
+
+    /// A card that counts down: Talk is how it is answered, and the talking holds the countdown. Type and Dictate are for
+    /// something else, and nothing goes ahead by itself after them.
+    @Test func typeOrDictateStopsACountdownAndNeverLeavesTheCard() {
+        let talk = TakeoverFilter.ShortcutMatch(keyCode: 49, modifiers: [.maskAlternate])
+        let dictate = TakeoverFilter.ShortcutMatch(keyCode: 2, modifiers: [.maskAlternate])
+        var filter = TakeoverFilter()
+        filter.ignoredShortcuts = [talk, dictate]
+        filter.answerShortcut = talk
+        filter.reviewing = true
+        filter.countingDown = true
+        #expect(filter.handle(chord(49, [.maskAlternate], at: 1)) == .ignore)
+        #expect(filter.countingDown)
+        #expect(filter.handle(chord(2, [.maskAlternate], at: 2)) == .stoppedCountdown)
+        #expect(filter.handle(chord(2, [.maskAlternate], repeats: true, at: 2.5)) == .ignore)
+        // Cards aren't answered by voice: Talk is for something else too.
+        filter.answerShortcut = nil
+        filter.countingDown = true
+        #expect(filter.handle(chord(49, [.maskAlternate], at: 3)) == .stoppedCountdown)
+        #expect(filter.handle(chord(0, [], at: 4)) == .leftReview)
+    }
+
+    /// A shortcut on the Escape key pressed twice is that shortcut twice, not a stop.
+    @Test func escapeWithModifiersCanBeAShortcut() {
+        var filter = TakeoverFilter()
+        filter.ignoredShortcuts = [.init(keyCode: 53, modifiers: [.maskAlternate])]
+        #expect(filter.handle(chord(53, [.maskAlternate], at: 1)) == .ignore)
+        #expect(filter.handle(chord(53, [.maskAlternate], at: 1.3)) == .ignore)
+        #expect(filter.handle(chord(53, [], at: 2)) == .ignore)
+        #expect(filter.handle(chord(53, [], at: 2.3)) == .doubleEscape)
+    }
+
+    @Test func theMonitorKnowsWhenTheUserDidSomethingElsewhereAlsoWhilePaused() throws {
+        let monitor = TakeoverMonitor()
+        let brake = ActionBrake()
+        monitor.brake = brake
+        monitor.ignoredShortcuts = [.init(keyCode: 49, modifiers: [.maskAlternate])]
+        monitor.isExcluded = { $0.x < 100 }
+        brake.engage() // paused already
+        let start = ContinuousClock.now
+        func press(_ code: CGKeyCode, _ flags: CGEventFlags, at offset: Double) throws {
+            let event = try #require(CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true))
+            event.flags = flags
+            monitor.handle(type: .keyDown, event: event, now: start + .seconds(offset))
+        }
+        func mouse(_ type: CGEventType, x: CGFloat, at offset: Double) throws {
+            let event = try #require(CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: CGPoint(x: x, y: 50),
+                                             mouseButton: .left))
+            monitor.handle(type: type, event: event, now: start + .seconds(offset))
+        }
+        try press(49, [.maskAlternate], at: 1)
+        try mouse(.leftMouseDown, x: 50, at: 2) // on the HUD
+        try mouse(.mouseMoved, x: 700, at: 3)
+        #expect(monitor.actedElsewhereAt == nil, "Talk, a click on the HUD and moving the mouse are nothing of the kind")
+        try mouse(.leftMouseDown, x: 700, at: 4)
+        #expect(monitor.actedElsewhereAt == start + .seconds(4))
+        try press(0, [], at: 5)
+        #expect(monitor.actedElsewhereAt == start + .seconds(5))
     }
 
     @Test func modifierKeyUpCapsLockAndFnDoNotTriggerTakeover() {

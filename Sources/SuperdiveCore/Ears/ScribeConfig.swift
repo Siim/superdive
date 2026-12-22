@@ -81,4 +81,6 @@ public struct ScribeConfig: Sendable, Equatable {
     }
 
     public static let openMicSilence = 1.15
+    /// Push to talk waits longer: its first commit ends the request, so a pause to think has to fit in before it.
+    public static let pushToTalkSilence = 1.5
 }
