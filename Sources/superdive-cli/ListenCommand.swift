@@ -47,7 +47,7 @@ enum ListenCommand {
         let pilot = services.pilot(brain: BrainChoice.make(options.flags["brain"] == "none" ? nil : service),
                                    guardian: TerminalGuard(lines: lines, monitor: monitor),
                                    diagnostics: diagnostics)
-        // The open mic: a local speech gate sends only speech, turn prediction with a 1.5 s silence threshold, and the
+        // The open mic: a local speech gate sends only speech, turn prediction with a 1.15 s silence threshold, and the
         // language given (`--language auto` lets Scribe detect it).
         let language = options.flags["language"].map { $0 == "auto" ? nil : $0 } ?? "en"
         let ears: Ears

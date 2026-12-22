@@ -77,7 +77,7 @@ final class Listener {
     /// Local VAD detected speech onset (`.armed -> .streaming`) or Push-to-Talk started, 400–700 ms before the user
     /// finishes speaking, so the session can prewarm the Brain spare, Jev TLS, and ElevenLabs TTS early.
     @ObservationIgnored var onSpeechStart: (() -> Void)?
-    /// A partial that held still for 250 ms while no task ran: worth planning ahead.
+    /// A partial that held still for a moment (`SpeculationTimer.window`) while no task ran: worth planning ahead.
     @ObservationIgnored var onSteady: (String) -> Void = { _ in }
     /// Live speech contradicted the partial previously handed to `onSteady`: drop any plan made ahead immediately.
     @ObservationIgnored var onSpeculationContradicted: () -> Void = {}
@@ -358,7 +358,7 @@ final class Listener {
     private func listen(_ id: Int, mode: VoiceMode, isDictation: Bool = false) async {
         let stream: AsyncStream<TranscriptEvent>
         do {
-            // Turn prediction with a 1.5 s silence threshold, in the user's language (G7).
+            // Turn prediction with a 1.15 s silence threshold (`ScribeConfig.openMicSilence`), in the user's language (G7).
             let config = VoiceRouting.openMicConfig(
                 model: settings.service.scribeModel,
                 primarySetting: settings.app.voiceLanguage,
@@ -549,7 +549,7 @@ final class Listener {
         }
     }
 
-    /// A commit, Stop or Talk again: a partial waiting out its 250 ms is not planned ahead.
+    /// A commit, Stop or Talk again: a partial still waiting out `SpeculationTimer.window` is not planned ahead.
     private func cancelSteadyCheck() {
         timer.cancel()
         steadyCheck?.cancel()

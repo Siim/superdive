@@ -41,7 +41,7 @@ public struct SpeechGateConfig: Sendable, Equatable {
     public var onsetFrames: Int = 3
     /// Audio kept from before the onset and sent first, so a soft first consonant isn't clipped.
     public var preRoll: Duration = .milliseconds(400)
-    /// How long the gate stays open after the last speech frame. Longer than Scribe's 1.5 s silence threshold, so the
+    /// How long the gate stays open after the last speech frame. Longer than Scribe's silence threshold (1.15 s), so the
     /// server always gets the silence it commits on.
     public var hang: Duration = .seconds(2)
     /// Silence needed after speech before `speechStopped` is reported (its time is still the last speech frame's end).

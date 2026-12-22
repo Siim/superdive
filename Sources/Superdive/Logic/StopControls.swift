@@ -102,8 +102,9 @@ struct ComposeEscape: Equatable, Sendable {
 /// pauses the task as the HUD's mic button does. Pressed again, it sends what was said at once: the words still in
 /// flight are committed first (`SessionController.stopListening`). Stop is Escape twice or the HUD's Stop button.
 ///
-/// The Type shortcut never stops anything either: it opens the HUD's text field (during a task it pauses the task for a
-/// correction) and, pressed again, closes it.
+/// The Type shortcut never stops anything either: it opens the HUD's text field and, pressed again, closes it. During a
+/// task that is for a correction: the task goes on meanwhile, except with Keep focus off, when it pauses
+/// (`KeepFocusMode`).
 enum TalkShortcut: Equatable {
     /// Open the mic for a new request.
     case listen
