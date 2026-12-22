@@ -26,6 +26,8 @@ public struct PilotPorts: Sendable {
     public var recipes: (any RecipeStoring)?
     /// Carries out `mac` steps (a website, the volume, a window's place, the calendar). Nil re-plans them on the screen.
     public var mac: (any MacControl)?
+    /// The apps the user hides from Superdive. The other ports leave them out; the Pilot asks when a task needs one.
+    public var hiddenApps: HiddenApps
     /// Optional guard checked before mid-sentence speculative pointer pre-glide (`Action.move(to:)`).
     /// When nil, speculative pointer pre-glide is allowed (e.g. unit tests); when non-nil, it must return `true`.
     public var canMovePointerSpeculatively: (@Sendable () -> Bool)?
@@ -36,6 +38,7 @@ public struct PilotPorts: Sendable {
                 diagnostics: (any DiagnosticSink)? = nil,
                 classifyApp: (@Sendable (AppInfo, [String]) -> AppClass)? = nil, stage: (any Stage)? = nil,
                 ocr: (any ScreenOCR)? = nil, recipes: (any RecipeStoring)? = nil, mac: (any MacControl)? = nil,
+                hiddenApps: HiddenApps = HiddenApps(),
                 canMovePointerSpeculatively: (@Sendable () -> Bool)? = nil) {
         self.eyes = eyes
         self.accessibility = accessibility
@@ -52,6 +55,7 @@ public struct PilotPorts: Sendable {
         self.ocr = ocr
         self.recipes = recipes
         self.mac = mac
+        self.hiddenApps = hiddenApps
         self.canMovePointerSpeculatively = canMovePointerSpeculatively
     }
 }
@@ -348,6 +352,10 @@ public actor Pilot {
     private var declinedForegroundReasons: Set<String> = []
     /// Whether this task already used its one re-plan after the user declined bringing the background app forward.
     private var foregroundDeclined = false
+    /// Hidden apps the user said no to showing this task (`handleHiddenApp`).
+    private var declinedHidden: Set<HiddenApp> = []
+    /// What the last run's task was allowed to see, for a correction of that task.
+    private var lastAllowed: (task: Int, apps: [HiddenApp])?
     /// Set by `resume()`, cleared once checked: a fast pause/resume still notices a background target brought forward.
     private var resumedFromPause = false
 
@@ -1758,7 +1766,7 @@ public actor Pilot {
             var entry = TaskRecap(request: asked, outcome: "done", origin: origin)
             if !sensitive {
                 entry.reply = reply
-                entry.app = taskApp?.name
+                entry.app = taskAppName
                 entry.window = focus?.window
                 entry.steps = Array(workedSteps.suffix(BrainPrompt.maxRecentSteps))
                 entry.pointed = lastPointed
@@ -1767,7 +1775,7 @@ public actor Pilot {
         case .failed(let reason):
             var entry = TaskRecap(request: asked, outcome: sensitive ? "failed" : "failed: " + reason, origin: origin)
             if !sensitive {
-                entry.app = taskApp?.name
+                entry.app = taskAppName
                 entry.window = focus?.window
                 entry.steps = Array(workedSteps.suffix(BrainPrompt.maxRecentSteps))
                 entry.pointed = lastPointed
@@ -1782,7 +1790,7 @@ public actor Pilot {
             } else {
                 record = RecentTaskRecord(
                     request: asked, outcome: recap.outcome, stopped: true, sensitive: false,
-                    app: taskApp?.name, window: focus?.window,
+                    app: taskAppName, window: focus?.window,
                     sentSteps: sentSteps, firedUnclassifiedRiskyStep: firedRiskyStepSummary
                 )
             }
@@ -1810,6 +1818,9 @@ public actor Pilot {
         lastRun = task.map { ($0, sensitive, origin) }
         if recent.count > Self.recentLimit { recent.removeFirst(recent.count - Self.recentLimit) }
     }
+
+    /// The app the task ended in, for the next tasks. A hidden one has no name to tell.
+    private var taskAppName: String? { taskApp?.isHiddenApp == true ? nil : taskApp?.name }
 
     private func buildFacts(outcome: Outcome, app: String?, window: String?, reply: String?) -> [RecordedTaskFact] {
         var entries: [(did: String, what: String, value: String)] = []
@@ -1931,6 +1942,13 @@ public actor Pilot {
         venueAppClass = .appKit
         declinedForegroundReasons = []
         foregroundDeclined = false
+        declinedHidden = []
+        // Nothing carries over from another task; a correction of this one may see what the user already allowed it.
+        ports.hiddenApps.endAllowances()
+        if let task, let lastAllowed, lastAllowed.task == task {
+            for app in lastAllowed.apps { ports.hiddenApps.allow(app) }
+        }
+        lastAllowed = nil
         resumedFromPause = false
         pendingSteers = []
         appliedSteers = []
@@ -1975,6 +1993,10 @@ public actor Pilot {
         taskRunning = false
         cancelReminder()
         await finishConversation(outcome: outcome)
+        // Hidden again before anything else can look. What the task saw there stays out of the next ones: it counts as
+        // sensitive (`handleHiddenApp`), so no warm session, recap or saved steps come of it.
+        let allowed = ports.hiddenApps.endAllowances()
+        if let task, !allowed.isEmpty { lastAllowed = (task, allowed) }
         var diagnosticsToFlush: (any DiagnosticSink)?
         if var run = diagnosticsRun {
             var excludedTotal = excluded
@@ -2080,6 +2102,8 @@ public actor Pilot {
         do {
             emit(.state(.routing))
             let apps = await ports.apps.appNames()
+            // Only the Grammar, on this Mac, knows the hidden apps' names: "open Signal" then gets to ask for it.
+            let grammarApps = apps + ports.hiddenApps.apps.map(\.name)
             let (task, deep) = Self.deepRequest(request)
             let normalized = Grammar.normalize(request)
             taskInstalledApps = Self.prioritizedInstalledApps(for: task, from: apps)
@@ -2103,7 +2127,7 @@ public actor Pilot {
                 emit(.note("Fast path"))
                 first = TurnFeed.finished(preset, emit: emitter)
                 userDirected = true
-            } else if !isContinuation, let command = Grammar.parse(request, apps: apps) {
+            } else if !isContinuation, let command = Grammar.parse(request, apps: grammarApps) {
                 recipeRun = nil
                 if await adoptSingleStepSpeculation(for: request, step: command.step) {
                     return .done(nil)
@@ -2876,6 +2900,7 @@ public actor Pilot {
             display: display,
             backgroundApp: backgroundApp,
             sensitiveApps: allSensitiveApps,
+            hidden: ports.hiddenApps,
             propagateWindowClosed: propagateWindowClosed
         )
     }
@@ -2891,8 +2916,20 @@ public actor Pilot {
             display: nil,
             backgroundApp: nil,
             sensitiveApps: sensitiveApps,
+            hidden: ports.hiddenApps,
             propagateWindowClosed: false
         )
+    }
+
+    /// `observation` as the Brain may see it (`HiddenApps.masked`), and where typing goes without a hidden app's window.
+    private static func masked(_ observation: Observation, place: Focus,
+                               by hidden: HiddenApps) -> (observation: Observation, place: Focus) {
+        guard hidden.isActive else { return (observation, place) }
+        let seen = hidden.masked(observation)
+        guard seen.app?.isHiddenApp == true || hidden.app(among: [place.owner, place.app]) != nil else {
+            return (seen, place)
+        }
+        return (seen, Focus(element: nil, window: nil, pid: place.pid))
     }
 
     private static func observeResult(eyes: any Eyes, after: ContinuousClock.Instant?, detail: FrameDetail,
@@ -2912,6 +2949,7 @@ public actor Pilot {
         display: Int?,
         backgroundApp: AppInfo?,
         sensitiveApps: [String],
+        hidden: HiddenApps,
         propagateWindowClosed: Bool
     ) async throws -> (observation: Observation, place: Focus)? {
         let secureBefore = accessibility.isSecureInputActive()
@@ -2962,19 +3000,19 @@ public actor Pilot {
            !selected.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             observation.selectedText = selected
         }
-        return (observation, reading.focus)
+        return masked(observation, place: reading.focus, by: hidden)
     }
 
     private static func captureBrainObservationResult(
         eyes: any Eyes, accessibility: any Accessibility, after: ContinuousClock.Instant?,
         detail: FrameDetail, display: Int?, backgroundApp: AppInfo?,
-        sensitiveApps: [String], propagateWindowClosed: Bool
+        sensitiveApps: [String], hidden: HiddenApps, propagateWindowClosed: Bool
     ) async -> Result<(observation: Observation, place: Focus)?, any Error> {
         do {
             return .success(try await captureAndEnrichBrainObservation(
                 eyes: eyes, accessibility: accessibility, after: after,
                 detail: detail, display: display, backgroundApp: backgroundApp,
-                sensitiveApps: sensitiveApps, propagateWindowClosed: propagateWindowClosed
+                sensitiveApps: sensitiveApps, hidden: hidden, propagateWindowClosed: propagateWindowClosed
             ))
         } catch {
             return .failure(error)
@@ -3046,7 +3084,7 @@ public actor Pilot {
             eyes: eyes, accessibility: accessibility, after: after,
             detail: observationDetail, display: display,
             backgroundApp: backgroundApp, sensitiveApps: sensitiveSnapshot,
-            propagateWindowClosed: propagateClosed
+            hidden: ports.hiddenApps, propagateWindowClosed: propagateClosed
         )
         async let windowFrameTask = accessibility.focusedWindowFrame()
         async let heardTask = overhearingPort?.recentTranscript()
@@ -3762,6 +3800,8 @@ public actor Pilot {
                 diagnosticsRun?.recordAction(stepKind: .scroll, stepIndex: currentStepIndex, act: lastActDuration,
                                              risky: false, appClass: classify(taskApp))
                 try await settleAfterAction()
+            } catch let hidden as HiddenAppInTheWay {
+                if let answer = try await handleHiddenApp(hidden, step: step) { return answer }
             } catch is Steered {
                 return .steered
             } catch is Interrupted {
@@ -3829,6 +3869,12 @@ public actor Pilot {
                     result = stepResult
                 }
                 break
+            } catch let hidden as HiddenAppInTheWay {
+                if let answer = try await handleHiddenApp(hidden, step: step) {
+                    result = answer
+                    break
+                }
+                continue
             } catch let unknown as OutcomeUnknown {
                 result = .replan("Did \"\(step.summary)\" (\(unknown.technique.rawValue)): fired, outcome unknown.", look: true)
                 break
@@ -3907,6 +3953,62 @@ public actor Pilot {
         return .stop(.replan(
             "user declined bringing \(target.app.name) to the front: \(reason); try a background-capable alternative",
             look: true))
+    }
+
+    /// The hidden app `name` means among all the apps on this Mac ("Gmail" isn't a hidden Mail).
+    private func hiddenApp(called name: String) async -> HiddenApp? {
+        let hidden = ports.hiddenApps.hiddenNow
+        guard !hidden.isEmpty,
+              let match = AppMatcher.match(name, in: await ports.apps.appNames() + hidden.map(\.name)) else { return nil }
+        return hidden.first { $0.name == match }
+    }
+
+    /// A step would act on an app the user hides, or needs it: says so and asks whether this task may see it, whatever
+    /// the approval setting. Nil: allowed, so the step tries again on a new look. Declined, a step that wanted the app ends
+    /// the task; one that ran into its window re-plans once, without naming the app to the Brain. A task that ran into one
+    /// counts as sensitive, so neither its name nor what was seen there reaches a later task.
+    private func handleHiddenApp(_ hidden: HiddenAppInTheWay, step: Step) async throws -> StepResult? {
+        let app = hidden.app
+        if let failure = feed?.failure { throw TurnDied(reason: failure) }
+        let staysHidden = StepResult.failed(hidden.wanted ? "\(app.name) stays hidden from Superdive."
+                                                : "\(app.name) is in the way, and it stays hidden from Superdive.")
+        guard !declinedHidden.contains(app) else { return staysHidden }
+        // The user showed it again meanwhile.
+        guard ports.hiddenApps.hides(app.bundleID) else {
+            return .replan("An app the user had hidden from you can be seen now.", look: true)
+        }
+        // From here the task knows the app by name: what it says of it stays out of the next tasks.
+        touchedSensitive = true
+        emit(.note("\(app.name) is hidden from Superdive"))
+        emit(.state(.confirming))
+        confirming = true
+        inReview = true
+        freezeTime()
+        defer {
+            confirming = false
+            inReview = false
+            unfreezeTime(reschedule: false)
+        }
+        let allowed = await ports.guardian.allowHidden(step, hidden)
+        confirming = false
+        inReview = false
+        unfreezeTime(reschedule: allowed)
+        try Task.checkCancellation()
+        emit(.state(.acting))
+        speculativePreLocate = nil
+        guard allowed else {
+            declinedHidden.insert(app)
+            if hidden.wanted { return staysHidden }
+            return .replan("Something the user hides from you covers that spot or has the keyboard, and they want it to stay "
+                + "hidden. Open the app the task needs with open_app, or find another way.", look: true)
+        }
+        ports.hiddenApps.allow(app)
+        markStale()
+        // It is in front already, and the step named it only as "the hidden app": the Brain sees it from here.
+        if step.kind == .openApp, step.app == AppInfo.hiddenAppName {
+            return .replan("The user lets you see \(app.name) for this task. It is in front now.", look: true)
+        }
+        return nil
     }
 
     /// An action cut off part-way re-plans on a fresh look at the screen as the user leaves it: it waits out the
@@ -4019,9 +4121,13 @@ public actor Pilot {
             let mark = checkMark
             let app = step.app ?? ""
             if SafetyRules.isSystemPromptName(app) { throw SuperdiveError.refused(SafetyRules.promptMessage) }
+            // Asked for before anything else about it is (`CGEventHands` refuses to open one too).
+            if let hidden = await hiddenApp(called: app) { throw HiddenAppInTheWay(app: hidden, wanted: true) }
             let front = await accessibility.frontmostApp()
-            let drift = ScopeGuard.check(step, scope: requestScope, app: front, initialApp: initialApp,
-                                         sensitiveApps: allSensitiveApps, userDirected: userDirected)
+            // "The hidden app" opens nothing: Hands ask about the one in front.
+            let drift = app == AppInfo.hiddenAppName ? nil
+                : ScopeGuard.check(step, scope: requestScope, app: front, initialApp: initialApp,
+                                   sensitiveApps: allSensitiveApps, userDirected: userDirected)
             // Don't re-run a leading `open_app` that already completed speculatively if that app is still in front.
             if !step.risky, drift == nil,
                let match = speculativelyOpened.firstIndex(where: { Self.sameApp($0, app) }),
@@ -7125,6 +7231,8 @@ public actor Pilot {
     private func approve(_ step: Step, risky: Bool, app: AppInfo?, owners: [String?] = [],
                          sensitiveContext: Bool = false, explicitly: Bool = false,
                          drift: ScopeDrift? = nil, explicitOnly: Bool, previewRegion: CGRect? = nil) async throws -> Bool {
+        // Hands would refuse it anyway: whether the task may see that app comes before whether it may do this there.
+        if let app = ports.hiddenApps.app(among: [app?.bundleID] + owners) { throw HiddenAppInTheWay(app: app) }
         let offScope = drift != nil
         let sensitive = sensitiveContext || offScope || isSensitive(app, owners: owners)
         if sensitive { touchedSensitive = true }
@@ -7522,7 +7630,12 @@ public actor Pilot {
         }
         let started = now()
         do {
-            try await hands.perform(action)
+            do {
+                try await hands.perform(action)
+            } catch is HiddenAppInTheWay where begun {
+                // Part of the text is in, and an app the user hides took the keyboard: the task is theirs until Resume.
+                throw ActionInterrupted(partial: true)
+            }
         } catch let need as NeedsForeground {
             // Nothing happened: bubble up to ask `allowForeground`.
             throw need
@@ -8039,7 +8152,7 @@ public actor Pilot {
             if case .background(let target) = venue, observation.app == nil {
                 observation.app = target.app
             }
-            return observation
+            return ports.hiddenApps.masked(observation)
         } catch let error as SuperdiveError {
             if case .background(let target) = venue, case .refused(let message) = error,
                message.localizedCaseInsensitiveContains("minimized") {

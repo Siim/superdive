@@ -457,6 +457,14 @@ public enum BrainPrompt {
         output.append(").\n- Prefer Accessibility-friendly clicks (labelled controls) and typing into focused or labelled fields.\n- Name menu commands as `Menu > Item`.\n- These steps require the app in front (avoid them unless needed, as they need the user's OK): drags, right-clicks, double-clicks, scrolling, hover, opening menus, title-bar window controls, and document menu commands or ⌘ shortcuts for Undo, Save, Close, Print, and Copy/Paste in documents.\n- Adapt to the app's mode (Calculator in RPN mode: 1 2 Enter 7 ×) and never change its settings.")
     }
 
+    /// Said when an app the user hides from Superdive is in front (`HiddenApps`): what the picture doesn't show, and how
+    /// to ask for it.
+    static let hiddenAppNote = """
+        The user hides the app in front from you. Its windows are left out of the screenshot and may cover what the \
+        screenshot shows, so first use open_app for the app the task needs. If the task is about the app in front itself \
+        ("reply to this"), use open_app with app = "\(AppInfo.hiddenAppName)": the user is then asked to let you see it.
+        """
+
     static func screenSections(_ observation: Observation?, venue: Venue = .foreground, missing: String,
                                imageSize: CGSize? = nil) -> [String] {
         guard let observation else { return [missing] }
@@ -474,6 +482,7 @@ public enum BrainPrompt {
                 line.append(")")
             }
             sections.append(line)
+            if app.isHiddenApp { sections.append(hiddenAppNote) }
         }
         if let window = observation.window?.trimmingCharacters(in: .whitespacesAndNewlines), !window.isEmpty {
             sections.append((inBackground ? "Target window: " : "Front window: ")
@@ -520,6 +529,10 @@ public enum BrainPrompt {
                 output.append(" (")
                 output.append(untrustedLine(bundleID, limit: 120))
                 output.append(")")
+            }
+            if app.isHiddenApp {
+                appendSeparator(to: &output)
+                output.append(hiddenAppNote)
             }
         }
         if let window = observation.window?.trimmingCharacters(in: .whitespacesAndNewlines), !window.isEmpty {

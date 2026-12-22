@@ -416,9 +416,15 @@ public protocol ActionGuard: Sendable {
     /// A background step needs `app` in front (`reason` completes "This step needs <app> in front: …"). Only an
     /// explicit yes brings it forward: no countdown, and no answer means no. Defaults to false.
     func allowForeground(_ step: Step, app: String, reason: String) async -> Bool
+    /// `step` needs an app the user hides from Superdive (`HiddenApps`), or ran into it: may this task see it and act in
+    /// it? Only an explicit yes, also with "Never ask": no countdown, and no answer means no. Defaults to false.
+    func allowHidden(_ step: Step, _ hidden: HiddenAppInTheWay) async -> Bool
 }
 
 extension ActionGuard {
+    /// A hidden app stays hidden unless the gate asks the user and they say yes.
+    public func allowHidden(_ step: Step, _ hidden: HiddenAppInTheWay) async -> Bool { false }
+
     /// Never moves a background task to the front unless the gate asks the user and they say yes.
     public func allowForeground(_ step: Step, app: String, reason: String) async -> Bool { false }
 }
