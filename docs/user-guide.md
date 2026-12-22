@@ -69,7 +69,7 @@ All but the microphone are required before Superdive acts.
 | Shortcut | Default | What it does |
 |---|---|---|
 | Talk | ⌥Space | With the open mic (the default voice mode) or the wake phrase, mutes or unmutes the microphone; muting drops what you were still saying. With push to talk, starts listening, and a second press sends what you said at once. Talk never stops a running task. |
-| Type | ⌥⇧Space | Opens a text field in the HUD, Superdive's small panel. During a task, the field is for a [correction](#corrections). While a review card shows, answer the card first: Type doesn't open the field then. While a [coding agent's](#coding-agents) task runs, the field always opens, and is for a request of your own. |
+| Type | ⌥⇧Space | Opens a text field in the HUD, Superdive's small panel. During a task, the field is for a [correction](#corrections). While a review card waits, answer the card first: Type doesn't open the field then. While a [coding agent's](#coding-agents) task runs, the field always opens, and is for a request of your own. |
 | Dictate | ⌥D | Types what you say into the text field you are in, the HUD's own too (see [Dictating](#dictating)). No command runs and no screenshot is taken. Hold it while you speak and let go, or tap to start and tap again to finish. |
 
 All three work from any app and are also in the menu-bar menu. Change them in Setup or in **Settings › Shortcuts**. To stop a task, press Escape twice or **Stop** (see [Taking over and stopping](#taking-over-and-stopping)).

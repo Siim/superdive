@@ -245,6 +245,13 @@ private final class CardRig {
         #expect(heard("Superdive, resume") == .resumeTask, sourceLocation: sourceLocation)
     }
 
+    /// The step was declined and the task ended with it. Taken for a change of plan, it would plan again and fail for want of
+    /// a key.
+    func declined() async -> Bool {
+        await Starved.eventually { !session.hasTask && hud.outcome != nil } && mac.done.isEmpty
+            && hud.outcome == .failed("Finder stays hidden from Superdive.")
+    }
+
     /// The card is back, and a click on it carries the step out.
     func expectBackAndApprove(_ card: Int, sourceLocation: SourceLocation = #_sourceLocation) async {
         #expect(await shows(.needsYou), sourceLocation: sourceLocation)
@@ -644,6 +651,18 @@ private struct Unlocked: SuiteTrait, TestTrait, TestScoping {
         #expect(!rig.session.taskPaused)
     }
 
+    /// Talk pressed in the moment the task takes to go on: the HUD still says it is paused, and it stays so.
+    @Test func talkPressedAsTheTaskGoesOnKeepsItPaused() async throws {
+        let rig = try await pausedToTalk()
+        defer { rig.end() }
+        rig.session.resume()
+        rig.session.startListening()
+        #expect(rig.session.micLive)
+        try await Task.sleep(for: .milliseconds(80))
+        #expect(rig.session.taskPaused)
+        await louder(rig)
+    }
+
     // MARK: Typing in the HUD
 
     /// The user types while their own task ends, and sends it afterwards.
@@ -705,8 +724,7 @@ private struct Unlocked: SuiteTrait, TestTrait, TestScoping {
         if typesNo {
             rig.hud.draft = "no, thanks"
             rig.hud.submitDraft()
-            #expect(await Starved.eventually { !rig.session.hasTask })
-            #expect(rig.mac.done.isEmpty)
+            #expect(await rig.declined())
         } else {
             rig.hud.closeField()
             await rig.expectBackAndApprove(card)
@@ -758,8 +776,8 @@ private struct Unlocked: SuiteTrait, TestTrait, TestScoping {
             } else {
                 rig.session.runSpoken(.correctPaused(words), origin: origin)
             }
-            #expect(await Starved.eventually { !rig.session.hasTask }, "\(origin)")
-            #expect(rig.mac.done.isEmpty && rig.session.request == folder, "\(origin)")
+            #expect(await rig.declined(), "\(origin)")
+            #expect(rig.session.request == folder, "\(origin)")
         }
     }
 
@@ -789,8 +807,7 @@ private struct Unlocked: SuiteTrait, TestTrait, TestScoping {
         await rig.expectAway(card)
         #expect(rig.hud.hearsEscape && rig.session.escapeDeclinesAwayCard)
         #expect(rig.hud.escaped())
-        #expect(await Starved.eventually { !rig.session.hasTask })
-        #expect(rig.mac.done.isEmpty)
+        #expect(await rig.declined())
     }
 
     /// Once they have clicked or typed elsewhere, or when the task works behind their windows, Escape is that app's.
