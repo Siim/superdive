@@ -45,12 +45,12 @@ import Testing
     }
 
     /// The Brain's programs may live a moment longer than the app: started while it had the place, they don't keep it.
-    @Test func aProgramItStartedDoesNotKeepThePlace() throws {
+    @Test func aProgramItStartedDoesNotKeepThePlace() async throws {
         defer { try? FileManager.default.removeItem(at: folder) }
         var copy: SoleCopy? = SoleCopy(fileURL: file)
         #expect(copy?.take() == true)
         var pid: pid_t = 0
-        var arguments: [UnsafeMutablePointer<CChar>?] = [strdup("sleep"), strdup("30"), nil]
+        var arguments: [UnsafeMutablePointer<CChar>?] = [strdup("sleep"), strdup("600"), nil]
         defer { for argument in arguments { free(argument) } }
         try #require(posix_spawn(&pid, "/bin/sleep", nil, nil, &arguments, nil) == 0)
         defer {
@@ -58,7 +58,8 @@ import Testing
             waitpid(pid, nil, 0)
         }
         copy = nil
-        #expect(SoleCopy(fileURL: file).take())
+        // Not at once: a program another test starts right now has the lock too, for the moment until it runs.
+        #expect(await Starved.eventually { SoleCopy(fileURL: file).take() })
     }
 
     /// Schedules never stop because a lock can't be had.

@@ -190,6 +190,8 @@ private func soon(_ condition: () async -> Bool) async -> Bool {
         await mic.feed()
         let socket = try #require(sockets.all.first)
         #expect(await soon { await socket.connected })
+        // Connected, and in use: dropped before that, it takes the next sound with it.
+        #expect(await soon { await ears.isMicSocketOpen })
         return socket
     }
 
@@ -947,6 +949,7 @@ private func soon(_ condition: () async -> Bool) async -> Bool {
         await mic.feed()
         let socket = sockets.all[before]
         #expect(await soon { await socket.connected })
+        #expect(await soon { await ears.isMicSocketOpen })
         return socket
     }
 }
