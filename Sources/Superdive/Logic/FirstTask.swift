@@ -8,7 +8,7 @@ enum FirstTask {
     static let request = "Show me the Apple menu"
 
     static let ready = "A harmless first task: Superdive circles the Apple menu and clicks nothing."
-    static let notSetUp = "Allow the required permissions and add your Jev key first."
+    static let notSetUp = "First allow the required permissions, and add your Jev key or set up another vision engine."
     static let busy = "Superdive is busy with a task. Stop it, then try this."
 
     /// Why Setup's Try it can't run now, or nil when it can. `ready`: the permissions and keys it needs are there.

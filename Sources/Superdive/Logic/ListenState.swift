@@ -195,7 +195,7 @@ struct VoiceProblem: Equatable, Sendable {
     /// A missing permission or key, or a key ElevenLabs refused: Setup opens.
     var needsSetup: Bool
 
-    static let missingKey = VoiceProblem(message: "Add your ElevenLabs key in Setup to use voice.", needsSetup: true)
+    static let missingKey = VoiceProblem(message: "Add your ElevenLabs key, or download an on-device speech model, in Setup to use voice.", needsSetup: true)
     static let rejectedKey = VoiceProblem(message: "ElevenLabs rejected your key. Replace it in Setup.", needsSetup: true)
 
     init(message: String, needsSetup: Bool) {

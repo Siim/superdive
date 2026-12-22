@@ -164,7 +164,7 @@ import Testing
     /// CodexBrain falls back to `codex exec` (a screenshot file) when the app-server check says no or can't tell, so
     /// the note names the mechanism, not a Codex version.
     @Test func thePrivacyNoteSaysWhenAScreenshotTouchesDisk() {
-        #expect(SetupCopy.privacy.contains(
+        #expect(SetupCopy.diskPrivacy.contains(
             "except when Superdive has to run Codex through codex exec (a Codex without app-server, or when checking for it fails)"))
     }
 
@@ -179,7 +179,20 @@ import Testing
 
     /// PrivacyNote shows these paragraphs, the Brain-account rule among them.
     @Test func thePrivacyNoteShowsWhoGetsWhatThenWhoseRulesApply() {
-        #expect(SetupCopy.privacyNote == [SetupCopy.privacy, SetupCopy.brainAccount])
+        #expect(SetupCopy.privacyNote == [SetupCopy.screenPrivacy, SetupCopy.voicePrivacy, SetupCopy.brainPrivacy,
+                                          SetupCopy.diskPrivacy, SetupCopy.brainAccount])
+    }
+
+    /// The engines are choices, and the note says where the data goes with each. Every Brain gets the screenshot: also
+    /// Antigravity, through its `agy` tool.
+    @Test func thePrivacyNoteNamesTheChoicesAndEverythingTheBrainGets() {
+        #expect(SetupCopy.screenPrivacy.contains("or to the vision engine you pick"))
+        #expect(SetupCopy.screenPrivacy.contains("with Built-in Local these checks stay on this Mac"))
+        #expect(SetupCopy.voicePrivacy.contains("unless you choose On-Device speech, which stays on this Mac"))
+        #expect(SetupCopy.voicePrivacy.contains("With spoken replies on, the text of the answers goes to ElevenLabs."))
+        for part in ["a screenshot", "saved facts", "text you have selected", "your last 3 tasks", "apps and displays"] {
+            #expect(SetupCopy.brainPrivacy.contains(part), "\(part)")
+        }
     }
 
     /// G23: the sections, in order; the shortcut picker is one of them. SetupView shows every one of them

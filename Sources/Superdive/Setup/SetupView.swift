@@ -148,9 +148,9 @@ struct SetupView: View {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
                     Text("Vision & Reflexes").font(.body.weight(.medium))
-                    SetupRoleBadge(text: local.backend == .jev ? "Fastest" : "Optional offline")
+                    SetupRoleBadge(text: local.backend == .jev ? "Default" : "Your choice")
                 }
-                Text("Defaults to Jev Cloud (~200 ms) + on-device Apple Vision OCR. Groq, Local MLX, and Ollama remain available in Settings.")
+                Text("Finds controls on the screen and checks each step. Jev Cloud unless you pick Groq, Local MLX or Ollama.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)

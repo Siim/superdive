@@ -102,7 +102,7 @@ public struct LocalVisionModelPreset: Identifiable, Sendable, Equatable, Codable
         id: "mlx-community/gemma-4-e2b-it-4bit",
         name: "Gemma 4 E2B (4-bit)",
         shortName: "Gemma 4 E2B",
-        summary: "Ultra-fast lightweight reflex model for readiness, verification, and routing.",
+        summary: "Lightweight reflex model for readiness, verification, and routing.",
         approximateBytes: 1_900_000_000,
         recommendedRAMGB: 16,
         coordinateSpace: .normalized1000,
