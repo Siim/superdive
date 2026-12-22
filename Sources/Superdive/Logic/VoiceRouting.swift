@@ -338,6 +338,16 @@ enum VoiceRouting {
         return ScribeConfig.openMic(model: model, languageCode: primary, secondaryLanguages: secondary)
     }
 
+    /// The microphone's `ScribeConfig`: the open mic's (`staysOpen`), or push to talk's, which leaves room for a pause to
+    /// think.
+    static func micConfig(staysOpen: Bool, model: String, primarySetting: String, secondarySetting: String,
+                          preferred: [String] = Locale.preferredLanguages) -> ScribeConfig {
+        var config = openMicConfig(model: model, primarySetting: primarySetting, secondarySetting: secondarySetting,
+                                   preferred: preferred)
+        if !staysOpen { config.vadSilenceThresholdSecs = ScribeConfig.pushToTalkSilence }
+        return config
+    }
+
     static let autoLanguage = "auto"
 
     /// Languages offered in Settings, besides following the system and detecting.
@@ -443,6 +453,8 @@ extension VoiceRouting {
     static let ignoredSentenceWindow: Duration = .seconds(12)
     /// Said when dictated words reached no text field.
     static let dictationCopiedNotice = "No text field took that. It's copied: press ⌘V to paste."
+    /// Said when a request in push to talk repeats what the computer just said, on speakers the microphone hears.
+    static let echoNotice = "That sounded like the computer's own sound, so nothing was done. Say it another way, or use headphones."
     /// Said when the open mic dropped a sentence because the speakers may have said it.
     static let speakersNotice =
         "The speakers are playing, so that may not have been you. Press Stop listening and send, or use headphones."

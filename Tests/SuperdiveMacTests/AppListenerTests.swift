@@ -105,6 +105,10 @@ private final class Heard {
     var wordsLost = 0
     var said: [SentenceClock.Said] = []
     var lost: [String] = []
+    /// What came back with each end.
+    var unsent: [String] = []
+    var echoes: [(String, Bool)] = []
+    var dictated: [(String, Bool)] = []
 }
 
 @MainActor
@@ -139,10 +143,13 @@ private func soon(_ condition: () async -> Bool) async -> Bool {
             heard.sentences.append(($0, $1))
             heard.modes.append($2)
         }
-        listener.onEnd = { [heard] in
+        listener.onEnd = { [heard, listener] in
             heard.ends += 1
             heard.problems.append($0)
+            heard.unsent.append(listener.unsentWords)
         }
+        listener.onEcho = { [heard] in heard.echoes.append(($0, $1)) }
+        listener.onDictation = { [heard] in heard.dictated.append(($0, $1)) }
         listener.onSystemStop = { [heard] in heard.systemStops += 1 }
         listener.onWordsLost = { [heard, listener] in
             heard.lost.append(listener.lostWords)
@@ -150,9 +157,10 @@ private func soon(_ condition: () async -> Bool) async -> Bool {
         }
     }
 
-    /// Talk, then the first speech opens the socket.
-    private func openAndConnect() async throws -> ScriptedSocket {
+    /// Talk, then the first speech opens the socket. `held`: the Talk key stays down.
+    private func openAndConnect(held: Bool = false) async throws -> ScriptedSocket {
         #expect(listener.start() == nil)
+        if held { listener.holdTalk(true) }
         #expect(await soon { await ears.isListening })
         await mic.feed()
         let socket = try #require(sockets.all.first)
@@ -210,6 +218,103 @@ private func soon(_ condition: () async -> Bool) async -> Bool {
         #expect(await soon { heard.sentences.count == 1 })
         #expect(await soon { await !ears.isListening })
         #expect(!listener.micLive)
+    }
+
+    /// Two pauses to think, each long enough for Scribe to end the turn: one request, once the key comes up.
+    @Test func whileTalkIsHeldEverythingSaidIsOneRequest() async throws {
+        store.app.voiceMode = .pushToTalk
+        let socket = try await openAndConnect(held: true)
+        #expect(socket.config.vadSilenceThresholdSecs == ScribeConfig.pushToTalkSilence)
+        #expect(socket.config.commitStrategy == .turnPrediction)
+        await socket.say(.partial("open notes"))
+        await socket.say(.committed("Open Notes."))
+        await socket.say(.partial("and make a new note"))
+        await socket.say(.committed("And make a new note."))
+        await socket.say(.partial("called groceries"))
+        #expect(await soon { listener.partialTranscript == "Open Notes. And make a new note. called groceries" })
+        #expect(heard.sentences.isEmpty && listener.micLive, "nothing ends it while the key is down")
+        await socket.answerCommits(with: "Called groceries.")
+        #expect(await soon { await ears.hasPendingSpeech })
+        listener.finish()
+        #expect(await soon { heard.sentences.count == 1 })
+        #expect(heard.sentences.first?.0 == "Open Notes. And make a new note. Called groceries.")
+        #expect(heard.sentences.first?.1 == true && heard.modes == [.pushToTalk])
+        #expect(await soon { await !ears.isListening })
+        #expect(heard.ends == 0 && !listener.micLive)
+    }
+
+    /// Let go in the silence after the last pause: nothing is left to commit, and what was said runs all the same.
+    @Test func lettingGoAfterAPauseSendsWhatWasSaid() async throws {
+        store.app.voiceMode = .pushToTalk
+        let socket = try await openAndConnect(held: true)
+        await socket.say(.committed("Open Notes."))
+        #expect(await soon { listener.partialTranscript == "Open Notes." })
+        listener.finish()
+        #expect(await soon { heard.sentences.count == 1 })
+        #expect(heard.sentences.first?.0 == "Open Notes.")
+        #expect(heard.ends == 0)
+    }
+
+    @Test func aTapLeavesTheEndToScribe() async throws {
+        store.app.voiceMode = .pushToTalk
+        let socket = try await openAndConnect(held: true)
+        listener.holdTalk(false)
+        await socket.say(.committed("Open Safari."))
+        #expect(await soon { heard.sentences.count == 1 })
+        #expect(!listener.micLive)
+        #expect(await soon { await !ears.isListening })
+    }
+
+    /// The key is held to think for longer than push to talk waits for words. A release that never came (the shortcut was
+    /// changed meanwhile) doesn't leave the mic open for good.
+    @Test func aHeldKeyKeepsTheMicOpenOnlyWhileItIsDown() async throws {
+        store.app.voiceMode = .pushToTalk
+        listener.talkIdle = .milliseconds(150)
+        listener.talkKeyIsDown = { true }
+        let socket = try await openAndConnect(held: true)
+        await socket.say(.committed("Open Notes."))
+        #expect(await soon { !listener.partialTranscript.isEmpty })
+        try await Task.sleep(for: .milliseconds(700))
+        #expect(listener.micLive && heard.sentences.isEmpty)
+        listener.talkKeyIsDown = { false }
+        #expect(await soon { heard.sentences.count == 1 })
+        #expect(await soon { await !ears.isListening })
+    }
+
+    /// The network goes in the middle: the half that was heard isn't what was asked.
+    @Test func aHeldRequestWithAHoleInItComesBackInsteadOfRunning() async throws {
+        store.app.voiceMode = .pushToTalk
+        let socket = try await openAndConnect(held: true)
+        await socket.say(.committed("Delete the old drafts."))
+        await socket.say(.partial("but keep"))
+        #expect(await soon { await ears.hasPendingSpeech })
+        await socket.drop()
+        #expect(await soon { listener.partialTranscript == "Delete the old drafts." })
+        listener.finish()
+        #expect(await soon { heard.ends == 1 })
+        #expect(heard.sentences.isEmpty && heard.unsent == ["Delete the old drafts."])
+        #expect(heard.problems.first??.message.contains("ElevenLabs") == true)
+        // The next request starts clean.
+        let next = try await openAndConnectAgain()
+        await next.say(.committed("Open Safari."))
+        #expect(await soon { heard.sentences.map(\.0) == ["Open Safari."] })
+    }
+
+    @Test func dictationKeepsTheVoiceModesPauseAndSaysWhatWasTakenForAnEcho() async throws {
+        #expect(listener.startDictation() == nil)
+        #expect(await soon { await ears.isListening })
+        await mic.feed()
+        let socket = try #require(sockets.all.first)
+        #expect(await soon { await socket.connected })
+        #expect(socket.config.vadSilenceThresholdSecs == ScribeConfig.openMicSilence, "the open mic's: one on-device model does for both")
+        await socket.say(.committed("Hello there."))
+        #expect(await soon { heard.dictated.count == 1 })
+        await socket.say(.partial("and welcome"))
+        await socket.say(.echo("And welcome back."))
+        #expect(await soon { heard.echoes.count == 1 })
+        #expect(heard.echoes.first?.0 == "And welcome back." && heard.echoes.first?.1 == true)
+        #expect(listener.partialTranscript.isEmpty && listener.micLive && heard.wordsLost == 0)
+        _ = listener.stop()
     }
 
     @Test func scribeIsToldTheLanguageAndTurnPrediction() async throws {

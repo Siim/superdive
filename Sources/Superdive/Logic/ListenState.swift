@@ -12,6 +12,9 @@ import enum SuperdiveCore.TranscriptEvent
 /// - Only a committed sentence becomes a request. Push to talk: one per session, and the mic closes with it. The open mic
 ///   (`staysOpen`): every sentence, and the mic stays live until it is muted, the screen locks, or nothing was said to
 ///   Superdive for a minute. Partials are shown, never run.
+/// - Push to talk with the Talk key held down (`hold`): nothing ends the request but letting go. What is committed at a
+///   pause to think is kept and shown, and handed over in one piece with the rest (`letGo`). A request with a piece
+///   missing (the connection went) never runs: its words go back to the user (`Ending.unsent`).
 /// - Every session has a number. Events from an older one (stopped, or replaced by a newer Talk) are ignored.
 struct ListenState: Equatable {
     enum Phase: Equatable {
@@ -36,6 +39,10 @@ struct ListenState: Equatable {
     enum Ending: Equatable {
         case nothingHeard
         case failed(VoiceProblem)
+        /// All of a held request was in before the mic closed: it runs now.
+        case heard(String, explicit: Bool)
+        /// Only part of what was to be sent was heard: these words, and why not the rest.
+        case unsent(String, VoiceProblem)
     }
 
     /// What one transcript event means (`take`).
@@ -50,8 +57,14 @@ struct ListenState: Equatable {
     }
 
     private(set) var phase = Phase.off
-    /// What Scribe has heard since the last commit. Shown, never acted on.
-    private(set) var partial = ""
+    /// What Scribe has heard since the last commit.
+    private var saying = ""
+    /// What was committed while the Talk key was held.
+    private var kept = ""
+    /// The words of this sentence so far, or of the whole request while Talk is held. Shown, never acted on.
+    var partial: String { VoiceRouting.join(kept, saying) }
+    /// The Talk key is held down, or was until what was said is sent: only letting it go ends the request.
+    private(set) var held = false
     /// The newest session's number.
     private(set) var session = 0
     /// The last error Scribe reported in this session, kept until the session ends.
@@ -73,7 +86,9 @@ struct ListenState: Equatable {
         guard phase == .off else { return nil }
         session += 1
         phase = .opening
-        partial = ""
+        saying = ""
+        kept = ""
+        held = false
         failure = nil
         self.staysOpen = staysOpen
         finishAsked = false
@@ -90,6 +105,19 @@ struct ListenState: Equatable {
         case .finishing: return .finish
         case .off, .live: return .close
         }
+    }
+
+    /// Push to talk's Talk key is held down in the session just opened.
+    mutating func hold() {
+        guard phase != .off, !staysOpen else { return }
+        held = true
+    }
+
+    /// The Talk key came up without sending: it was a tap. Returns whether something was committed meanwhile, which is the
+    /// request then (`finish`).
+    mutating func letGo() -> Bool {
+        held = false
+        return phase == .live && !kept.isEmpty
     }
 
     /// Talk again: stop once the words in flight are committed. Returns whether to flush now; while connecting,
@@ -115,9 +143,9 @@ struct ListenState: Equatable {
     /// mic also while words show, which go: speech on and on (a TV) would otherwise hold it open for good. A session still
     /// connecting or finishing ends by itself.
     mutating func idle(_ id: Int) -> Bool {
-        guard id == session, phase == .live, staysOpen || partial.isEmpty else { return false }
+        guard id == session, phase == .live, !held, staysOpen || partial.isEmpty else { return false }
         phase = .finishing
-        partial = ""
+        saying = ""
         return true
     }
 
@@ -143,17 +171,26 @@ struct ListenState: Equatable {
         guard id == session, phase != .off else { return nil }
         switch event {
         case .partial(let text):
-            partial = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            saying = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        case .echo:
+            saying = ""
         case .committed(let text):
             let sentence = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            // An empty commit is silence: keep listening for the sentence.
-            guard !sentence.isEmpty else { return nil }
+            // An empty commit is silence: keep listening for the sentence. As the mic closes, all there is has been kept.
+            guard !sentence.isEmpty || (phase == .finishing && saying.isEmpty && !kept.isEmpty) else { return nil }
             if staysOpen, phase == .live {
-                partial = ""
+                saying = ""
                 return sentence
             }
+            // Held: more may come. Or a piece of it went missing, and the rest alone may say something else.
+            if held, phase == .live || failure != nil {
+                kept = VoiceRouting.join(kept, sentence)
+                saying = ""
+                return nil
+            }
+            let request = VoiceRouting.join(kept, sentence)
             close()
-            return sentence
+            return request
         case .error(.insufficientAudioActivity, _):
             // Nothing was said: not a failure to show.
             break
@@ -161,7 +198,7 @@ struct ListenState: Equatable {
             if staysOpen {
                 // The open mic's socket went with it: the words it showed are lost. It carries on through anything but
                 // a key or quota problem, which ends it and is what it ends with.
-                partial = ""
+                saying = ""
                 if kind.needsUser { failure = VoiceProblem(kind, detail: detail) }
             } else {
                 failure = VoiceProblem(kind, detail: detail)
@@ -176,15 +213,23 @@ struct ListenState: Equatable {
     /// sentence, was stopped or was replaced; otherwise how it ended.
     mutating func ended(_ id: Int, error: (any Error)? = nil) -> Ending? {
         guard id == session, phase != .off else { return nil }
-        let failure = self.failure
+        let thrown = error.flatMap { $0 is CancellationError ? nil : VoiceProblem($0) }
+        // What the open mic heard by itself isn't the user's to have back.
+        let isSent = finishAsked || !staysOpen
+        let words = isSent ? partial : ""
+        // Words still showing were never committed.
+        let missed = isSent && !saying.isEmpty ? VoiceProblem.cutOff : nil
+        let problem = thrown ?? failure ?? missed
         close()
-        if let error, !(error is CancellationError) { return .failed(VoiceProblem(error)) }
-        return failure.map(Ending.failed) ?? .nothingHeard
+        if words.isEmpty { return problem.map(Ending.failed) ?? .nothingHeard }
+        return problem.map { .unsent(words, $0) } ?? .heard(words, explicit: finishAsked)
     }
 
     private mutating func close() {
         phase = .off
-        partial = ""
+        saying = ""
+        kept = ""
+        held = false
         failure = nil
     }
 }
@@ -196,6 +241,7 @@ struct VoiceProblem: Equatable, Sendable {
     var needsSetup: Bool
 
     static let missingKey = VoiceProblem(message: "Add your ElevenLabs key, or download an on-device speech model, in Setup to use voice.", needsSetup: true)
+    static let cutOff = VoiceProblem(message: "The end of that wasn't heard.", needsSetup: false)
     static let rejectedKey = VoiceProblem(message: "ElevenLabs rejected your key. Replace it in Setup.", needsSetup: true)
 
     init(message: String, needsSetup: Bool) {

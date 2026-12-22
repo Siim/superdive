@@ -110,6 +110,9 @@ final class HUDTestSession: SessionController {
     /// Set by the HUD: the test hands a carried draft back through it, as a voice session that failed would.
     @ObservationIgnored var onDraftReturned: ((String) -> Void)?
     func stopListening() { calls.append("stopListening") }
+    /// Whether Talk was said to be held, and let go after a tap (kept out of `calls`).
+    @ObservationIgnored var holds: [Bool] = []
+    func holdTalk(_ held: Bool) { holds.append(held) }
     func pause() { calls.append("pause") }
     func stop() { calls.append("stop") }
     func resume() { calls.append("resume") }

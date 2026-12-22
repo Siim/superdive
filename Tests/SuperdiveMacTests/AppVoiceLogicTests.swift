@@ -81,6 +81,104 @@ import Testing
         #expect(!afterStop)
     }
 
+    /// A state with session 1 open and the Talk key held down.
+    func holding() -> ListenState {
+        var state = ListenState()
+        _ = state.open()
+        state.hold()
+        _ = state.opened(1)
+        return state
+    }
+
+    /// "Open Notes … and make a new note called groceries", with a pause to think, the key down all the while.
+    @Test func whileTalkIsHeldAPauseEndsNothing() {
+        var state = holding()
+        _ = state.receive(.partial("open notes"), from: 1)
+        let first = state.receive(.committed("Open Notes."), from: 1)
+        #expect(first == nil && state.micLive)
+        #expect(state.partial == "Open Notes.", "what was heard stays in sight")
+        let idle = state.idle(1)
+        #expect(!idle)
+        _ = state.receive(.partial("and make a new"), from: 1)
+        #expect(state.partial == "Open Notes. and make a new")
+        let flush = state.finish()
+        #expect(flush)
+        let request = state.take(.committed("And make a new note called groceries."), from: 1)
+        #expect(request == .sentence("Open Notes. And make a new note called groceries.", explicit: true))
+        #expect(!state.micLive && state.partial.isEmpty)
+    }
+
+    /// All of it was committed before the key came up: there is nothing more to wait for, or the mic just closes.
+    @Test func lettingGoAfterAPauseSendsWhatWasKept() {
+        for emptyCommit in [true, false] {
+            var state = holding()
+            _ = state.receive(.committed("Open Notes."), from: 1)
+            _ = state.receive(.committed("Make a new note."), from: 1)
+            _ = state.finish()
+            if emptyCommit {
+                let request = state.receive(.committed(""), from: 1)
+                #expect(request == "Open Notes. Make a new note.")
+                let ending = state.ended(1)
+                #expect(ending == nil)
+            } else {
+                let ending = state.ended(1)
+                #expect(ending == .heard("Open Notes. Make a new note.", explicit: true))
+            }
+        }
+    }
+
+    /// "Delete the old drafts … (the network goes) … but keep Anna's" must not run as either half.
+    @Test func aHeldRequestWithAPieceMissingNeverRuns() {
+        var state = holding()
+        _ = state.receive(.committed("Delete the old drafts."), from: 1)
+        _ = state.receive(.partial("but keep"), from: 1)
+        _ = state.receive(.error(.connection, ""), from: 1)
+        _ = state.receive(.partial(""), from: 1)
+        _ = state.receive(.partial("please"), from: 1)
+        _ = state.finish()
+        let sent = state.receive(.committed("Please."), from: 1)
+        #expect(sent == nil)
+        guard case .unsent(let words, let problem)? = state.ended(1) else { Issue.record("it ran or went"); return }
+        #expect(words == "Delete the old drafts. Please." && problem.message.contains("Can't reach ElevenLabs"))
+
+        // Its end showed, and no commit came for it.
+        var cut = holding()
+        _ = cut.receive(.committed("Delete the old drafts."), from: 1)
+        _ = cut.receive(.partial("no don't"), from: 1)
+        _ = cut.finish()
+        let ending = cut.ended(1)
+        #expect(ending == .unsent("Delete the old drafts. no don't", .cutOff))
+    }
+
+    @Test func aTapLeavesTheEndToScribe() {
+        var state = holding()
+        let early = state.letGo()
+        #expect(!early && !state.held)
+        let request = state.receive(.committed("Open Safari."), from: 1)
+        #expect(request == "Open Safari.")
+        // Committed before the key was even up: that is the request.
+        var quick = holding()
+        _ = quick.receive(.committed("Stop."), from: 1)
+        let sends = quick.letGo()
+        #expect(sends)
+    }
+
+    @Test func stopForgetsWhatWasKeptAndTheOpenMicHasNoHold() {
+        var state = holding()
+        _ = state.receive(.committed("Delete everything."), from: 1)
+        _ = state.drop()
+        #expect(state.partial.isEmpty && !state.held)
+        _ = state.open()
+        let ending = state.ended(2)
+        #expect(ending == .nothingHeard)
+        var openMic = ListenState()
+        _ = openMic.open(staysOpen: true)
+        openMic.hold()
+        _ = openMic.opened(1)
+        let sentence = openMic.receive(.committed("Open Notes."), from: 1)
+        #expect(sentence == "Open Notes.")
+    }
+
     @Test func anEmptyCommitKeepsListening() {
         var state = listening()
         let silence = state.receive(.committed("  "), from: 1)

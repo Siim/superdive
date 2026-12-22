@@ -10,6 +10,9 @@ public enum TranscriptEvent: Sendable, Equatable {
     case turn(Double)
     /// The final text of one segment. This is what a Request is made of.
     case committed(String)
+    /// A finished segment the user pressed a key to say (`ListenPurpose.isAsked`), left out because the computer had just
+    /// said the same and the microphone hears its speakers. From `Ears`, never from Scribe.
+    case echo(String)
     /// The same segment again with word timings. Only sent with `includeTimestamps`; `.committed` came first.
     case committedWords(String, [ScribeWord])
     /// Something the session survives, e.g. rejected keyterms.

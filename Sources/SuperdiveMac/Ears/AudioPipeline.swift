@@ -11,6 +11,12 @@ public protocol SelfSpeakingAwareAudioSource: AudioCaptureSource {
     func setSelfSpeaking(_ active: Bool) async
 }
 
+/// An audio capture source that knows whether the computer's sound can reach it.
+public protocol SpeakerAwareAudioSource: AudioCaptureSource {
+    /// Whether, within `window`, sound came out in the room, or where it went isn't known; false on headphones.
+    nonisolated func outputInRoom(within window: Duration) -> Bool
+}
+
 /// Live audio from one source as Scribe wants it.
 public struct AudioCapture: Sendable {
     /// 40 ms chunks of 16 kHz mono Int16 little-endian PCM (1280 bytes each). Finishes when the source stops. A gated

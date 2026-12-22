@@ -35,6 +35,16 @@ struct LocalSpeechAndDictationTests {
         return modelDir
     }
 
+    /// The on-device engine ends a request no sooner than Scribe would, also one said without a pause.
+    @Test func theOnDeviceEngineWaitsAsLongAsScribeDoes() {
+        var config = ScribeConfig(vadSilenceThresholdSecs: ScribeConfig.openMicSilence)
+        #expect(LocalSpeechEndpoint(config) == LocalSpeechEndpoint())
+        #expect(LocalSpeechEndpoint().silence == 1.2 && LocalSpeechEndpoint().longest == 30)
+        config.vadSilenceThresholdSecs = ScribeConfig.pushToTalkSilence
+        #expect(LocalSpeechEndpoint(config).silence == 1.5)
+        #expect(LocalSpeechEndpoint(config).longest >= 300)
+    }
+
     // MARK: - LocalSpeechModelManager
 
     @Test func isolatedRootDetectsInstalledModelsAndRemovesCleanly() throws {

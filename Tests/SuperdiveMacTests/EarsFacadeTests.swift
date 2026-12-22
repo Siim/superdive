@@ -64,6 +64,19 @@ private actor FakeAudioSource: AudioCaptureSource {
     }
 }
 
+/// A microphone on headphones, or beside speakers.
+private actor RoomAudioSource: SpeakerAwareAudioSource {
+    private let mic = FakeAudioSource()
+    private let inRoom: Bool
+
+    init(inRoom: Bool) { self.inRoom = inRoom }
+
+    func start() async throws -> AudioCapture { try await mic.start() }
+    func stop() async { await mic.stop() }
+    func feed(_ chunk: Data) async { await mic.feed(chunk) }
+    nonisolated func outputInRoom(within window: Duration) -> Bool { inRoom }
+}
+
 /// A microphone whose `start()` waits until the test lets it go, like the first-use permission prompt. Like
 /// `MicrophoneSource`, a start that the test releases opens the device whatever happened meanwhile, unless `honoursStop`.
 private actor GatedAudioSource: AudioCaptureSource {
@@ -504,6 +517,34 @@ extension Array where Element: Sendable {
         withExtendedLifetime(events) {}
     }
 
+    /// "Open Notes … and make a new note": what sounds finished may only be a pause to think, and push to talk's first
+    /// commit is the whole request. Scribe's own end of turn, or its silence, ends it. The others commit early as before.
+    @Test func onlyPushToTalkLeavesTheEndToScribe() async throws {
+        for purpose in [ListenPurpose.request, .openMic, .dictation] {
+            let mic = FakeAudioSource()
+            let factory = SessionFactory()
+            let ears = makeEars(factory, mic: mic)
+            let events = try await ears.listen(purpose: purpose)
+            await mic.signal(.gateOpened)
+            await mic.signal(.speechStarted(at: .now))
+            await mic.feed(loud)
+            let session = try #require(factory.sessions.first)
+            #expect(await eventually { await session.connected })
+            await session.emit(.partial("Open Notes."))
+            await session.emit(.turn(0.97))
+            #expect(await eventually { await ears.hasPendingSpeech })
+            await mic.signal(.speechStopped(at: .now))
+            if purpose == .request {
+                try await Task.sleep(for: .milliseconds(1500))
+                #expect(await session.commits == 0)
+            } else {
+                #expect(await eventually(checks: 1000) { await session.commits == 1 }, "\(purpose)")
+            }
+            await ears.stopListening(flush: false)
+            withExtendedLifetime(events) {}
+        }
+    }
+
     @Test func speechAgainOrAnUnfinishedClauseIsNotCommitted() async throws {
         let mic = FakeAudioSource()
         let factory = SessionFactory()
@@ -562,6 +603,91 @@ extension Array where Element: Sendable {
         #expect(await collector.value == [.started, .partial("welcome back to the channel"), .partial(""),
                                           .committed("Stop."), .committed("Pause this video.")],
                 "a stop is never taken for echo, and talking over the video gets through")
+    }
+
+    /// What the microphone hears of a sentence the computer has just said, `inRoom` or on headphones.
+    private func echo(_ purpose: ListenPurpose, inRoom: Bool) async throws -> [TranscriptEvent] {
+        let mic = RoomAudioSource(inRoom: inRoom)
+        let computer = FakeAudioSource()
+        let factory = SessionFactory()
+        let ears = Ears(microphone: mic, computer: computer, makeSession: factory.make)
+        try await ears.overhear(enabled: true)
+        await computer.feed(loud)
+        #expect(await eventually { factory.sessions.count == 1 })
+        let heard = try #require(factory.sessions.first)
+        #expect(await eventually { await heard.connected })
+        await heard.emit(.committed("Can we meet on Thursday at three?"))
+        #expect(await eventually { await ears.recentTranscript() != nil })
+        let recorder = Recorder()
+        let collector = collect(try await ears.listen(purpose: purpose), into: recorder)
+        await mic.feed(loud)
+        #expect(await eventually { factory.sessions.count == 2 })
+        let spoken = try #require(factory.sessions.last)
+        #expect(await eventually { await spoken.connected })
+        await spoken.emit(.partial("can we meet"))
+        await spoken.emit(.committed("Can we meet on Thursday at three?"))
+        await spoken.emit(.committed("Yes, that works."))
+        await spoken.emit(.partial("last"))
+        #expect(await eventually(checks: 1000) { recorder.all.last == .partial("last") })
+        await ears.stopListening(flush: false)
+        try await ears.overhear(enabled: false)
+        return await collector.value.filter { $0 != .started && $0 != .partial("can we meet") && $0 != .partial("last") }
+    }
+
+    /// Repeating to a text field what was just said in a call, on headphones: the microphone can't have heard the computer.
+    @Test func onHeadphonesWhatTheUserPressedAKeyToSayIsNeverAnEcho() async throws {
+        let question = TranscriptEvent.committed("Can we meet on Thursday at three?")
+        let answer = TranscriptEvent.committed("Yes, that works.")
+        for purpose in [ListenPurpose.dictation, .request] {
+            #expect(try await echo(purpose, inRoom: false) == [question, answer])
+            #expect(try await echo(purpose, inRoom: true) == [.echo("Can we meet on Thursday at three?"), answer], "and it is said")
+        }
+        // The open mic hears whatever is in the room, and a USB or Bluetooth output may be a speaker in it.
+        #expect(try await echo(.openMic, inRoom: false) == [.partial(""), answer])
+    }
+
+    /// Words said with a key pressed that the socket took with it: push to talk and Dictate hear that some are missing.
+    @Test func wordsLostWithTheSocketAreSaidWhenTheyWereAskedFor() async throws {
+        for purpose in [ListenPurpose.request, .dictation, .openMic] {
+            let mic = FakeAudioSource()
+            let factory = SessionFactory()
+            let ears = makeEars(factory, mic: mic)
+            let collector = collect(try await ears.listen(purpose: purpose))
+            await mic.feed(loud)
+            let session = try #require(factory.sessions.first)
+            #expect(await eventually { await session.connected })
+            await session.emit(.partial("but keep"))
+            #expect(await eventually { await ears.hasPendingSpeech })
+            await session.end()
+            #expect(await eventually { await !ears.hasPendingSpeech })
+            await ears.stopListening(flush: false)
+            let lost: [TranscriptEvent] = purpose.isAsked ? [.error(.connection, ""), .partial("")] : [.partial("")]
+            #expect(await collector.value == [.started, .partial("but keep")] + lost, "\(purpose)")
+        }
+    }
+
+    /// Talk let go after a pause: audio went out since the last commit, but no speech was in it. Scribe says so, and
+    /// nothing more is waited for.
+    @Test func lettingGoAfterSilenceDoesNotWaitForWords() async throws {
+        let mic = FakeAudioSource()
+        let factory = SessionFactory()
+        let ears = makeEars(factory, mic: mic)
+        await ears.setFlushTimeout(Starved.patience)
+        let collector = collect(try await ears.listen(purpose: .request))
+        await mic.feed(loud)
+        let session = try #require(factory.sessions.first)
+        #expect(await eventually { await session.connected })
+        await session.emit(.committed("Open Notes."))
+        #expect(await eventually { await session.sent.count == 1 })
+        await mic.feed(silent)
+        #expect(await eventually { await session.sent.count == 2 })
+        let stopping = Task { await ears.stopListening() }
+        #expect(await eventually { await session.commits == 1 })
+        let asked = ContinuousClock.now
+        await session.emit(.error(.insufficientAudioActivity, ""))
+        await stopping.value
+        #expect(ContinuousClock.now - asked < Starved.lag)
+        #expect(await collector.value == [.started, .committed("Open Notes."), .error(.insufficientAudioActivity, "")])
     }
 
     @Test func aSourceThatRunsOutCommitsItsLastWordsAndEnds() async throws {

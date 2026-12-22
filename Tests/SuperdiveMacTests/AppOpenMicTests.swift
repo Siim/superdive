@@ -291,6 +291,17 @@ import SuperdiveCore
         #expect(VoiceRouting.secondaryLanguages(primarySetting: "et", secondarySetting: "auto", preferred: ["et-EE"]).isEmpty)
     }
 
+    @Test func pushToTalkWaitsLongerForAPauseThanTheOpenMic() {
+        func config(_ staysOpen: Bool) -> ScribeConfig {
+            VoiceRouting.micConfig(staysOpen: staysOpen, model: ServiceSettings().scribeModel, primarySetting: "et",
+                                   secondarySetting: "en", preferred: ["en"])
+        }
+        #expect(config(true).vadSilenceThresholdSecs == 1.15 && config(false).vadSilenceThresholdSecs == 1.5)
+        var same = config(false)
+        same.vadSilenceThresholdSecs = 1.15
+        #expect(same == config(true), "and nothing else")
+    }
+
     @Test func openMicConfigUsesV3LiveMultilingualRulesAndProtectsV2() {
         let v3Auto = VoiceRouting.openMicConfig(
             model: ScribeConfig.v3LiveModel,
@@ -562,6 +573,7 @@ private func until(_ condition: () -> Bool) async {
         #expect(session.calls == ["startListening"])
         hud.talkReleased(at: start + .milliseconds(900))
         #expect(session.calls == ["startListening", "stopListening"], "held while speaking: letting go sends")
+        #expect(session.holds == [true], "nothing else ends the request while the key is down")
     }
 
     @Test func pushToTalksQuickTapStillToggles() {
@@ -571,6 +583,7 @@ private func until(_ condition: () -> Bool) async {
         hud.talkPressed(at: start)
         hud.talkReleased(at: start + .milliseconds(120))
         #expect(session.calls == ["startListening"], "a tap leaves the mic open")
+        #expect(session.holds == [true, false], "and the request to end by itself")
         hud.talkPressed(at: start + .seconds(3))
         #expect(session.calls == ["startListening", "stopListening"], "the second press sends at once")
         hud.talkReleased(at: start + .seconds(4))
@@ -593,7 +606,7 @@ private func until(_ condition: () -> Bool) async {
         session.micStaysOpen = false
         let start = ContinuousClock.now
         hud.talkPressed(at: start)
-        session.micLive = false // Scribe committed the sentence while Talk was held (or Escape twice dropped it)
+        session.micLive = false // Escape twice dropped it
         hud.talkReleased(at: start + .seconds(2))
         #expect(session.calls == ["startListening"])
     }
@@ -604,6 +617,7 @@ private func until(_ condition: () -> Bool) async {
         #expect(session.calls == ["unmute"])
         hud.talkReleased(at: start + .seconds(2))
         #expect(session.calls == ["unmute"], "a long press still only unmutes")
+        #expect(!session.holds.contains(true))
     }
 
     @Test func talkFromTheFieldSwitchesToVoice() {

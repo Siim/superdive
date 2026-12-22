@@ -57,6 +57,9 @@ protocol SessionController: AnyObject {
     func submit(_ request: String, origin: RequestOrigin)
     /// Opens the mic. Committed speech is submitted by the controller itself.
     func startListening()
+    /// Push to talk: the Talk key is held down, right after `startListening` (until `stopListening`), or came up again after
+    /// a tap. While it is held, nothing ends the request.
+    func holdTalk(_ held: Bool)
     /// Closes the mic once the words still in flight are committed, and submits that sentence. Partial text is never
     /// submitted.
     func stopListening()
@@ -162,6 +165,7 @@ extension SessionController {
     func submit(_ request: String, origin: RequestOrigin) { submit(request) }
     func pauseToCorrect() { pause() }
 
+    func holdTalk(_ held: Bool) {}
     func startDictation() {}
     func stopDictation() {}
 

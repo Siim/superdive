@@ -626,15 +626,21 @@ final class LiveSessionController: SessionController {
             self?.handleDictatedText(text, isFinal: isFinal)
         }
         listener.onDictationPartial = { [weak self] partial in self?.dictationHeard(partial) }
+        listener.onEcho = { [weak self] _, isDictation in
+            if !isDictation { self?.show(VoiceRouting.echoNotice) }
+        }
         listener.onEnd = { [weak self] problem in
             guard let self else { return }
+            let unsent = self.dictationRunActive ? "" : self.listener.unsentWords
             // A draft carried into voice that no sentence took goes back to the text field (Stop, mute and the screen
-            // locking have dropped it already).
-            if let draft = self.voice.sessionEnded() { self.onDraftReturned?(draft) }
+            // locking have dropped it already), and so does a request that wasn't heard to its end: half of it mustn't run.
+            let draft = VoiceRouting.join(self.voice.sessionEnded() ?? "", unsent)
+            if !draft.isEmpty { self.onDraftReturned?(draft) }
             self.listeningEnded()
             if self.dictationRunActive {
                 self.finishDictationRun(problem: problem)
-            } else if let problem {
+            } else if var problem {
+                if !unsent.isEmpty { problem.message += " What was heard is in the text field: press Type." }
                 self.resumeOpenMicAfterDictation = false
                 self.voiceFailed(problem)
             } else if self.resumeOpenMicAfterDictation {
@@ -1060,6 +1066,10 @@ final class LiveSessionController: SessionController {
             voice.dropDraft()
             return voiceFailed(problem)
         }
+    }
+
+    func holdTalk(_ held: Bool) {
+        listener.holdTalk(held)
     }
 
     /// Dictate: listens continuously and streams committed phrases directly into the focused text field without
