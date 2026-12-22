@@ -34,7 +34,7 @@ A blazing-fast, native macOS Liquid Glass approximation of OpenAI's Skydive — 
 2. Open `Superdive.dmg` and drag **Superdive** into **Applications**.
 3. Launch Superdive — the Liquid Glass setup assistant walks through Screen Recording and Accessibility permissions and lets you paste your keys into the Keychain.
 
-From then on it keeps itself up to date: new versions are signed, download in the background, and install only when nothing is running and you've been away for five minutes ([Updates](docs/user-guide.md#updates)).
+From version 0.3.0 on (the next one), Superdive keeps itself up to date: new versions are signed, download in the background, and install when nothing is running and you've been away for five minutes ([Updates](docs/user-guide.md#updates)). Older versions need one more download by hand.
 
 ---
 
@@ -79,12 +79,12 @@ Simple commands (*"open Safari"*, *"click Compose"*, *"scroll down"*, *"copy"*, 
 ## Staying in control
 
 - Move your mouse while it acts, or press a key (one Escape alone only arms the stop): Superdive pauses at once and goes on only when you press Resume (or, if you turn it on in Settings, once you let go for a few seconds).
-- Press Stop or Escape twice (within 1.0 seconds) to stop, at any moment. Talk never stops a task: with the open mic, the default voice mode, it mutes or unmutes; with push to talk it starts listening (during a task it pauses the task for a spoken correction) and, pressed again, sends what you said.
-- Sending, deleting, paying and posting show a review card as soon as the step is located. By default, first-plan cards count down for 5 seconds and go ahead unless you cancel; payments, new recipients, multi-item deletes, re-plans and sensitive apps always wait for your explicit OK ([Safety](docs/safety.md#review-rules)). In terminals, password managers and System Settings every click, key press and typed text waits for your explicit OK.
+- Press Stop or Escape twice (within 1.0 seconds) to stop, at any moment (in background mode only while that app or the HUD is in front; the HUD's Stop button always works). Talk never stops a task: with the open mic, the default voice mode, it mutes or unmutes; with push to talk it starts listening (during a task it pauses the task for a spoken correction) and, pressed again, sends what you said.
+- Sending, deleting, paying and posting show a review card as soon as the step is located. By default, cards count down for 5 seconds and go ahead unless you cancel; payments, new recipients, multi-item deletes, steps that go beyond what you asked, and sensitive apps always wait for your explicit OK ([Safety](docs/safety.md#review-rules)). In terminals, password managers and System Settings every click, key press and typed text waits for your explicit OK.
 - Settings › Staying in control has three choices: **Ask me every time**, **Count down, then go ahead** (the default) and **Never ask (fully automatic)**. Fully automatic skips every review card and bring-forward prompt, sensitive apps included; the hard refusals (shell commands that wipe folders, disk erase, admin commands, macOS's own password prompts) still apply. Use it only when you are watching.
 - Superdive never reads or types into password fields, and pauses while one is active.
 - In background mode (optional, off by default in Settings › Background mode): only input in that app pauses Superdive, the HUD's Stop button always works, and Superdive never types into the app you're in.
-- Screen frames and audio stay in memory. The one exception is when Superdive has to run Codex through `codex exec` (a Codex without `app-server`, or when the check for it fails): the screenshot then goes in a private temporary file that is deleted when Codex returns.
+- Superdive never saves screen frames or audio to disk. While a task runs, frames go to Jev (or the engine you picked) and to your Brain, and speech goes to ElevenLabs unless you use on-device speech ([who gets what](docs/privacy.md)). The one time a picture touches your disk is when Superdive has to run Codex through `codex exec` (a Codex without `app-server`, or when the check for it fails): the screenshot then goes in a private temporary file that is deleted when Codex returns.
 - The Brain runs through your own signed-in Claude Code, Codex or Antigravity, so its data and training settings are your account's. See [Privacy](docs/privacy.md).
 
 ## Guides

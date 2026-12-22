@@ -13,7 +13,7 @@ For what Superdive will and won't do, see [Safety](safety.md). For what leaves y
 - A Brain: Claude Code, Codex or Antigravity, installed and signed in on this Mac. Superdive runs it through its command-line tool, with your own account.
   - Claude Code: install it from claude.com/code, then run `claude` once in Terminal to sign in.
   - Codex: install it from developers.openai.com/codex, then run `codex login` in Terminal.
-  - Antigravity: install it from antigravity.google and keep the app open. It plans from text only, without a screenshot.
+  - Antigravity: install it from antigravity.google. With its `agy` command-line tool, it gets a screenshot with each plan, as Claude Code and Codex do. Without `agy`, keep the Antigravity app open: it then plans from text only.
 - For voice only: an ElevenLabs API key and the microphone.
 
 ### Build and open the app
@@ -226,7 +226,7 @@ The Reflexes are the fast checks that find controls and confirm each step. Pick 
 |---|---|---|---|
 | **Jev (Cloud)**, the default | A Jev key | About 170–210 ms | Fastest and most reliable in daily use. Multi-step planning still runs through your Brain. |
 | **Groq (Fast Cloud)**, experimental | A Groq API key | About 0.4–0.9 s | `qwen/qwen3.8-27b` (default) or `qwen/qwen3.6-27b`. Also runs the Instant Fast Planner. |
-| **Built-in Local (MLX)** | A one-time model download (about 2–16 GB) | About 1.2–2.3 s with Qwen3-VL 4B | Screenshots stay on this Mac. **Unified** (one model, Qwen3-VL 4B by default) is the most accurate; **Dual-Model Turbo** is faster but its small Gemma 4 E2B reflex model often misreads the screen. |
+| **Built-in Local (MLX)** | A one-time model download (about 2–16 GB) | About 1.2–2.3 s with Qwen3-VL 4B | Screenshots for these checks stay on this Mac; the Brain still gets one when it plans, and until the model is downloaded the checks go to Jev if you have a Jev key. **Unified** (one model, Qwen3-VL 4B by default) is the most accurate; **Dual-Model Turbo** is faster but its small Gemma 4 E2B reflex model often misreads the screen. |
 | **Ollama / Local Server** | An Ollama server with a vision model (such as `qwen3-vl:4b`) | Depends on your hardware | Click **Detect Local Models** to refresh. |
 
 Times are from `superdive benchmark` on an M3 Max; yours will differ. With Groq, Local MLX or Ollama selected and no model ready, Superdive falls back to Jev when you have a Jev key.
