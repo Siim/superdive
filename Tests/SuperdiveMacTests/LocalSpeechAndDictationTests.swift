@@ -324,7 +324,7 @@ struct LocalSpeechAndDictationTests {
         let pasteboard = clipboard(holding: "copied earlier")
         defer { pasteboard.releaseGlobally() }
         var app: Task<String?, Never>?
-        let taken = await DictationInserter.paste("dictated", on: pasteboard, limit: .seconds(10)) {
+        let taken = await DictationInserter.paste("dictated", on: pasteboard, limit: Starved.patience) {
             app = Task { @MainActor in
                 try? await Task.sleep(for: .milliseconds(400))
                 return pasteboard.string(forType: .string)

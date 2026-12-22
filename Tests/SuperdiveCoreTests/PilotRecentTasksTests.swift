@@ -219,7 +219,7 @@ import Testing
         #expect(recap?.reply == "The email to Anna is sent.", "the reply the user was shown")
         #expect(recap?.steps == ["Click the New Message button"])
         #expect(recap?.window == "Budget review")
-        #expect(recap.map { $0.secondsAgo < 5 } == true)
+        #expect(recap.map { .seconds($0.secondsAgo) < Starved.hang } == true)
     }
 
     /// A task the user declined or stopped leaves ONLY a wordless tombstone (no request words, steps, reply, app or

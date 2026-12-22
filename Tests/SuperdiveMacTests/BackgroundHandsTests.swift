@@ -9,6 +9,16 @@ import Testing
 
 // MARK: - Test doubles
 
+/// Runs a task beside the threads that all tasks share, one per processor core, so a test may block it.
+private final class OwnThreads: TaskExecutor {
+    private let queue = DispatchQueue(label: "superdive.tests.own-threads", attributes: .concurrent)
+
+    func enqueue(_ job: consuming ExecutorJob) {
+        let job = UnownedJob(job)
+        queue.async { job.runSynchronously(on: self.asUnownedTaskExecutor()) }
+    }
+}
+
 /// Records every event `BackgroundHands` posts via `ProcessEventPoster`, without sending anything to macOS.
 private final class RecordingProcessPoster: ProcessEventPoster {
     struct Posted: Sendable, Equatable {
@@ -770,7 +780,8 @@ private struct Harness: @unchecked Sendable {
 
     /// A busy app takes the keys in late: putting the text in another way by then would write it twice.
     @Test func keysAnAppTakesInLateAreNotFollowedByTheSameTextAgain() async throws {
-        let h = Harness(config: Harness.fastConfig(keyVerifyTimeout: BackgroundHands.Config().keyVerifyTimeout))
+        #expect(BackgroundHands.Config().keyVerifyTimeout >= .milliseconds(500), "longer than the app below takes")
+        let h = Harness(config: Harness.fastConfig(keyVerifyTimeout: Starved.patience))
         let tree = h.calculator.tree
         let field = SendableAX(raw: tree.add("AXTextField", parent: h.calculator.window,
                                              frame: CGRect(x: 170, y: 470, width: 150, height: 24), identifier: "slow", value: ""))
@@ -1286,12 +1297,13 @@ private struct Harness: @unchecked Sendable {
                     await h.hands.sentinel.checkOnce()
                     latched.signal()
                 }
-                _ = latched.wait(timeout: .now() + 10)
+                _ = latched.wait(timeout: .now() + .seconds(Int(Starved.patience.components.seconds)))
                 h.calculator.tree.focusedApplication = 77
             }
         }
         do {
-            try await h.hands.postKeys(text: "hello")
+            // On a thread of its own: the wait above holds it, and the watch needs one of the few that tasks share.
+            try await withTaskExecutorPreference(OwnThreads()) { try await h.hands.postKeys(text: "hello") }
             Issue.record("typing should have stopped")
         } catch let stolen as FocusStolen {
             #expect(stolen.endingMessage == "Calculator took your keyboard while Superdive worked in it in the background. "
@@ -1393,7 +1405,7 @@ private struct Harness: @unchecked Sendable {
     // Rule 8: Wait for user-held modifiers and mouse buttons; timeout -> NeedsForeground.
 
     @Test func rule8WaitsForUserHeldModifiersToReleaseThenPostsKeysCleanly() async throws {
-        let h = Harness(config: Harness.fastConfig(modifierTimeout: .seconds(3)))
+        let h = Harness(config: Harness.fastConfig(focusTimeout: Starved.patience, modifierTimeout: Starved.patience))
         let field = h.calculator.tree.add("AXTextField", parent: h.calculator.window,
                                           frame: CGRect(x: 170, y: 470, width: 150, height: 24), identifier: "f")
         h.calculator.tree.set(h.calculator.tree.app, AX.focusedUIElement, field)

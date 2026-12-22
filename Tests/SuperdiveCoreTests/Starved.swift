@@ -10,6 +10,9 @@ import Synchronization
 /// Starvation makes things late by some amount rather than stretching every duration, so tests add to their numbers
 /// instead of scaling them. Best is no clock at all: a gate, a clock of the test's own, or `eventually`. Where the clock is
 /// the point:
+/// - Nothing may hold a thread while it waits (a semaphore, `Thread.sleep`): all tasks share one per core, and one test that
+///   held one stopped the others for 10 s on a 3-core runner. `LIBDISPATCH_COOPERATIVE_POOL_STRICT=1` leaves them a single
+///   thread, so such a test hangs on any Mac.
 /// - Waiting for something to happen polls for up to `patience`, so a slow runner only makes the wait longer, and
 ///   only a broken test waits the whole time.
 /// - An upper bound on how long something took is `hang`, and the wrong ending it guards against takes `never` (a fake that

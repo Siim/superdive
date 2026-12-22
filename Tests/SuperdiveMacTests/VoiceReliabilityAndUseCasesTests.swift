@@ -71,7 +71,7 @@ import SuperdiveCore
         let socket = CommitTrackingSocket()
         let ears = Ears(microphone: mic, computer: computer) { _ in socket }
         await ears.setGateClosedCommitGrace(.milliseconds(40))
-        await ears.setIdleSocketTimeout(.seconds(30))
+        await ears.setIdleSocketTimeout(Starved.never)
 
         let stream = try await ears.listen()
         let committed = Mutex<[String]>([])
@@ -93,12 +93,14 @@ import SuperdiveCore
         // After 2 s of silence, SpeechGate closes and stops sending audio to Scribe.
         await mic.emit(.gateClosed)
 
-        // Ears must commit automatically within ~40 ms instead of hanging for 30 s!
-        let gotCommit = await waitUntil(within: .seconds(1)) {
+        // Ears must commit by itself after ~40 ms, not when the idle socket closes.
+        let gotCommit = await waitUntil(within: Starved.hang) {
             committed.withLock { $0 == ["open YouTube and play lofi"] }
         }
         #expect(gotCommit, "pending transcript should commit promptly when speech gate closes")
-        #expect(await socket.commits == 1)
+        // On a starved Mac the turn's own commit can be due at the same time. Scribe answers the second with "nothing to
+        // commit", which Ears takes for what it is.
+        #expect((1...2).contains(await socket.commits))
         await ears.stopListening(flush: false)
     }
 

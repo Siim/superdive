@@ -166,7 +166,7 @@ import Testing
         // Give `staticFallbackDelay` plenty of headroom so a starved CI runner can't fire the static fallback
         // before the 15 ms sleep below ingests frame 2.
         let waiterTask = Task {
-            try await store.waitForFrame(after: t1, staticFallbackDelay: .seconds(10))
+            try await store.waitForFrame(after: t1, staticFallbackDelay: Starved.never)
         }
         try await Task.sleep(for: .milliseconds(15))
 

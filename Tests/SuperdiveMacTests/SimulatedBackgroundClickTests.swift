@@ -753,9 +753,9 @@ private final class Box<Value: Sendable>: Sendable {
             userPIDs: { [77] },
             areModifiersOrButtonsHeld: { held.value },
             clickHold: .zero,
-            verificationWindow: .seconds(2),
+            verificationWindow: Starved.patience,
             verificationPollInterval: .milliseconds(5),
-            modifierWaitTimeout: .seconds(2),
+            modifierWaitTimeout: Starved.patience,
             modifierPollInterval: .milliseconds(5)
         )
         try await clicker2.click(makeRequest())

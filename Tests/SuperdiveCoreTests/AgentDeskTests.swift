@@ -122,7 +122,7 @@ import Testing
     @Test func aCallGoesAheadWhenTheUserIsDoneInTime() async throws {
         host.activity.set("The user is talking to Superdive.")
         var timing = AgentDesk.Timing.quick
-        timing.patience = .seconds(10)
+        timing.patience = Starved.patience
         let client = await connect(timing)
         await client.call("do", ["task": "x"], id: 1)
         #expect(await client.answer(to: 1, within: .milliseconds(50)) == nil)
@@ -139,7 +139,7 @@ import Testing
 
     @Test func twoClientsTakeTurnsAndOnlyLookAtOnce() async throws {
         var timing = AgentDesk.Timing.quick
-        timing.patience = .seconds(10)
+        timing.patience = Starved.patience
         let desk = AgentDesk(host: host, timing: timing)
         let claude = ScriptedClient(desk: desk), codex = ScriptedClient(desk: desk)
         await claude.shakeHands(name: "claude-code")
