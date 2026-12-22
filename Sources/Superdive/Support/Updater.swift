@@ -1,6 +1,8 @@
 import AppKit
 import Observation
 import Sparkle
+import SuperdiveMac
+import enum SuperdiveCore.SuperdiveError
 
 /// Keeps Superdive up to date with Sparkle: a daily look at the signed feed on GitHub, a download in the background, and
 /// an install that waits for a quiet moment (`UpdateClock`) instead of interrupting.
@@ -11,6 +13,8 @@ final class Updater: NSObject {
     private(set) var ready: String?
     /// A version found by the daily look while automatic installs are off. The menu says so; no window pops up.
     private(set) var available: String?
+    /// The last downloaded version that was refused because it isn't this copy's developer's.
+    private(set) var refused: String?
 
     /// Whether Superdive looks for new versions by itself.
     var checksAutomatically: Bool {
@@ -33,6 +37,7 @@ final class Updater: NSObject {
     @ObservationIgnored private var install: (() -> Void)?
     @ObservationIgnored private var asked = false
     @ObservationIgnored private var watching: Task<Void, Never>?
+    @ObservationIgnored private var checkingLater: Task<Void, Never>?
 
     /// Nil outside an app bundle (a bare `swift run` has nothing to replace).
     init?(quiet: Double, moment: @escaping @MainActor () -> UpdateMoment,
@@ -64,6 +69,8 @@ final class Updater: NSObject {
     func stop() {
         watching?.cancel()
         watching = nil
+        checkingLater?.cancel()
+        checkingLater = nil
     }
 
     fileprivate func hold(version: String, asked: Bool, install: @escaping () -> Void) {
@@ -94,6 +101,26 @@ final class Updater: NSObject {
         if available != version { available = version }
     }
 
+    /// Runs the look that came at a bad moment as soon as Superdive has nothing to do.
+    fileprivate func checkWhenQuiet() {
+        checkingLater?.cancel()
+        checkingLater = Task { [weak self] in
+            repeat {
+                try? await Task.sleep(for: .seconds(30))
+            } while !Task.isCancelled && self?.isBusy == true
+            guard !Task.isCancelled, let updater = self?.controller.updater, !updater.sessionInProgress else { return }
+            updater.checkForUpdatesInBackground()
+        }
+    }
+
+    /// The archive of `version` is downloaded and goes to Sparkle's installer next (`UpdateVetting`).
+    fileprivate func vet(version: String, signature: String) {
+        guard let vetting = UpdateVetting.ofThisCopy(), let bundleID = Bundle.main.bundleIdentifier else { return }
+        let refusal = vetting.clear(UpdateVetting.downloads(bundleID: bundleID), signature: signature)
+        refused = refusal == nil ? nil : version
+        if let refusal { NSLog("Refused the update to %@: %@", version, String(describing: refusal)) }
+    }
+
     fileprivate var isBusy: Bool { moment().isBusy }
     fileprivate func relaunching(to version: String) { willRelaunch(version) }
 
@@ -109,6 +136,20 @@ final class Updater: NSObject {
 @MainActor
 private final class UpdaterEvents: NSObject, SPUUpdaterDelegate, @preconcurrency SPUStandardUserDriverDelegate {
     weak var owner: Updater?
+
+    // The daily look may end in `vet`, which holds the main thread for a moment: never in the middle of anything.
+    func updater(_ updater: SPUUpdater, mayPerform updateCheck: SPUUpdateCheck) throws {
+        guard updateCheck == .updatesInBackground, let owner, owner.isBusy else { return }
+        owner.checkWhenQuiet()
+        throw SuperdiveError.refused("Superdive is busy. It looks for a new version once it isn't.")
+    }
+
+    // Sparkle checks the update key, not who made the app inside. This is the last moment to look: from here on, quitting
+    // Superdive installs it.
+    func updater(_ updater: SPUUpdater, willExtractUpdate item: SUAppcastItem) {
+        let enclosure = item.propertiesDictionary["enclosure"] as? [String: Any]
+        owner?.vet(version: item.displayVersionString, signature: enclosure?["sparkle:edSignature"] as? String ?? "")
+    }
 
     // A downloaded update: Superdive picks the moment.
     func updater(_ updater: SPUUpdater, willInstallUpdateOnQuit item: SUAppcastItem,

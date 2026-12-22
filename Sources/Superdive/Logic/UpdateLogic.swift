@@ -87,10 +87,16 @@ enum UpdateCopy {
         return check
     }
 
+    static func refused(_ version: String) -> String {
+        "Superdive \(version) was downloaded but not installed: Superdive couldn't confirm that it comes from the developer of this copy."
+    }
+
     static func updated(to version: String) -> String { "Updated to Superdive \(version)." }
 
-    static let footer = "Once a day, Superdive asks GitHub whether there is a new version. GitHub sees your IP address and Superdive's version, nothing else. "
-        + "A new version installs only when nothing is running and you've been away for five minutes, then opens as you left it."
+    static let footer = "Looking for new versions asks GitHub once a day. GitHub sees what any download shows it: your IP address, the "
+        + "versions of Superdive and its updater, and your language. Nothing about how you use Superdive is sent. "
+        + "Installed automatically, a new version waits until nothing is running and you've been away for five minutes, then opens as you "
+        + "left it. Quitting Superdive installs it too, and the menu can do it at once."
 
     static func releaseNotes(for version: String) -> URL? {
         URL(string: "https://github.com/Siim/superdive/releases/tag/v\(version)")
