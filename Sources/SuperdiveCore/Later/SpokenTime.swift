@@ -134,6 +134,14 @@ public enum SpokenTime {
         return words.count == 1 && Days.english.contains(words[0]) && !Days.plural.contains(words[0])
     }
 
+    /// "Send the report | at four | to Karin": an hour in the middle. "At 20 degrees" is none.
+    static func saysAnHour(_ words: [String]) -> Bool {
+        words.indices.dropLast().contains { index in
+            guard ["at", "kell", "kella", "kl"].contains(words[index]), Clock.read(words[(index + 1)...].prefix(1), said: true, hasDay: false) != nil else { return false }
+            return index + 2 == words.count || !["degrees", "percent", "%", "kraadi", "protsenti", "protsendi"].contains(words[index + 2])
+        }
+    }
+
     /// The word names a day, a part of one or a part of the week.
     static func isDayOrPart(_ word: String) -> Bool {
         Days.named[word] != nil || PartOfDay.named[word] != nil || PartOfDay.habitual[word] != nil || daysOfAWeek.contains(word)
@@ -481,7 +489,7 @@ public enum SpokenTime {
                     (date, partOfDay, isPartOfThatDay) = (today, part, true)
                     return 2
                 }
-                if ["weekday", "weekdays", "tööpäev", "tööpäeval", "tööpäeviti"].contains(word) {
+                if ["weekday", "weekdays", "tööpäev", "tööpäeva", "tööpäeval", "tööpäevadel", "tööpäeviti", "argipäeviti"].contains(word) {
                     every = true; days = Recurrence.weekdays; return 1
                 }
                 if ["weekend", "weekends", "nädalavahetus", "nädalavahetusel", "nädalavahetuseti"].contains(word) {
@@ -506,6 +514,8 @@ public enum SpokenTime {
             // "Monday and Thursday", "esmaspäeval ja neljapäeval"
             if ["and", "ja"].contains(word), days != nil, let next, Days.named[next] != nil { return 1 }
             // "on the 1st of every month", "iga kuu 1. kuupäeval"
+            // "Every week on Friday", "iga nädala reedel"
+            if every, days == nil, ["week", "nädal", "nädala"].contains(word), let next, next == "on" || Days.named[next] != nil { return 1 }
             if every, ["month", "kuu", "kuul"].contains(word), monthDay == nil {
                 // "Every month on the 5th", "every month on day 5"
                 let day = words.dropFirst().drop { ["on", "the", "day"].contains($0) }

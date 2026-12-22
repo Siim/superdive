@@ -35,6 +35,13 @@ enum Sending {
             let keys = words.keys
             guard keys.count > 1 else { return }
             hasAThing = determiners.contains(keys[1])
+            if !hasAThing, let start = keys.indices.dropFirst(2).prefix(2).first(where: { determiners.contains(keys[$0]) }), start == 2 || words.isName(2) {
+                // "Send Karin the report". "Send Anna a message" has no words yet: the time may be one of them.
+                isAMessage = keys[start...].contains(where: letters.contains)
+                hasAThing = !isAMessage && keys.count - start <= 5 && !keys[start...].contains { notInARecipient.contains($0) || LaterGrammar.verbs.contains($0) }
+                hasMore = words.pauses.dropFirst().dropLast().contains(true) || isAMessage && keys.last.map(letters.contains) != true
+                return
+            }
             let to = keys.firstIndex(of: "to") ?? keys.count
             // "The message draft" is a draft.
             let letter = keys[1..<to].indices.first { letters.contains(keys[$0]) && !($0 + 1 < to && copies.contains(keys[$0 + 1])) }
@@ -112,7 +119,7 @@ enum Sending {
         }
 
         private func isAThing(_ keys: ArraySlice<String>) -> Bool {
-            keys.first.map(determinersInEstonian.contains) == true || keys.contains { key in estonianThings.contains(where: key.hasPrefix) }
+            keys.first.map(determinersInEstonian.contains) == true || keys.contains { key in estonianThings.contains(where: key.contains) }
         }
     }
 
@@ -140,8 +147,8 @@ enum Sending {
     private static let determinersInEstonian: Set<String> = ["see", "seda", "selle", "need", "neid", "nende", "minu", "mu", "meie", "kõik"]
     private static let ownersInEstonian: Set<String> = ["minu", "mu", "meie", "oma", "kogu", "terve", "kõigile"]
     private static let estonianThings = [
-        "aruan", "aruand", "nädalaaruan", "kuuaruan", "raport", "fail", "arve", "link", "lingi", "pilt", "pildi", "foto", "video", "leping", "pakkumi", "slaid", "dokument", "tabel", "esitlus", "märkme",
+        "aruan", "raport", "fail", "arve", "link", "lingi", "pilt", "pildi", "foto", "video", "leping", "pakkumi", "slaid", "dokument", "tabel", "esitlus", "märkme",
         "protokoll", "kokkuvõt", "nimekir", "kaust", "mustand", "salvesti", "plaan", "eelarve", "ettekan", "kviitung", "pilet", "materjal", "andme", "ülevaa", "statistika", "ekraanipil", "tulemus",
-        "numbrid", "kirjad", "logi",
+        "numbrid", "kirjad", "kaart", "kaardi", "logi",
     ]
 }

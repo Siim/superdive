@@ -230,7 +230,7 @@ extension CalendarCommand {
             // "At five | or six", "kella viie | paiku": the time goes on, and the name would begin with the rest of it.
             if !first.isEmpty, let start = title.first?.key,
                Self.goingOn.contains(start) || start == "läbi" && title.count > 1 && SpokenNumber.single(title[1].key[...]) != nil { return nil }
-            guard said.isEmpty || when != nil, let name = name(title, hasTime: when != nil) else { return nil }
+            guard said.isEmpty || when != nil, let name = name(title, when: when) else { return nil }
             // "Buy tickets for the concert | on Friday at seven": then it starts, and nobody wants to be reminded only then.
             if !isEvent, first.isEmpty, when != nil, let last = title.last?.key, LaterGrammar.isAnEvent(last),
                title.contains(where: { ["for", "about"].contains($0.key) }) || last.hasSuffix("le") { return nil }
@@ -267,7 +267,10 @@ extension CalendarCommand {
 
         /// The title these words make, or nil when they may say more than what to call it: a time that wasn't read, a
         /// condition, a second sentence, or something only the screen explains ("this").
-        private func name(_ words: [Word], hasTime: Bool) -> String? {
+        private func name(_ words: [Word], when: SpokenTime.When?) -> String? {
+            let hasTime = when != nil
+            // "Tomorrow at lunchtime", "homme lõunaks": the day alone would lose that.
+            if case .once(_, timed: false)? = when, words.contains(where: { Self.mealtimes.contains($0.key) }) { return nil }
             guard let last = words.last, words.count <= 40, !Self.openEnds.contains(last.key), !SpokenTime.saysMore(words.map(\.key)) else { return nil }
             // "First thing | tomorrow", "nine | sharp": it says when, too.
             if Self.nearTimes.contains(last.key) || words.suffix(2).map(\.key) == ["first", "thing"] || Self.mayBeAnHour(words.map(\.key)) { return nil }
@@ -340,6 +343,7 @@ extension CalendarCommand {
             "jõuludel", "jõuluks", "jõuludeks", "jõululaupäeval", "jaanipäeval", "jaanipäevaks", "jaaniõhtul", "sünnipäeval", "sünnipäevaks", "lõunaks", "lõunapausil",
             "vahel", "tihti", "korda", "kuskil", "magamaminekuks", "tööpäeva",
         ]
+        private static let mealtimes: Set<String> = ["bedtime", "lunchtime", "dinnertime", "dawn", "sunrise", "sunset", "dusk", "overnight", "lõunaks", "lõunapausil"]
         private static let nearTimes: Set<String> = ["early", "late", "latest", "sharp", "exactly", "promptly", "vara", "varakult", "hilja", "täpselt"]
         private static let partsOfADay: Set<String> = ["lunch", "dinner", "breakfast", "work", "home", "school"]
         private static let openEnds: Set<String> = ["to", "from", "at", "until", "till", "on", "in", "for", "by", "and", "or", "with", "the", "a", "an", "my",

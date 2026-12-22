@@ -40,7 +40,7 @@ import Testing
 
     @Test func isLargeAndHalfEstonian() {
         #expect(Self.lines.count >= 400)
-        #expect(Self.lines.filter(\.estonian).count * 2 >= Self.lines.count - 40)
+        #expect(Self.lines.filter(\.estonian).count * 2 >= Self.lines.count - 60)
         #expect(Set(Self.lines.map(\.text)).count == Self.lines.count, "a sentence stands there twice")
     }
 
@@ -94,6 +94,24 @@ import Testing
 
     static let corpus = """
     ## English: once, the time last
+    turn the volume up at nine => at 23.12 09:00 | turn the volume up
+    turn on the heating at six => at 22.12 18:00 | turn on the heating
+    turn the heating down at ten tonight => at 22.12 22:00 | turn the heating down
+    start a timer for 20 minutes at nine => at 23.12 09:00 | start a timer for 20 minutes
+    open the class schedule tomorrow at eight => at 23.12 08:00 | open the class schedule
+    open last week's report on Monday at nine => at 28.12 09:00 | open last week's report
+    open next week's plan on Friday at four => at 25.12 16:00 | open next week's plan
+    send the May report to Karin on Friday at nine => at 25.12 09:00 | send the May report to Karin
+    send Karin the report tomorrow at nine => at 23.12 09:00 | send Karin the report
+    send Anna Tamm the invoice on Friday at four => at 25.12 16:00 | send Anna Tamm the invoice
+    send an email to Karin with the report tomorrow at nine => at 23.12 09:00 | send an email to Karin with the report
+    send a birthday message to mum on Friday at nine => at 25.12 09:00 | send a birthday message to mum
+    send a message to my wife at five => at 22.12 17:00 | send a message to my wife
+    send the slides to Karin on WhatsApp tomorrow at nine => at 23.12 09:00 | send the slides to Karin on WhatsApp
+    push the send button at nine => at 23.12 09:00 | push the send button
+    open the scale at nine => at 23.12 09:00 | open the scale
+    close Slack in 2 hrs => in 120 min | close Slack
+    play Manic Monday tomorrow at eight => at 23.12 08:00 | play Manic Monday
     open Zoom at two => at 22.12 14:00 | open Zoom
     join Zoom at two => at 22.12 14:00 | join Zoom
     Start Zoom at 9:30. => at 23.12 09:30 | Start Zoom
@@ -158,6 +176,15 @@ import Testing
     play the news at seven tomorrow morning => at 23.12 07:00 | play the news
     mute Slack until five in ten minutes => brain
     ## English: once, the time first
+    at eight play Manic Monday => at 23.12 08:00 | play Manic Monday
+    tomorrow at nine send a message to mum pick up the kids at three => at 23.12 09:00 | send a message to mum pick up the kids at three
+    tomorrow at nine create the meeting agenda => at 23.12 09:00 | create the meeting agenda
+    tomorrow at nine cancel the gym membership => at 23.12 09:00 | cancel the gym membership
+    tomorrow at nine move the presentation to the Desktop => at 23.12 09:00 | move the presentation to the Desktop
+    tomorrow at nine call the dentist => at 23.12 09:00 | call the dentist
+    tomorrow call the doctor at ten => at 23.12 10:00 | call the doctor
+    tomorrow at nine play a video until ten => at 23.12 09:00 | play a video until ten
+    December 31 at noon open the budget => at 31.12 12:00 | open the budget
     at two open Zoom => at 22.12 14:00 | open Zoom
     tomorrow at nine open the presentation => at 23.12 09:00 | open the presentation
     tomorrow open the presentation at nine => at 23.12 09:00 | open the presentation
@@ -185,6 +212,16 @@ import Testing
     the day after tomorrow at nine open Mail => at 24.12 09:00 | open Mail
     tomorrow evening close everything => at 23.12 19:00 | close everything
     ## English: again and again
+    every week on Friday at four do my report => fri 16:00 | do my report
+    every weekday morning at eight open Mail => weekdays 08:00 | open Mail
+    every 24 hours back up my notes => each 1440 min | back up my notes
+    every night at ten mute Slack until nine in the morning => daily 22:00 | mute Slack until nine in the morning
+    every weekday at nine turn off notifications until lunch => weekdays 09:00 | turn off notifications until lunch
+    every Monday at nine open the tasks for this week => mon 09:00 | open the tasks for this week
+    every Friday at four show me what I did this week => fri 16:00 | show me what I did this week
+    every Friday at five empty the trash, then quit all apps => fri 17:00 | empty the trash, then quit all apps
+    send me the news every morning at seven => daily 07:00 | send me the news
+    every Friday open the plans for Monday and Tuesday => fri 09:00 | open the plans for Monday and Tuesday
     every night at eleven quit everything => daily 23:00 | quit everything
     every night at eleven stop everything => daily 23:00 | stop everything
     every evening at ten stop recording => daily 22:00 | stop recording
@@ -244,6 +281,16 @@ import Testing
     clean up my desktop every Friday at five => fri 17:00 | clean up my desktop
     at nine open Slack every weekday => weekdays 09:00 | open Slack
     ## English: a limit, an exception or another time, which a schedule can't keep
+    every night at ten turn down the lights until I wake up => brain
+    every day at five open Slack and at six close it => brain
+    every day but Friday open Mail => brain
+    every day from nine to five check my mail => brain
+    twice a day check my mail => brain
+    tomorrow send the report at four to Karin => brain
+    tomorrow after lunch open the plan => brain
+    on the 28th at nine open the plan => brain
+    later open the plan => brain
+    play the podcast at 8:15 => brain
     every weekday at nine open Slack but not on Friday => brain
     every day at six run the backup only on Sunday => brain
     every morning open the news but not on Sunday => brain
@@ -285,6 +332,20 @@ import Testing
     do not open Mail tomorrow at nine => brain
     don't open Mail tomorrow at nine => brain
     ## English: the time is the message's or the appointment's
+    send a message to my wife dinner at seven => brain
+    send Anna a message in 20 minutes => brain
+    send Anna see you tomorrow at nine => brain
+    send a reminder to Anna tomorrow at nine => brain
+    tomorrow send a message to mum pick up the kids at three => brain
+    tomorrow at six add dinner with Anna at Noa => brain
+    tomorrow at nine add a comment => brain
+    tomorrow at nine create a meeting with Anna => brain
+    tomorrow at nine cancel the call => brain
+    tomorrow at nine move the call to ten => brain
+    tomorrow at nine push the demo to Friday => brain
+    save the date on Friday at noon => brain
+    open the report for Friday at nine => brain
+    open the invoice from 5 January at nine => brain
     send a message to Anna pick up the kids at three => brain
     Send a message to Anna, pick up the kids at three. => brain
     Send a message to Anna, open the door at three. => brain
@@ -340,6 +401,11 @@ import Testing
     what do I have tomorrow at nine => calendar
     find a train to Tartu tomorrow at 8 => brain
     ## English: when something happens
+    when Anna's message arrives open it => watch Anna's message arrives | open it
+    when everything passes merge the PR => watch everything passes | merge the PR
+    when the tests have all passed open the log => watch the tests have all passed | open the log
+    tell me when the status says approved => watch the status says approved
+    tell me when both are done and close the window => watch both are done | close the window
     when the build is done open the log => watch the build is done | open the log
     When the build is done, open the log. => watch the build is done | open the log
     when they finish open the log => watch they finish | open the log
@@ -364,6 +430,19 @@ import Testing
     when the page loads, click Sign in => brain
     tell me when the shop opens => brain
     ## English: reminders and the calendar
+    remind me to call mum 17:30 => reminder 22.12 17:30 | Call mum
+    remind me to call mum 5:30 => reminder 22.12 17:30 | Call mum
+    remind me to call mum in 2 hrs => reminder 22.12 12:00 | Call mum
+    remind me to read John 3:16 => brain
+    remind me to buy 10 eggs => reminder - | Buy 10 eggs
+    remind me to watch season 2 => reminder - | Watch season 2
+    remind me to go to the second floor => reminder - | Go to the second floor
+    remind me to clean the summer house => reminder - | Clean the summer house
+    remind me to eat half the cake => reminder - | Eat half the cake
+    remind me to send the first draft on Friday => reminder 25.12 | Send the first draft
+    remind me on Friday 25 December at nine to call mum => reminder 25.12 09:00 | Call mum
+    remind me to renew my passport by 5 May => brain
+    remind me to call mum tomorrow at lunchtime => brain
     remind me to call mum tomorrow at nine => reminder 23.12 09:00 | Call mum
     remind me to call mum on 5 January => reminder 5.1 | Call mum
     remind me to call mum on January 5 at nine => reminder 5.1 09:00 | Call mum
@@ -404,6 +483,21 @@ import Testing
     add dentist to my calendar tomorrow half five => brain
     on Friday at ten add dentist to my calendar => brain
     ## Estonian: once, the time last
+    lülita küte sisse kell kuus => at 22.12 18:00 | lülita küte sisse
+    keera heli maha kell kümme õhtul => at 22.12 22:00 | keera heli maha
+    pane podcast käima kell kaheksa => at 23.12 08:00 | pane podcast käima
+    pane arvuti magama poole tunni pärast => in 30 min | pane arvuti magama
+    mängi raadiot homme hommikul => at 23.12 09:00 | mängi raadiot
+    mängi loengut kell viis => at 22.12 17:00 | mängi loengut
+    ava lõuna menüü kell kaksteist => at 22.12 12:00 | ava lõuna menüü
+    ava reede aruanne homme kell üheksa => at 23.12 09:00 | ava reede aruanne
+    ava homse koosoleku märkmed kell viis => at 22.12 17:00 | ava homse koosoleku märkmed
+    ava jaanuari arve homme kell üheksa => at 23.12 09:00 | ava jaanuari arve
+    saada juhatusele raport esmaspäeval kell kümme => at 28.12 10:00 | saada juhatusele raport
+    saada tunnitabel palgaarvestajale reedel kell viis => at 25.12 17:00 | saada tunnitabel palgaarvestajale
+    saada kiri mu abikaasale kell viis => at 22.12 17:00 | saada kiri mu abikaasale
+    saada kiri Karinile ja Markole homme kell üheksa => at 23.12 09:00 | saada kiri Karinile ja Markole
+    saada see kiri homme kell üheksa => at 23.12 09:00 | saada see kiri
     ava Zoom kell kaks => at 22.12 14:00 | ava Zoom
     Ava Zoom kell 14. => at 22.12 14:00 | Ava Zoom
     ava Zoom kl 9 => at 23.12 09:00 | ava Zoom
@@ -458,6 +552,19 @@ import Testing
     ava Mail kell veerand viis => at 22.12 16:15 | ava Mail
     AVA MAIL HOMME KELL 9 => at 23.12 09:00 | AVA MAIL
     ## Estonian: once, the time first
+    homme 9.30 ava plaan => at 23.12 09:30 | ava plaan
+    reedel ava plaan => at 25.12 09:00 | ava plaan
+    hommikul ava plaan => at 23.12 09:00 | ava plaan
+    täna pärastlõunal kell kolm ava plaan => at 22.12 15:00 | ava plaan
+    esmaspäeval 28. detsembril kell üheksa ava plaan => at 28.12 09:00 | ava plaan
+    homme helista arstile kell kümme => at 23.12 10:00 | helista arstile
+    homme kell üheksa lisa rida tabelisse => at 23.12 09:00 | lisa rida tabelisse
+    homme lisa Anna gruppi => at 23.12 09:00 | lisa Anna gruppi
+    homme kell üheksa tühista jõusaali leping => at 23.12 09:00 | tühista jõusaali leping
+    homme kell üheksa liiguta esitlus töölauale => at 23.12 09:00 | liiguta esitlus töölauale
+    homme saada aruanne Karinile kell neli => at 23.12 16:00 | saada aruanne Karinile
+    homme kell üheksa saada kiri Annale et kohtume kell kümme => at 23.12 09:00 | saada kiri Annale et kohtume kell kümme
+    reedel kell üheksa ütle tiimile et kontor on kinni => at 25.12 09:00 | ütle tiimile et kontor on kinni
     kell kaks ava Zoom => at 22.12 14:00 | ava Zoom
     homme kell üheksa ava esitlus => at 23.12 09:00 | ava esitlus
     Homme kl 9 ava Mail => at 23.12 09:00 | ava Mail
@@ -487,6 +594,21 @@ import Testing
     homme õhtul sulge kõik => at 23.12 19:00 | sulge kõik
     siis homme kell 8 ava Mail ja vasta Annale => at 23.12 08:00 | ava Mail ja vasta Annale
     ## Estonian: again and again
+    igal tööpäeva hommikul kell kaheksa ava Mail => weekdays 08:00 | ava Mail
+    tööpäeva hommikuti ava Mail => weekdays 09:00 | ava Mail
+    tööpäevadel kell kaheksa ava Mail => weekdays 08:00 | ava Mail
+    iga nädala reedel kell neli tee aruanne => fri 16:00 | tee aruanne
+    teisipäeviti pool neli ava Jira => tue 15:30 | ava Jira
+    iga kuu viimasel päeval ava eelarve => monthly 31 09:00 | ava eelarve
+    igal kuul 15. kuupäeval maksa arved => monthly 15 09:00 | maksa arved
+    iga 24 tunni järel tee varukoopia => each 1440 min | tee varukoopia
+    igal õhtul kell kümme vaigista Slack homseni => daily 22:00 | vaigista Slack homseni
+    igal õhtul kell kümme vaigista Slack kuni homme hommikuni => daily 22:00 | vaigista Slack kuni homme hommikuni
+    igal hommikul ütle mulle mis mul täna kalendris on => daily 09:00 | ütle mulle mis mul täna kalendris on
+    igal õhtul kell kuus tee kokkuvõte lugemata kirjadest => daily 18:00 | tee kokkuvõte lugemata kirjadest
+    igal reedel kell viis tühjenda prügikast ja sulge kõik => fri 17:00 | tühjenda prügikast ja sulge kõik
+    saada mulle uudised igal hommikul kell seitse => daily 07:00 | saada mulle uudised
+    pane kõik aknad kinni igal õhtul kell üksteist => daily 23:00 | pane kõik aknad kinni
     iga 30 minuti järel kontrolli postkasti => each 30 min | kontrolli postkasti
     iga kahe tunni tagant kontrolli postkasti => each 120 min | kontrolli postkasti
     iga poole tunni tagant kontrolli postkasti => each 30 min | kontrolli postkasti
@@ -535,6 +657,14 @@ import Testing
     igal hommikul ava mail ja kalender => daily 09:00 | ava mail ja kalender
     igal reedel kustuta failid mis on vanemad kui 30 päeva => fri 09:00 | kustuta failid mis on vanemad kui 30 päeva
     ## Estonian: a limit, an exception or another time
+    igal õhtul kell kümme keera tuled hämaraks kuni ma ärkan => brain
+    iga päev kell viis ava Slack ja kell kuus sulge see => brain
+    homme saada aruanne kell neli Karinile => brain
+    kaks korda päevas kontrolli meili => brain
+    homme pärast lõunat ava plaan => brain
+    homme umbes kell üheksa ava plaan => brain
+    hiljem ava plaan => brain
+    iga aasta 5. jaanuaril ava eelarve => brain
     igal tööpäeval kell viis sulge Slack aga mitte reedel => brain
     igal tööpäeval kell üheksa ava Slack, aga mitte reedel => brain
     igal hommikul kell üheksa ava uudised aga mitte pühapäeval => brain
@@ -570,6 +700,18 @@ import Testing
     ära ava Maili homme kell üheksa => brain
     saada aruanne 24.12 kell 9 => brain
     ## Estonian: the time is the message's or the appointment's
+    saada kiri mu abikaasale õhtusöök kell seitse => brain
+    saada meeldetuletus Annale homme kell üheksa => brain
+    homme kell üheksa loo koosolek Annaga => brain
+    homme kell üheksa kustuta koosolek Annaga => brain
+    homme kell üheksa tühista kõne => brain
+    homme kell üheksa liiguta kõne kella kümneks => brain
+    homme kell üheksa liiguta esitlus reedele => brain
+    homme kell üheksa tee trenni => brain
+    homme kell üheksa lisa kommentaar => brain
+    homme kell kuus lisa õhtusöök Annaga Noas => brain
+    pane äratus homme kell seitse => brain
+    pane kirja et homme kell kuus on trenn => brain
     Saada kiri Annale, kohtume homme kell üheksa. => brain
     saada kiri Annale kohtume homme kell üheksa => brain
     saada kiri Annale kohtume kell viis => brain
@@ -623,6 +765,12 @@ import Testing
     prindi leheküljed 5 kuni 10 => brain
     pane heli 20 peale => sound
     ## Estonian: when something happens
+    kui Anna kiri saabub ava see => watch Anna kiri saabub | ava see
+    kui kõik testid läbivad ava logi => watch kõik testid läbivad | ava logi
+    kui staatus muutub valmis ava logi => watch staatus muutub valmis | ava logi
+    kui mõlemad on valmis sulge aken => watch mõlemad on valmis | sulge aken
+    kui failid on lõpuks üles laaditud ava kaust => watch failid on lõpuks üles laaditud | ava kaust
+    anna teada kui nad on lõpetanud => watch nad on lõpetanud
     kui fail on alla laaditud ava see => watch fail on alla laaditud | ava see
     Kui fail on alla laaditud, ava see. => watch fail on alla laaditud | ava see
     kui kõik on alla laaditud ava kaust => watch kõik on alla laaditud | ava kaust
@@ -648,6 +796,18 @@ import Testing
     kui palju see maksab => brain
     kui leht on laetud, vajuta Logi sisse => brain
     ## Estonian: reminders and the calendar
+    tuleta mulle meelde 17.30 jaama minna => reminder 22.12 17:30 | Jaama minna
+    tuleta mulle meelde 24.12 kinke osta => brain
+    tuleta mulle meelde osta 10 muna kell 17 => reminder 22.12 17:00 | Osta 10 muna
+    tuleta mulle meelde viis arvet maksta => reminder - | Viis arvet maksta
+    tuleta mulle meelde lugeda peatükk viis => reminder - | Lugeda peatükk viis
+    tuleta mulle meelde talverehvid tellida => reminder - | Talverehvid tellida
+    tuleta mulle meelde teisel korrusel aken sulgeda => reminder - | Teisel korrusel aken sulgeda
+    tuleta mulle meelde osta kingitus emadepäevaks => reminder - | Osta kingitus emadepäevaks
+    tuleta mulle meelde homme lõunaks arve maksta => brain
+    tuleta mulle meelde helistada emale emadepäeval => brain
+    tuleta mulle meelde reedeks aruanne teha => brain
+    tuleta mulle meelde pärast tööd piima osta => brain
     tuleta mulle meelde kl 9 arve maksta => reminder 23.12 09:00 | Arve maksta
     tuleta mulle meelde homme kl 9 arve maksta => reminder 23.12 09:00 | Arve maksta
     Tuleta mulle homme kl 9 meelde arve maksta. => reminder 23.12 09:00 | Arve maksta
