@@ -100,8 +100,9 @@ extension HUDModel {
         switch request.action {
         case .stop: session.stop()
         case .pause: session.pause()
-        // Paused, an open correction field closes first, as with Resume on the Mac.
-        case .resume: if phase == .paused { resume() } else { session.resume() }
+        // Paused, an open correction field closes first, as with Resume on the Mac. So it does while the pause it asked for
+        // is still on its way: the phone has heard already that the task waits for it.
+        case .resume: if phase == .paused || fieldHoldsTask && !keepsFocusWithoutPausing { resume() } else { session.resume() }
         case .approve, .decline:
             let approved = request.action == .approve
             switch PhoneAnswer.of(approved: approved, named: request.review, spoken: request.spoken ?? false, waiting: waitingCard) {

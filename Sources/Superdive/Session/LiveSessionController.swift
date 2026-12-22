@@ -841,6 +841,12 @@ final class LiveSessionController: SessionController {
         submit(text, origin: .typed, sessionKind: .appTyped)
     }
 
+    /// The app holds the session as `any SessionController`, which the one below doesn't fit: without this, the protocol's own
+    /// would run, and what the user's phone sends would pass for typed at this Mac, where it may open the microphone.
+    func submit(_ text: String, origin: RequestOrigin) {
+        submit(text, origin: origin, sessionKind: nil)
+    }
+
     func submit(_ text: String, origin: RequestOrigin, sessionKind: DiagnosticSessionKind? = nil) {
         let resolvedSessionKind: DiagnosticSessionKind = sessionKind ?? (origin == .typed ? .appTyped : .appVoice)
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)

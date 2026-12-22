@@ -186,6 +186,7 @@ private final class CardRig {
     private final class Forward {
         var apps: [pid_t] = []
         var typingEnded = 0
+        var confirming = 0
     }
 
     private let forward = Forward()
@@ -222,7 +223,12 @@ private final class CardRig {
         hud.endTyping = { [forward] _ in forward.typingEnded += 1 }
         session.hud = hud
         let events = session.events
-        reading = Task { [hud] in for await event in events { hud.apply(event) } }
+        reading = Task { [hud, forward] in
+            for await event in events {
+                hud.apply(event)
+                if case .state(.confirming) = event { forward.confirming += 1 }
+            }
+        }
     }
 
     func end() {
@@ -232,6 +238,10 @@ private final class CardRig {
     }
 
     func shows(_ phase: HUDPhase) async -> Bool { await Starved.eventually { hud.phase == phase } }
+
+    /// The first card is up behind the text field, for good: the session shows it as it is asked, which on a busy Mac may be
+    /// before the Pilot's own events up to there are in, and they take it off the HUD until its `.confirming` is in too.
+    func cardWaits() async -> Bool { await Starved.eventually { forward.confirming > 1 && hud.cardWaitsBehindField } }
 
     /// Does what opens the microphone, and waits until it hears.
     func listens(after open: () -> Void) async {
@@ -767,7 +777,7 @@ private struct Unlocked: SuiteTrait, TestTrait, TestScoping {
         #expect(await Starved.eventually { rig.hud.isTaskActive })
         // Its step was past the Pilot's own look at the field as it opened: the later ones wait for the user.
         rig.session.setHUDFocused(false)
-        #expect(await Starved.eventually { rig.hud.cardWaitsBehindField })
+        #expect(await rig.cardWaits())
         rig.session.setHUDFocused(true)
         #expect(rig.hud.isComposing && rig.hud.draft == "and then" && rig.typingEnded == 0)
         let card = try #require(rig.session.reviewRequest)
@@ -824,7 +834,7 @@ private struct Unlocked: SuiteTrait, TestTrait, TestScoping {
         rig.hud.draft = "and then"
         #expect(await Starved.eventually { rig.hud.isTaskActive })
         rig.session.setHUDFocused(false)
-        #expect(await Starved.eventually { rig.hud.cardWaitsBehindField })
+        #expect(await rig.cardWaits())
         let card = try #require(rig.session.reviewRequest)
         rig.session.answerReview(true, request: card)
         try await Task.sleep(for: .milliseconds(40))
@@ -842,7 +852,7 @@ private struct Unlocked: SuiteTrait, TestTrait, TestScoping {
         rig.hud.beginComposing()
         #expect(await Starved.eventually { rig.hud.isTaskActive })
         rig.session.setHUDFocused(false)
-        #expect(await Starved.eventually { rig.hud.cardWaitsBehindField })
+        #expect(await rig.cardWaits())
         let card = try #require(rig.session.reviewRequest)
         rig.hud.draft = words
         rig.hud.submitDraft()
@@ -888,7 +898,7 @@ private struct Unlocked: SuiteTrait, TestTrait, TestScoping {
         rig.hud.draft = "and then tell Anna"
         #expect(await Starved.eventually { rig.hud.isTaskActive })
         rig.session.setHUDFocused(false)
-        #expect(await Starved.eventually { rig.hud.cardWaitsBehindField })
+        #expect(await rig.cardWaits())
         await rig.listens { rig.hud.talk() }
         #expect(rig.hud.phase == .needsYou && rig.hud.draft.isEmpty)
         #expect(rig.hud.reviewVoiceLine?.contains("“no”") == true, "\(rig.hud.reviewVoiceLine ?? "nothing")")

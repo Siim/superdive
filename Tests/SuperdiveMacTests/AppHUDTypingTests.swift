@@ -256,6 +256,18 @@ import struct SuperdiveCore.Step
         #expect(hud.stripText != HUDCopy.waitsForTyping && !hud.fieldHoldsTask)
     }
 
+    /// Resume from the phone closes a field that pauses the task (Keep focus off), also while that pause is on its way: the
+    /// phone has heard that the task waits for it. A field that only holds the keyboard stays until whoever is there closes it.
+    @Test(arguments: KeepFocusMode.allCases) func resumeOnThePhoneClosesAFieldThatPausesTheTask(keep: KeepFocusMode) async throws {
+        hud.settings.pilot.keepFocus = keep
+        typeOverATask()
+        apply(.note(Pilot.heldForTypingNote))
+        #expect(hud.fieldHoldsTask && hud.phase == .acting)
+        try hud.control(fromPhone: RemoteControlRequest(action: .resume))
+        #expect(hud.isComposing == (keep == .automatic) && hud.draft == "and send it to")
+        #expect(await Starved.eventually { session.calls.contains("resume") })
+    }
+
     /// Only an empty field that nobody has touched for a while was left open.
     @Test func aFieldInUseGivesWayToNobody() {
         #expect(!hud.fieldIsInUse && !hud.giveWay(), "there is none")
