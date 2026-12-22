@@ -168,6 +168,8 @@ public enum SpokenTime {
         if Days.named[word] != nil { return next == nil || openers.contains(before(1)) || next.map { PartOfDay.named[$0] != nil } == true }
         // "In Mail" is the app: Estonian says "5. mail".
         if months.contains(word) { return isDayNumber(before(1)) || next.map(isDayNumber) == true || word != "mail" && openers.contains(before(1)) }
+        // "Open Mail at 9 and Slack | at 10"
+        if clockLeads.contains(before(1)), isNumeric(word) || ["noon", "midnight"].contains(word) { return true }
         // "On the 5th", "24/12"
         if word.first?.isNumber == true {
             if word.contains("/") { return true }
@@ -186,13 +188,13 @@ public enum SpokenTime {
 
     /// These say when wherever they stand.
     private static let always: Set<String> = [
-        "today", "tonight", "tomorrow", "yesterday", "o'clock", "am", "pm", "a.m", "p.m", "later", "soon", "now", "afterwards", "mornings", "evenings",
+        "today", "tonight", "tomorrow", "yesterday", "o'clock", "am", "pm", "a.m", "p.m", "before", "after", "later", "soon", "now", "afterwards", "mornings", "evenings",
         "afternoons", "weekends", "weekdays",
         "täna", "tänaseks", "homme", "homseks", "ülehomme", "ülehomseks", "eile", "kell", "kella", "pärast", "hiljem", "varsti", "peagi", "nüüd", "praegu", "kohe",
         "hommikul", "hommikuks", "hommikuti", "lõunal", "pärastlõunal", "õhtul", "õhtuks", "õhtuti", "öösel", "öösiti", "keskpäeval", "keskööl", "ajal",
         "igal", "igas", "sel", "järgmisel", "järgmiseks", "ülejärgmisel", "ülejärgmiseks", "nädalal", "kuul", "aastal", "nädalas", "päevas", "ülepäeviti",
         "nädalavahetusel", "nädalavahetuseks", "nädalavahetuseti", "tööpäeviti", "tööpäeval", "iganädalaselt", "igakuiselt", "igapäevaselt", "igapäev",
-        "hiljemalt", "alates",
+        "hiljemalt", "alates", "enne", "reedet",
         "esmaspäeval", "teisipäeval", "kolmapäeval", "neljapäeval", "reedel", "laupäeval", "pühapäeval",
         "esmaspäevaks", "teisipäevaks", "kolmapäevaks", "neljapäevaks", "reedeks", "laupäevaks", "pühapäevaks",
         "esmaspäeviti", "teisipäeviti", "kolmapäeviti", "neljapäeviti", "reedeti", "laupäeviti", "pühapäeviti",
@@ -207,6 +209,7 @@ public enum SpokenTime {
     private static let openers: Set<String> = [
         "in", "on", "at", "by", "until", "till", "before", "after", "since", "from", "around", "during", "over", "this", "next", "every", "each", "coming",
     ]
+    private static let clockLeads: Set<String> = ["at", "by", "around", "until", "till"]
     private static let prepositions: Set<String> = ["to", "at", "on", "for", "with", "in", "by", "from", "and", "or"]
     static let months: Set<String> = [
         "january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december",

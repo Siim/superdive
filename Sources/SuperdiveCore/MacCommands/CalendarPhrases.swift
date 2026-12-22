@@ -253,6 +253,8 @@ extension CalendarCommand {
         /// condition, a second sentence, or something only the screen explains ("this").
         private func name(_ words: [Word], hasTime: Bool) -> String? {
             guard let last = words.last, words.count <= 40, !Self.openEnds.contains(last.key), !SpokenTime.saysMore(words.map(\.key)) else { return nil }
+            // "First thing | tomorrow", "nine | sharp": it says when, too.
+            if Self.nearTimes.contains(last.key) || words.suffix(2).map(\.key) == ["first", "thing"] { return nil }
             for (index, word) in words.enumerated() {
                 let before = index > 0 ? words[index - 1].key : "", after = index + 1 < words.count ? words[index + 1].key : ""
                 if Self.unsure.contains(word.key) { return nil }
@@ -287,13 +289,14 @@ extension CalendarCommand {
         }()
         /// The forms without an ending belong to a name in Estonian ("reede aruanne").
         private static let estonianDayNames: Set<String> = ["esmaspäeva", "teisipäeva", "kolmapäeva", "neljapäeva", "reede", "laupäeva", "pühapäeva"]
-        private static let timeLeads: Set<String> = ["at", "from", "till", "until", "by", "around", "about", "in", "past", "kell", "kella", "umbes", "kuni", "alates"]
+        private static let timeLeads: Set<String> = ["at", "from", "till", "until", "by", "around", "about", "between", "in", "past", "kell", "kella", "umbes", "kuni", "alates"]
         private static let occasions: Set<String> = [
             "weekend", "weekends", "christmas", "xmas", "easter", "midsummer", "thanksgiving", "halloween", "bedtime", "lunchtime", "dinnertime", "dawn",
-            "sunrise", "sunset", "dusk", "twice", "often", "sometimes",
+            "sunrise", "sunset", "dusk", "overnight", "twice", "often", "sometimes",
             "jõuludel", "jõuluks", "jõuludeks", "jõululaupäeval", "jaanipäeval", "jaanipäevaks", "jaaniõhtul", "sünnipäeval", "sünnipäevaks", "lõunaks", "lõunapausil",
             "vahel", "tihti", "korda", "kuskil",
         ]
+        private static let nearTimes: Set<String> = ["early", "late", "latest", "sharp", "exactly", "promptly", "vara", "varakult", "hilja", "täpselt"]
         private static let partsOfADay: Set<String> = ["lunch", "dinner", "breakfast", "work", "home", "school"]
         private static let openEnds: Set<String> = ["to", "from", "at", "until", "till", "on", "in", "for", "by", "and", "or", "with", "the", "a", "an", "my",
                                                     "is", "are", "of", "about", "than", "that", "around", "umbes", "oli",

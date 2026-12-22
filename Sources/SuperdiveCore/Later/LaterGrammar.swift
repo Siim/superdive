@@ -263,6 +263,7 @@ public enum LaterGrammar {
         if start > 0 { timed.rest = LaterWords(timed.rest.text(from: start)) }
         guard let verb = timed.rest.keys.first, verbs.contains(verb), !timed.rest.has(["do", "i"], at: 0), !timed.rest.has(["do", "you"], at: 0) else { return nil }
         let isLeading = leading != nil
+        if isLeading, hasAnotherTime(timed.rest, now: now, calendar: calendar) { return nil }
         if !isLeading {
             guard saysWhenToDo(timed, taskRunning: taskRunning) else { return nil }
         } else if let end = lastTime(timed.rest, now: now, calendar: calendar),
@@ -277,6 +278,15 @@ public enum LaterGrammar {
         }
         guard let when = timed.when, !isForCalendar(timed.rest, isLeading: isLeading) else { return nil }
         return .schedule(request: timed.rest.text(from: 0), when: when, estonian: isEstonian(words))
+    }
+
+    /// "At 9 open Mail | and at 10 open Slack" is two of them, and both would be done at nine.
+    private static func hasAnotherTime(_ request: LaterWords, now: Date, calendar: Calendar) -> Bool {
+        request.keys.indices.dropFirst(2).contains { index in
+            guard request.pauses[index - 1] || joiners.contains(request.keys[index - 1]), mayOpenTime(request, at: index),
+                  let next = leadingTime(LaterWords(request.text(from: index)), now: now, calendar: calendar)?.rest, next.count > 0 else { return false }
+            return verbs.contains(next.keys[skipFillers(next, from: 0)])
+        }
     }
 
     /// Whether the request is to put something in the calendar, or to change what is there.
@@ -588,7 +598,7 @@ public enum LaterGrammar {
     private static let mayBeDone: Set<String> = ["ready", "available", "live", "online", "approved", "green"]
     /// "Replies to my email" is still what is waited for.
     private static let answering: Set<String> = ["replies", "replied", "reply", "answers", "answered", "responds", "responded"]
-    private static let reasons: Set<String> = ["so", "because", "et", "sest"]
+    private static let reasons: Set<String> = ["so", "because", "but", "et", "sest", "aga", "kuid"]
 
     /// "The PR is ready to review": whatever follows with "and" may be part of that.
     private static func isReadyTo(_ condition: LaterWords) -> Bool {

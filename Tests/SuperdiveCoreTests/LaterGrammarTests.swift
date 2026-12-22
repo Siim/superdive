@@ -139,6 +139,10 @@ enum LaterFixture {
         "saada aruanne esmaspäeval ja neljapäeval kell kümme", "sulge Safari paari tunni pärast", "sulge Safari mõne minuti pärast", "sulge Safari saja kahekümne minuti pärast",
         "ava Mail täna kell üheksa", "õhtul ava Music", "saada aruanne üle nädala reedel kell neli", "homme otsi rong kell kaheksa", "homme ütle Annale õhtusöök kell seitse",
         "ava Mail pärast lõunat kell kaks", "saada aruanne reedeks kell viieks",
+        // Two times, or one that is only a limit.
+        "at 9 open Mail and at 10 open Slack", "open Mail at 9 and Slack at 10", "every Friday at four do my weekly report and every Monday open Slack", "send the report before Friday at five",
+        "send the report before lunch at nine", "tomorrow at 8 open Mail, then at nine open Slack",
+        "kell üheksa ava Mail ja kell kümme ava Slack", "ava Mail kell üheksa ja Slack kell kümme", "saada aruanne enne reedet kell viis", "homme kell 8 ava Mail ja ülehomme ava Slack",
     ])
     func halfATimeIsNone(text: String) {
         #expect(LaterFixture.parse(text) == nil, "\(text)")
@@ -294,6 +298,7 @@ enum LaterFixture {
         ("let me know when the upload and sync finishes", "the upload and sync finishes"),
         ("tell me when the export is done and sync finishes", "the export is done and sync finishes"),
         ("let me know when the download is finished, so I can install it", "the download is finished"),
+        ("tell me when the import is done but don't close it", "the import is done"),
         ("tell me when the restart is complete", "the restart is complete"),
         ("ping me when the export is ready to share", "the export is ready to share"),
         ("tell me when my online order is ready", "my online order is ready"),
