@@ -1,0 +1,311 @@
+import Foundation
+import Testing
+@testable import SuperdiveCore
+
+private let tallinn = LaterFixture.calendar
+private let now = LaterFixture.now
+private func date(_ month: Int, _ day: Int, _ hour: Int, _ minute: Int = 0, _ second: Int = 0, year: Int = 2026, in calendar: Calendar = tallinn) -> Date {
+    LaterFixture.date(month, day, hour, minute, second, year: year, in: calendar)
+}
+private func zone(_ name: String) -> Calendar {
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = TimeZone(identifier: name)!
+    return calendar
+}
+private func book(_ when: LaterWhen, created: Date = now) -> (book: LaterBook, id: Schedule.ID) {
+    var book = LaterBook()
+    let schedule = Schedule(request: "open Calendar", when: when, createdAt: created)
+    book.add(schedule)
+    return (book, schedule.id)
+}
+
+@Suite struct LaterBookTests {
+    private static let daily = LaterWhen.every(.daily(hour: 9, minute: 0))
+
+    @Test func aDueTimeComesUpOnce() {
+        var (book, id) = book(Self.daily)
+        #expect(book.due(now: date(12, 23, 8, 59), calendar: tallinn).isEmpty)
+        let due = book.due(now: date(12, 23, 9), calendar: tallinn)
+        #expect(due.map(\.at) == [date(12, 23, 9)])
+        book.handled(id, due: due[0].at, calendar: tallinn)
+        #expect(book.due(now: date(12, 23, 9), calendar: tallinn).isEmpty)
+        #expect(book.nextDue(now: date(12, 23, 9), calendar: tallinn) == date(12, 24, 9))
+    }
+
+    @Test func aOneOffIsGoneOnceDealtWith() {
+        var (book, id) = book(.clock(WallTime(date(12, 23, 8), calendar: tallinn)))
+        #expect(book.due(now: date(12, 23, 8, 10), calendar: tallinn).map(\.at) == [date(12, 23, 8)])
+        book.handled(id, due: date(12, 23, 8), calendar: tallinn)
+        #expect(book.schedules.isEmpty)
+    }
+
+    /// The Mac was off for a week: the last one missed comes up, once, not seven of them.
+    @Test func manyMissedComeUpAsOne() {
+        var (book, id) = book(Self.daily)
+        let monday = date(1, 4, 9, 30, year: 2027)
+        #expect(book.due(now: monday, calendar: tallinn).map(\.at) == [date(1, 4, 9, year: 2027)])
+        book.handled(id, due: date(1, 4, 9, year: 2027), calendar: tallinn)
+        #expect(book.due(now: monday, calendar: tallinn).isEmpty)
+    }
+
+    /// Set back an hour after nine o'clock was dealt with: nine comes again on the wall, and nothing runs again.
+    @Test func aClockSetBackRunsNothingTwice() {
+        var (book, id) = book(Self.daily)
+        book.handled(id, due: date(12, 23, 9), calendar: tallinn)
+        for minutes in 0..<120 { #expect(book.due(now: date(12, 23, 8) + Double(minutes) * 60, calendar: tallinn).isEmpty) }
+        #expect(book.nextDue(now: date(12, 23, 8), calendar: tallinn) == date(12, 24, 9))
+    }
+
+    /// Dealt with at nine in Tallinn, then a flight to London, where it is seven: nine o'clock there is the same nine.
+    @Test func aTimeZoneChangeRunsNothingTwice() {
+        let london = zone("Europe/London")
+        var (book, id) = book(Self.daily)
+        book.handled(id, due: date(12, 23, 9), calendar: tallinn)
+        #expect(book.due(now: date(12, 23, 9, 30, in: london), calendar: london).isEmpty)
+        #expect(book.nextDue(now: date(12, 23, 8, in: london), calendar: london) == date(12, 24, 9, in: london))
+    }
+
+    @Test func aTimeOfDayFollowsTheMacAndADelayDoesNot() {
+        let london = zone("Europe/London")
+        let eight = book(.clock(WallTime(date(12, 23, 8), calendar: tallinn))).book
+        #expect(eight.nextDue(now: now, calendar: london) == date(12, 23, 8, in: london))
+        let delay = book(.moment(now + 1200)).book
+        #expect(delay.nextDue(now: now, calendar: london) == now + 1200)
+        // What the words mean decides which it is.
+        #expect(LaterWhen(.once(now + 1200, timed: true), calendar: tallinn) == .moment(now + 1200))
+        #expect(LaterWhen(.once(date(12, 23, 8), timed: true), calendar: tallinn) == .clock(WallTime(date(12, 23, 8), calendar: tallinn)))
+    }
+
+    /// Clocks go back on 31 October 2027 at 04:00: half past three comes twice, and counts once.
+    @Test func anHourThatComesTwiceRunsOnce() {
+        var (book, id) = book(.every(.daily(hour: 3, minute: 30)), created: date(10, 30, 12, year: 2027))
+        let first = book.nextDue(now: date(10, 31, 1, year: 2027), calendar: tallinn)!
+        book.handled(id, due: first, calendar: tallinn)
+        #expect(book.due(now: first + 3600, calendar: tallinn).isEmpty)
+        #expect(book.nextDue(now: first + 3600, calendar: tallinn) == date(11, 1, 3, 30, year: 2027))
+    }
+
+    /// Dealt with while the clock was years ahead: it doesn't wait those years.
+    @Test func aWrongClockIsForgotten() {
+        var (book, id) = book(Self.daily)
+        book.handled(id, due: date(12, 23, 9, year: 2036), calendar: tallinn)
+        #expect(book.nextDue(now: date(12, 23, 8), calendar: tallinn) == date(12, 23, 9))
+    }
+
+    @Test func anIntervalKeepsItsBeatAndCatchesUpOnce() {
+        var (book, id) = book(.every(.interval(minutes: 30)))
+        #expect(book.nextDue(now: now, calendar: tallinn) == now + 1800)
+        let late = now + 5 * 3600 + 60
+        #expect(book.due(now: late, calendar: tallinn).map(\.at) == [now + 5 * 3600])
+        book.handled(id, due: now + 5 * 3600, calendar: tallinn)
+        #expect(book.nextDue(now: late, calendar: tallinn) == now + 5.5 * 3600)
+        // The clock went back a day: it counts from there.
+        #expect(book.nextDue(now: now - 86400 + 5 * 3600, calendar: tallinn) == now - 86400 + 5.5 * 3600)
+    }
+
+    @Test func turnedOnAgainItGoesOnWithTheNextTime() {
+        var (book, id) = book(Self.daily)
+        book.setOn(false, id, now: now, calendar: tallinn)
+        #expect(book.nextDue(now: date(12, 25, 9), calendar: tallinn) == nil)
+        book.setOn(true, id, now: date(12, 25, 9, 30), calendar: tallinn)
+        #expect(book.nextDue(now: date(12, 25, 9, 30), calendar: tallinn) == date(12, 26, 9))
+    }
+
+    // MARK: File
+
+    private func temporary() -> URL {
+        FileManager.default.temporaryDirectory.appending(path: "superdive-later-\(UUID().uuidString)/later.json")
+    }
+
+    @Test func theFileSurvivesARestartAndIsOnlyTheUsers() async throws {
+        let url = temporary()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        var (book, id) = book(Self.daily)
+        book.handled(id, due: date(12, 23, 9), calendar: tallinn)
+        book.add(Watch(condition: "the export finishes", place: .window(app: "Xcode", bundleID: "com.apple.dt.Xcode", pid: 9, windowID: 4), startedAt: now, until: now + 7200))
+        book.record(LaterRecord(title: "Report", text: "Done.", at: now))
+        #expect(await LaterStore(fileURL: url).save(book, revision: 1))
+        let read = await LaterStore(fileURL: url).load()
+        #expect(read.book == book && !read.lost)
+        let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+        #expect(attributes[.posixPermissions] as? Int == 0o600)
+        // Written while nine o'clock was dealt with: after the restart it doesn't come up again.
+        #expect(read.book.due(now: date(12, 23, 9, 5), calendar: tallinn).isEmpty)
+    }
+
+    @Test func anOlderCopyNeverReplacesANewerOne() async {
+        let url = temporary()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        let store = LaterStore(fileURL: url)
+        let newer = book(Self.daily).book
+        await store.save(newer, revision: 2)
+        await store.save(LaterBook(), revision: 1)
+        #expect(await store.load().book == newer)
+    }
+
+    @Test func aFileThatCantBeReadIsKeptAsideAndSaidSo() async throws {
+        let url = temporary()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("not json".utf8).write(to: url)
+        let read = await LaterStore(fileURL: url).load()
+        #expect(read.lost && read.book.isEmpty)
+        #expect(FileManager.default.fileExists(atPath: url.deletingLastPathComponent().appending(path: "later-unreadable.json").path))
+    }
+
+    /// An entry of a kind this build doesn't know doesn't take the others with it.
+    @Test func oneUnknownEntryLeavesTheOthers() throws {
+        let encoder = JSONEncoder()
+        var object = try #require(JSONSerialization.jsonObject(with: encoder.encode(book(Self.daily).book)) as? [String: Any])
+        let schedules = try #require(object["schedules"] as? [Any])
+        object["schedules"] = [["id": "?", "when": ["moonrise": [:]]]] + schedules
+        let read = try JSONDecoder().decode(LaterBook.self, from: JSONSerialization.data(withJSONObject: object))
+        #expect(read.schedules.map(\.request) == ["open Calendar"])
+    }
+
+    @Test func aFourthWatchHasNoRoom() {
+        var book = LaterBook()
+        func watch() -> Watch { Watch(condition: "it is done", place: .downloads, startedAt: now, until: now + 60) }
+        #expect((0..<3).allSatisfy { _ in book.add(watch()) })
+        let fourth = book.add(watch())
+        #expect(!fourth && book.watches.count == 3)
+    }
+}
+
+@Suite struct LaterQueueTests {
+    private let a = LaterQueue.Item(id: UUID(), due: now)
+    private let b = LaterQueue.Item(id: UUID(), due: now)
+
+    /// Ticks once a second from `start`, until something other than nothing comes; how many seconds it took.
+    private func run(_ queue: inout LaterQueue, from start: Date, due: [LaterQueue.Item], hold: LaterHold? = nil, for seconds: Int = 30) -> (LaterQueue.Step, Int) {
+        for second in 0...seconds {
+            let step = queue.tick(now: start + Double(second), due: due, hold: hold)
+            if step != .nothing { return (step, second) }
+        }
+        return (.nothing, seconds)
+    }
+
+    @Test func itStartsAfterTenSeconds() {
+        var queue = LaterQueue()
+        #expect(queue.tick(now: now, due: [a], hold: nil) == .nothing)
+        #expect(queue.showing?.left == 10)
+        #expect(run(&queue, from: now + 1, due: [a]) == (.start(a), 9))
+        #expect(queue.showing == nil)
+    }
+
+    @Test(arguments: [LaterHold.typing, .talking, .task])
+    func itWaitsWhileTheUserIsBusy(hold: LaterHold) {
+        var queue = LaterQueue()
+        for second in 0..<8 { _ = queue.tick(now: now + Double(second), due: [a], hold: nil) }
+        #expect(queue.showing?.left == 3)
+        #expect(run(&queue, from: now + 8, due: [a], hold: hold, for: 60).0 == .nothing)
+        #expect(queue.showing?.hold == hold)
+        // Then never less than five seconds to see it.
+        #expect(queue.tick(now: now + 70, due: [a], hold: nil) == .nothing)
+        #expect(queue.showing?.left == 5)
+        #expect(run(&queue, from: now + 71, due: [a]) == (.start(a), 4))
+    }
+
+    @Test func aLockedMacShowsNothingAndStartsOnceItIsOpen() {
+        var queue = LaterQueue()
+        #expect(queue.tick(now: now, due: [a], hold: .locked) == .nothing)
+        #expect(queue.showing == nil)
+        let back = now + 40 * 60
+        #expect(queue.tick(now: back, due: [a], hold: nil) == .nothing)
+        #expect(queue.showing?.left == 10)
+        #expect(run(&queue, from: back + 1, due: [a]).0 == .start(a))
+    }
+
+    @Test func afterAnHourItIsSkippedAndSaysWhatWasInTheWay() {
+        var queue = LaterQueue()
+        _ = queue.tick(now: now, due: [a], hold: .locked)
+        #expect(queue.tick(now: now + 3599, due: [a], hold: .locked) == .nothing)
+        #expect(queue.tick(now: now + 3601, due: [a], hold: .locked) == .skip(a, hold: .locked))
+        var asleep = LaterQueue()
+        #expect(asleep.tick(now: now + 3601, due: [a], hold: nil) == .skip(a, hold: nil))
+    }
+
+    /// Woken with the countdown on the HUD: the time asleep wasn't shown to anyone.
+    @Test func sleepDoesNotRunDownTheCountdown() {
+        var queue = LaterQueue()
+        _ = queue.tick(now: now, due: [a], hold: nil)
+        #expect(queue.tick(now: now + 1200, due: [a], hold: nil) == .nothing)
+        #expect(queue.showing?.left == 9)
+    }
+
+    @Test func severalGoOneAfterAnother() {
+        var queue = LaterQueue()
+        #expect(run(&queue, from: now, due: [a, b]).0 == .start(a))
+        // The first one runs: the second waits for it, then counts down on its own.
+        #expect(run(&queue, from: now + 11, due: [b], hold: .task, for: 100).0 == .nothing)
+        #expect(queue.showing?.item == b)
+        #expect(run(&queue, from: now + 120, due: [b]).0 == .start(b))
+    }
+}
+
+@Suite struct LaterCopyTests {
+    private func copy(estonian: Bool = false, twelve: Bool = false) -> LaterCopy { LaterCopy(estonian: estonian, calendar: tallinn, twelveHours: twelve) }
+
+    @Test func titlesAreShort() {
+        #expect(LaterCopy.title("do my weekly report") == "Weekly report")
+        #expect(LaterCopy.title("tee nädala aruanne") == "Nädala aruanne")
+        #expect(LaterCopy.title("open Calendar") == "Open Calendar")
+        #expect(LaterCopy.title("open Mail and answer every message that came in since yesterday evening").count <= LaterCopy.titleLength + 1)
+    }
+
+    @Test func aScheduleIsSaidBackWithItsNextTime() {
+        let report = Schedule(request: "do my weekly report", when: .every(.weekly(days: [6], hour: 16, minute: 0)), createdAt: now)
+        #expect(copy().added(report, now: now) == "Every Friday at 16:00: do my weekly report. Next: Friday, 25 December at 16:00.")
+        #expect(copy(twelve: true).added(report, now: now) == "Every Friday at 4:00 PM: do my weekly report. Next: Friday, 25 December at 4:00 PM.")
+        #expect(copy(estonian: true).added(report, now: now) == "Igal reedel kell 16:00: do my weekly report. Järgmine: reedel, 25. detsembril kell 16:00.")
+        let mail = Schedule(request: "open Mail", when: .clock(WallTime(date(12, 23, 8), calendar: tallinn)), createdAt: now)
+        #expect(copy().added(mail, now: now) == "Tomorrow at 08:00: open Mail.")
+    }
+
+    @Test func daysReadInOrder() {
+        #expect(copy().when(.every(.weekly(days: [1, 2, 5], hour: 9, minute: 0)), now: now) == "every Monday, Thursday and Sunday at 09:00")
+        #expect(copy(estonian: true).when(.every(.weekly(days: Recurrence.weekdays, hour: 9, minute: 0)), now: now) == "igal tööpäeval kell 09:00")
+        #expect(copy().when(.every(.interval(minutes: 120)), now: now) == "every 2 hours")
+    }
+
+    /// "It" is what was waited for, in the user's own words.
+    @Test func aFollowUpSaysWhatItIsAbout() {
+        func submitted(_ condition: String, _ followUp: String, estonian: Bool = false) -> String {
+            let watch = Watch(condition: condition, followUp: followUp, place: .window(app: "Final Cut Pro", bundleID: nil, pid: 1, windowID: 1),
+                              estonian: estonian, startedAt: now, until: now)
+            let copy = copy(estonian: estonian)
+            return copy.submitted(Schedule(request: followUp, context: copy.context(for: watch), when: .moment(now), createdAt: now))
+        }
+        #expect(submitted("the export finishes", "open the log") == "open the log")
+        #expect(submitted("the export finishes", "send it to Anna") == "The export has finished (Final Cut Pro). Now send it to Anna")
+        #expect(submitted("eksport on valmis", "saada see Annale", estonian: true) == "Eksport on valmis (Final Cut Pro). Nüüd saada see Annale")
+    }
+
+    @Test(arguments: [("the export finishes", "The export has finished."), ("Anna replies", "Anna has replied."), ("the build is done", "The build is done."),
+                      ("my order is ready", "Your order is ready."), ("all tests pass", "All tests have passed."), ("I get a reply from Anna", "You got a reply from Anna."),
+                      ("eksport on valmis", "Eksport on valmis."), ("Anna vastab", "Anna vastas.")])
+    func whatHappenedIsSaidAsAFact(condition: String, fact: String) { #expect(copy().fact(condition) == fact) }
+}
+
+/// A schedule's risky step never goes ahead on a countdown nobody may be watching, whatever Settings say.
+@Suite struct LaterReviewTests {
+    @Test(arguments: [ApprovalMode.countdown(seconds: 5), .automatic, .explicit], [RequestOrigin.later, .agent])
+    func riskyStepsWaitForTheUser(approval: ApprovalMode, origin: RequestOrigin) async {
+        let rig = PilotRig(reflexes: readyReflexes(), plans: [Plan(steps: [Step(kind: .key, keys: "cmd+return", risky: true)])]) { $0.approval = approval }
+        _ = await rig.pilot.run("send the report", origin: origin)
+        #expect(rig.guardian.modes.get() == [.explicit])
+    }
+
+    @Test func theUsersOwnTaskStillCountsDown() async {
+        let rig = PilotRig(reflexes: readyReflexes(), plans: [Plan(steps: [Step(kind: .key, keys: "cmd+return", risky: true)])]) { $0.approval = .countdown(seconds: 5) }
+        _ = await rig.pilot.run("send the report", origin: .typed)
+        #expect(rig.guardian.modes.get() == [.countdown(.seconds(5))])
+    }
+
+    /// A correction heard by the open mic doesn't take the asking away.
+    @Test func aCorrectedScheduleStillAsks() {
+        #expect(RequestOrigin.later.combined(with: .typed) == .later)
+        #expect(RequestOrigin.later.combined(with: .openMic).alwaysAsks && !RequestOrigin.later.combined(with: .openMic).isTrusted)
+        #expect(RequestOrigin.typed.combined(with: .later).alwaysAsks)
+    }
+}
