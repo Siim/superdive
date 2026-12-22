@@ -389,7 +389,10 @@ enum RunCommand {
         // User input wins: a takeover engages the brake on the tap's thread, so the action in flight stops at its next
         // event, then the Pilot pauses.
         monitor.brake = brake
-        monitor.onTakeover = { Task { await pilot.pause() } }
+        monitor.onTakeover = { [weak monitor] in
+            let cause = monitor?.lastTakeover?.cause
+            Task { await pilot.pause(cause: cause) }
+        }
         monitor.onDoubleEscape = {
             brake.stopped()
             Task { await pilot.stop() }
@@ -398,7 +401,7 @@ enum RunCommand {
         let lockWatch = ScreenLockWatch.start {
             await pilot.forgetRecentTasks()
             brake.engage()
-            await pilot.pause()
+            await pilot.pause(cause: .locked)
             print(ScreenLock.pausedMessage)
         }
         signal(SIGINT, SIG_IGN)

@@ -12,7 +12,11 @@ import Foundation
 public struct ActionInterrupted: Error, Sendable, Equatable {
     public var partial: Bool
 
-    public init(partial: Bool) {
+    /// A nudge of the mouse did it, in the middle of a drag, rather than a takeover the takeover watch reports itself.
+    public var handMoved: Bool
+
+    public init(partial: Bool, handMoved: Bool = false) {
         self.partial = partial
+        self.handMoved = handMoved
     }
 }

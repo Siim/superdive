@@ -7,11 +7,11 @@ import Synchronization
 /// Watches the user's mouse and keyboard while Superdive acts, with a listen-only session event tap on its own thread.
 ///
 /// In `.foreground` scope (default): events tagged with `SuperdiveEventTag`, pointer jitter up to 8 pt and mouse events
-/// inside `excludedRects` or where `isExcluded` says so are ignored. Any other user input calls `onTakeover`; two Escape
-/// presses within 1 s call `onDoubleEscape` instead (the first Escape alone calls nothing). While `escapeOnly` (no task
-/// runs: the user is talking or typing a request in), only the double Escape counts and nothing else is watched for. While
-/// `passive`, only the double Escape counts, and a click, scroll or key that would have been a takeover is timed
-/// (`passiveInputAt`); while `pointerFree`, pointer moves are the user's (a click, scroll or key is a takeover then);
+/// inside `excludedRects` or where `isExcluded` says so are ignored. A nudge of the mouse (`HandMotion`) holds the `brake`
+/// until the hand rests (`onNudge`). Any other user input calls `onTakeover`; two Escape presses within 1 s call
+/// `onDoubleEscape` instead (the first Escape alone calls nothing). While `escapeOnly` (no task runs: the user is talking
+/// or typing a request in), only the double Escape counts and nothing else is watched for. While `passive`, only the
+/// double Escape counts, and a click, scroll or key that would have been a takeover is timed (`passiveInputAt`); while `pointerFree`, pointer moves are the user's (a click, scroll or key is a takeover then);
 /// while `reviewing`, pointer travel is the user's and a click, scroll or key away from the HUD calls `onLeftReview`.
 ///
 /// In `.background(targetPID, targetWindowID)` scope (BG8): pointer moves never pause; clicks and scrolls pause only
@@ -37,8 +37,18 @@ public final class TakeoverMonitor: Sendable {
         var updatedAt: ContinuousClock.Instant?
     }
 
+    /// A takeover, for the HUD and the log to say what it was.
+    public struct Takeover: Sendable, Equatable {
+        public var cause: DiagnosticPauseCause
+        /// Where the pointer was, for the mouse. Nil for a key or an app coming to the front.
+        public var location: CGPoint?
+        public var at: ContinuousClock.Instant
+    }
+
     private struct State {
         var filter = TakeoverFilter()
+        var lastTakeover: Takeover?
+        var onNudge: Callback?
         var onTakeover: Callback?
         var onDoubleEscape: Callback?
         var onLeftReview: Callback?
@@ -164,6 +174,22 @@ public final class TakeoverMonitor: Sendable {
         state.withLock { $0.userActedAt }
     }
 
+    /// The input that last took over from a task that was acting (not input while it was paused already), since `start`.
+    public var lastTakeover: Takeover? { state.withLock { $0.lastTakeover } }
+
+    /// Called as a nudge of the mouse begins, on the tap's thread, once the brake holds: the pointer is the user's until
+    /// the hand rests.
+    public var onNudge: Callback? {
+        get { state.withLock { $0.onNudge } }
+        set { state.withLock { $0.onNudge = newValue } }
+    }
+
+    /// The Talk shortcut while a review card can be answered by voice (`TakeoverFilter.answerShortcut`).
+    public var answerShortcut: TakeoverFilter.ShortcutMatch? {
+        get { state.withLock { $0.filter.answerShortcut } }
+        set { state.withLock { $0.filter.answerShortcut = newValue } }
+    }
+
     /// Engaged by every takeover, on the tap's thread before `onTakeover` runs: user input wins mid-action.
     public var brake: ActionBrake? {
         get { state.withLock { $0.brake } }
@@ -280,6 +306,7 @@ public final class TakeoverMonitor: Sendable {
             state.passiveInputAt = nil
             state.userInputAt = nil
             state.userActedAt = nil
+            state.lastTakeover = nil
         }
         if running.withLock({ $0 != nil }) { return }
 
@@ -434,17 +461,51 @@ public final class TakeoverMonitor: Sendable {
         let passiveBefore = state.filter.lastPassiveInput
         let inputBefore = state.filter.lastUserInput
         let actBefore = state.filter.lastUserAct
+        // With nothing to hold back (no brake), or paused already, a small move is the user's input as any other.
+        let paused = state.brake?.isEngaged ?? false
+        state.filter.holdsNudges = state.brake != nil && !paused
         let decision = state.filter.handle(input, now: now)
         if state.filter.lastPassiveInput != passiveBefore { state.passiveInputAt = now }
         if state.filter.lastUserInput != inputBefore { state.userInputAt = now }
         if state.filter.lastUserAct != actBefore { state.userActedAt = now }
         switch decision {
         case .ignore: return (decision, nil)
+        case .hold:
+            let begins = state.brake?.handMoved(at: now) ?? false
+            return (decision, begins ? state.onNudge : nil)
         case .takeover:
+            if !paused || state.lastTakeover == nil { state.lastTakeover = takeover(input, by: state.filter.lastCause, at: now) }
             state.brake?.engage()
             return (decision, state.onTakeover)
         case .doubleEscape: return (decision, state.onDoubleEscape)
-        case .leftReview: return (decision, state.onLeftReview)
+        case .leftReview:
+            state.lastTakeover = takeover(input, by: state.filter.lastCause, at: now)
+            return (decision, state.onLeftReview)
+        }
+    }
+
+    private static func takeover(_ input: TakeoverFilter.Input, by cause: DiagnosticPauseCause?,
+                                 at now: ContinuousClock.Instant) -> Takeover {
+        let isMouse: Bool = switch input.kind {
+        case .mouseMoved, .mouseDown, .mouseDragged, .scroll: true
+        case .keyDown, .flagsChanged, .appActivated: false
+        }
+        return Takeover(cause: cause ?? .other, location: isMouse ? input.location : nil, at: now)
+    }
+
+    /// The app whose window `takeover` clicked, scrolled or dragged in, or for a key the one in front: for the HUD to name.
+    /// Nil when it isn't known, and for a move, which is over an app only by chance. Reads the window list: not on the main
+    /// thread.
+    public func app(of takeover: Takeover) -> Int32? {
+        switch takeover.cause {
+        case .clicked, .dragged, .scrolled:
+            guard let location = takeover.location else { return nil }
+            return Self.windowOwnerPID(at: location, in: windowServer.onScreenWindows(), ownPID: ownPID,
+                                       screens: windowServer.screens())
+        case .key, .modifier, .appActivated:
+            return windowServer.frontmostPID().flatMap { $0 == ownPID ? nil : $0 }
+        case .moved, .asked, .correcting, .locked, .passwordField, .other:
+            return nil
         }
     }
 

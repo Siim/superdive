@@ -184,10 +184,22 @@ struct DiagnosticRun: Sendable {
     /// Holds shorter than this aren't worth a line: the record is for the waits that make a stall.
     static let holdFloor: Duration = .milliseconds(500)
 
-    /// A wait no other record covers (`DiagnosticHoldKind`), when it lasted at least `holdFloor` or hit its cap.
+    /// What paused the task.
+    mutating func recordPause(_ cause: DiagnosticPauseCause, stepIndex: Int? = nil,
+                              at now: ContinuousClock.Instant = .now) {
+        guard !finished else { return }
+        var record = makeRecord(.pause, at: now)
+        record.pauseCause = cause
+        record.stepIndex = stepIndex
+        record.appClass = lastAppClass
+        sink.record(record)
+    }
+
+    /// A wait no other record covers (`DiagnosticHoldKind`), when it lasted at least `holdFloor` or hit its cap. A nudge
+    /// of the mouse is always kept.
     mutating func recordHold(_ kind: DiagnosticHoldKind, duration: Duration, timedOut: Bool = false,
                              stepIndex: Int? = nil, at now: ContinuousClock.Instant = .now) {
-        guard !finished, timedOut || duration >= Self.holdFloor else { return }
+        guard !finished, timedOut || kind == .handMoving || duration >= Self.holdFloor else { return }
         var record = makeRecord(.hold, at: now)
         record.holdKind = kind
         record.durationMs = Self.ms(duration)
