@@ -240,7 +240,12 @@ public struct LaterCopy: Sendable {
     public func watchStarted(_ watch: Watch, hours count: Int) -> String {
         let what = pick("Watching \(place(watch.place)) until \(echoed(watch.condition)), for \(hours(count)) at most.",
                         "Jälgin: \(place(watch.place)), kuni \(echoed(watch.condition)), kõige rohkem \(hours(count)).")
-        return what + (watch.followUp.map { pick(" Then: ", " Siis: ") + $0 + "." } ?? "")
+        return what + (watch.followUp.map { pick(" Then: ", " Siis: ") + $0 + "." } ?? "") + reminder(of: watch)
+    }
+
+    /// Told as a reminder, so nobody takes it for something Superdive does.
+    private func reminder(of watch: Watch) -> String {
+        watch.reminder.map { pick(" Reminder: ", " Meeldetuletus: ") + echoed($0) + "." } ?? ""
     }
 
     /// The line in the menu and on the HUD: "Watching Final Cut Pro, 12 min".
@@ -288,6 +293,7 @@ public struct LaterCopy: Sendable {
         case .happened(let already):
             let fact = file.map { pick("\($0) has finished downloading.", "\($0) on alla laaditud.") } ?? fact(watch.condition)
             return (already ? pick("Already so: ", "Juba nii: ") : "") + fact + (watch.followUp.map { pick(" Next: ", " Järgmisena: ") + $0 + "." } ?? "")
+                + reminder(of: watch)
         case .gaveUp:
             return pick("The download stopped before it finished.", "Allalaadimine katkes enne lõppu.")
         case .closed:

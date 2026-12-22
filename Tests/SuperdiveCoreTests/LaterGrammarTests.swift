@@ -68,6 +68,180 @@ enum LaterFixture {
         #expect(LaterFixture.parse(text) == .schedule(request: request, when: .once(LaterFixture.now + seconds, timed: true), estonian: estonian))
     }
 
+    /// The whole of what says when, wherever it stands: a day in front and its hour behind are one time.
+    @Test(arguments: [
+        ("send the report this evening at eight", SpokenTime.When.once(date(12, 22, 20), timed: true), "send the report"),
+        ("turn off the music this evening at ten", .once(date(12, 22, 22), timed: true), "turn off the music"),
+        ("turn on Do Not Disturb at ten at night", .once(date(12, 22, 22), timed: true), "turn on Do Not Disturb"),
+        ("send the report in two weeks at nine", .once(LaterFixture.date(1, 5, 9, year: 2027), timed: true), "send the report"),
+        ("in three days open the invoice folder", .once(date(12, 25, 9), timed: true), "open the invoice folder"),
+        ("print the tickets in two weeks", .once(LaterFixture.date(1, 5, 9, year: 2027), timed: true), "print the tickets"),
+        ("tomorrow open Mail at four", .once(date(12, 23, 16), timed: true), "open Mail"),
+        ("today send the report at five", .once(date(12, 22, 17), timed: true), "send the report"),
+        ("at four send the report on Friday", .once(date(12, 25, 16), timed: true), "send the report"),
+        ("every Friday do my weekly report at four", .every(.weekly(days: [6], hour: 16, minute: 0)), "do my weekly report"),
+        ("tomorrow tell Anna that dinner is at seven", .once(date(12, 23, 9), timed: true), "tell Anna that dinner is at seven"),
+        ("play music tonight at twelve", .once(date(12, 23, 0), timed: true), "play music"),
+        ("every Friday night at twelve back up my notes", .every(.weekly(days: [7], hour: 0, minute: 0)), "back up my notes"),
+        ("mängi muusikat sel õhtul kell kaheksa", .once(date(12, 22, 20), timed: true), "mängi muusikat"),
+        ("homme ava Mail kell neli", .once(date(12, 23, 16), timed: true), "ava Mail"),
+        ("täna saada aruanne kell viis", .once(date(12, 22, 17), timed: true), "saada aruanne"),
+        ("igal reedel tee nädala aruanne kell neli", .every(.weekly(days: [6], hour: 16, minute: 0)), "tee nädala aruanne"),
+        ("saada aruanne kahe nädala pärast kell üheksa", .once(LaterFixture.date(1, 5, 9, year: 2027), timed: true), "saada aruanne"),
+        ("kolme päeva pärast ava arvete kaust", .once(date(12, 25, 9), timed: true), "ava arvete kaust"),
+        ("lülita muusika välja kell kümme õhtul", .once(date(12, 22, 22), timed: true), "lülita muusika välja"),
+        ("saada aruanne Annale järgmisel reedel kell neli", .once(LaterFixture.date(1, 1, 16, year: 2027), timed: true), "saada aruanne Annale"),
+        ("ava kalender homme pool viis", .once(date(12, 23, 16, 30), timed: true), "ava kalender"),
+        // The time is when to do it, also with a number, a name or a place before it.
+        ("download Python 3.12 tomorrow at nine", .once(date(12, 23, 9), timed: true), "download Python 3.12"),
+        ("print pages 5 to 10 tomorrow at nine", .once(date(12, 23, 9), timed: true), "print pages 5 to 10"),
+        ("send the Friday report tomorrow at nine", .once(date(12, 23, 9), timed: true), "send the Friday report"),
+        ("play my morning playlist tomorrow at 8", .once(date(12, 23, 8), timed: true), "play my morning playlist"),
+        ("send the report to Anna and Bob tomorrow at nine", .once(date(12, 23, 9), timed: true), "send the report to Anna and Bob"),
+        ("play music for 20 minutes tomorrow at nine", .once(date(12, 23, 9), timed: true), "play music for 20 minutes"),
+        ("mute the sound at ten", .once(date(12, 23, 10), timed: true), "mute the sound"),
+        ("turn the volume down at ten", .once(date(12, 23, 10), timed: true), "turn the volume down"),
+        ("turn off the lights at ten", .once(date(12, 23, 10), timed: true), "turn off the lights"),
+        ("start the call with Anna tomorrow at three", .once(date(12, 23, 15), timed: true), "start the call with Anna"),
+        ("open Calendar tomorrow at 8", .once(date(12, 23, 8), timed: true), "open Calendar"),
+        // "Mornings" and "hommikuti" are every one of them.
+        ("mornings at nine open Mail", .every(.daily(hour: 9, minute: 0)), "open Mail"),
+        ("open Mail in the mornings at eight", .every(.daily(hour: 8, minute: 0)), "open Mail"),
+        ("Friday evenings at eight play jazz", .every(.weekly(days: [6], hour: 20, minute: 0)), "play jazz"),
+        ("hommikuti kell üheksa ava Mail", .every(.daily(hour: 9, minute: 0)), "ava Mail"),
+        ("lukusta arvuti õhtuti kell kümme", .every(.daily(hour: 22, minute: 0)), "lukusta arvuti"),
+        ("igal õhtul kell kümme lülita muusika välja", .every(.daily(hour: 22, minute: 0)), "lülita muusika välja"),
+        ("open the shared folder tomorrow at nine", .once(date(12, 23, 9), timed: true), "open the shared folder"),
+        ("stop the music every night at ten", .every(.daily(hour: 22, minute: 0)), "stop the music"),
+        ("stop recording in 10 minutes", .once(LaterFixture.now + 600, timed: true), "stop recording"),
+        ("in 20 minutes book a taxi", .once(LaterFixture.now + 1200, timed: true), "book a taxi"),
+        ("every Monday at nine book a desk", .every(.weekly(days: [2], hour: 9, minute: 0)), "book a desk"),
+        ("tomorrow at nine add milk to my shopping list", .once(date(12, 23, 9), timed: true), "add milk to my shopping list"),
+        ("read me the news every morning at seven", .every(.daily(hour: 7, minute: 0)), "read me the news"),
+        ("start the backup a week from now at nine", .once(date(12, 29, 9), timed: true), "start the backup"),
+        ("start the backup exactly at nine", .once(date(12, 23, 9), timed: true), "start the backup"),
+        ("open version 2.0 at nine", .once(date(12, 23, 9), timed: true), "open version 2.0"),
+        ("click Next at nine", .once(date(12, 23, 9), timed: true), "click Next"),
+        ("check the weather for tomorrow every evening at eight", .every(.daily(hour: 20, minute: 0)), "check the weather for tomorrow"),
+        ("taaskäivita arvuti öösel kell kolm", .once(date(12, 23, 3), timed: true), "taaskäivita arvuti"),
+        ("mängi muusikat õhtul kell kaheksa", .once(date(12, 22, 20), timed: true), "mängi muusikat"),
+        ("tee varukoopia see reede kell üheksa", .once(date(12, 25, 9), timed: true), "tee varukoopia"),
+        ("turn the lights on at eight", .once(date(12, 23, 8), timed: true), "turn the lights on"),
+        ("shut down the Mac tonight at eleven", .once(date(12, 22, 23), timed: true), "shut down the Mac"),
+        ("Tomorrow at 8 open Mail. Then reply to Anna.", .once(date(12, 23, 8), timed: true), "open Mail. Then reply to Anna"),
+        ("send the report to Mrs. Smith tomorrow at nine", .once(date(12, 23, 9), timed: true), "send the report to Mrs. Smith"),
+        ("ava Mail reede õhtul kell kaheksa", .once(date(12, 25, 20), timed: true), "ava Mail"),
+        ("esmaspäeva hommikul ava Kalender", .once(date(12, 28, 9), timed: true), "ava Kalender"),
+    ])
+    func theWholeTimeCounts(text: String, when: SpokenTime.When, request: String) {
+        guard case .schedule(let found, let time, _) = LaterFixture.parse(text) else {
+            Issue.record("not a schedule: \(text)")
+            return
+        }
+        #expect(found == request)
+        #expect(time == when)
+    }
+
+    @Test(arguments: [
+        ("stop the music in an hour and a half", 5400.0, "stop the music"), ("in two and a half hours open Mail", 9000, "open Mail"),
+        ("close Safari in 2 hours and 15 minutes", 8100, "close Safari"), ("open Mail twenty five minutes from now", 1500, "open Mail"),
+        ("in twenty five minutes check the build", 1500, "check the build"),
+        ("sulge Safari veerand tunni pärast", 900, "sulge Safari"), ("sulge Safari pooleteise tunni pärast", 5400, "sulge Safari"),
+        ("sulge Safari kahekümne viie minuti pärast", 1500, "sulge Safari"), ("sulge Safari kaheksa tunni pärast", 28800, "sulge Safari"),
+        ("kahe ja poole tunni pärast ava Mail", 9000, "ava Mail"),
+    ])
+    func longerDelays(text: String, seconds: Double, request: String) {
+        guard case .schedule(let found, let when, _) = LaterFixture.parse(text) else { Issue.record("not a schedule: \(text)"); return }
+        #expect(found == request && when == .once(LaterFixture.now + seconds, timed: true))
+    }
+
+    /// Only the end of what says when can be read: a schedule for that would run at a time nobody asked for.
+    @Test(arguments: [
+        "do my weekly report every other Friday at four", "do my weekly report every second Friday at four", "send the report Monday and Thursday at ten",
+        "send the report on January 5 at nine", "send the report on the 5th at nine", "send the report on 24/12 at nine", "open Mail today at nine",
+        "send the report next Friday at four", "send the report tonight at four", "open Mail later at nine", "send the report weekly at nine",
+        "turn off the music tomorrow at midnight", "every Friday at midnight back up my notes", "in the evening open Music", "send the report the Friday after next at nine",
+        "send the report by Friday at five", "send the report no later than Friday at five", "tomorrow find a train at eight", "tomorrow tell Anna dinner at seven",
+        "tomorrow book a table at seven",
+        "tee nädala aruanne igal teisel reedel kell neli", "saada aruanne 5. jaanuaril kell üheksa", "saada aruanne 24.12 kell 9", "saada aruanne hiljemalt reedel kell viis",
+        "saada aruanne esmaspäeval ja neljapäeval kell kümme", "sulge Safari paari tunni pärast", "sulge Safari mõne minuti pärast", "sulge Safari saja kahekümne minuti pärast",
+        "ava Mail täna kell üheksa", "õhtul ava Music", "saada aruanne üle nädala reedel kell neli", "homme otsi rong kell kaheksa", "homme ütle Annale õhtusöök kell seitse",
+        "ava Mail pärast lõunat kell kaks", "saada aruanne reedeks kell viieks",
+        "start the backup on 25.12 at nine", "start the backup on Christmas at nine", "play jazz on my birthday at nine", "play jazz on New Year's Eve at nine",
+        "tee varukoopia jõuludel kell üheksa", "mängi muusikat 5. jaanuari õhtul kell kaheksa", "tee varukoopia 1,5 tunni pärast", "saada aruanne ja ütle, et me tuleme kell üheksa",
+        // Two times, or one that is only a limit.
+        "at 9 open Mail and at 10 open Slack", "open Mail at 9 and Slack at 10", "every Friday at four do my weekly report and every Monday open Slack", "send the report before Friday at five",
+        "send the report before lunch at nine", "tomorrow at 8 open Mail, then at nine open Slack",
+        "kell üheksa ava Mail ja kell kümme ava Slack", "ava Mail kell üheksa ja Slack kell kümme", "saada aruanne enne reedet kell viis", "homme kell 8 ava Mail ja ülehomme ava Slack",
+        "at 9 open Mail and at 10 Slack", "every day at nine open Mail and at five", "at nine open Mail, then in 10 minutes close it", "kell üheksa ava Mail ja kell viis",
+        // One that has an end, or days it leaves out.
+        "every morning at nine open Mail until June", "every day at nine open Mail except on weekends", "every Friday at four do my weekly report starting next week",
+        "igal hommikul kell üheksa ava Mail kuni reedeni",
+        // What isn't to be done, and what comes back no more.
+        "do not open Mail at nine", "at nine do not open Mail", "stop opening Mail every morning", "lõpeta Maili avamine igal hommikul",
+        // Only the last of two sentences has the time.
+        "Open Mail. Open Slack at ten.", "Send the report. Turn off the music tomorrow at nine.", "Close it. Open Slack at ten.", "Ava Mail. Ava Slack kell kümme.",
+        // The time something came.
+        "open the link Anna sent me at nine", "play what Anna shared at nine", "ava link, mille Anna saatis kell üheksa",
+    ])
+    func halfATimeIsNone(text: String) {
+        #expect(LaterFixture.parse(text) == nil, "\(text)")
+    }
+
+    /// Pages, versions, verses, ratios and levels are no times.
+    @Test(arguments: [
+        "print pages 5 to 10", "print pages five to ten", "print pages 10 to 12 and 14", "download Python 3.12", "update Node to 22.11", "install macOS 15.10",
+        "open chapter 5.10", "read John 3:16", "open the 16:10 wallpaper", "export the video 16:10", "save it as version 2.15", "play the video at 2:45",
+        "open tab 5 to 10", "run tests 1 to 12", "download episodes 3 to 7",
+        "put the volume at 20", "turn the volume at 10", "put the sound at 15", "turn the brightness at 20", "put the brightness at 20", "put the zoom at 15",
+        "prindi leheküljed 5 kuni 10", "prindi lehed viis kuni kümme", "laadi alla Python 3.12", "uuenda Node versioonile 22.11", "ava peatükk 5.10", "salvesta see versioonina 2.15",
+        "mängi videot 2:45", "ava Johannese 3:16", "laadi alla osad 3 kuni 7", "pane heli 20 peale",
+    ])
+    func numbersAreNotTimes(text: String) {
+        #expect(LaterFixture.parse(text) == nil, "\(text)")
+    }
+
+    /// The time may be what is written, or when people meet: the Brain reads the whole of it.
+    @Test(arguments: [
+        "send an email to Anna inviting her to dinner on Friday at seven", "send an email to Anna to confirm lunch tomorrow at one",
+        "send an email to Anna and ask her to come on Friday at seven", "send a note to the team about the demo tomorrow at nine", "send my notes for the meeting tomorrow at nine",
+        "push lunch with Anna to Friday at one", "push the launch to Friday at one", "push dinner to eight pm", "put lunch with Anna on Friday at one", "put dinner on Friday at seven",
+        "put gym every Monday at six", "do lunch with Anna on Friday at one", "print the tickets for the concert on Friday at seven", "download the slides for the call tomorrow at nine",
+        "open Mail and invite Anna to dinner on Friday at seven", "open Notes and write that lunch is tomorrow at one", "open the menu for dinner on Friday at seven",
+        "saada kiri Annale kutsega õhtusöögile reedel kell seitse", "saada kiri Annale, et lõuna on homme kell üks", "saada aruanne ja küsi Annalt kohtumist homme kell üheksa",
+        "pane lõuna Annaga reedel kell üks", "pane hambaarst reedel kell kümme", "pane trenn igal esmaspäeval kell kuus", "tee kõne Annaga homme kell kolm",
+        "prindi piletid kontserdile reedel kell seitse", "laadi alla slaidid esitluse jaoks ja kutsu Anna homme kell üheksa", "ava Mail ja kutsu Anna lõunale reedel kell üks",
+        "saada kutse Annale reedel kell seitse",
+    ])
+    func aTimeInTheMessageOrTheMeetingIsNotWhenToDoIt(text: String) {
+        #expect(LaterFixture.parse(text) == nil, "\(text)")
+    }
+
+    /// Something for the calendar goes there now, whichever end the time is at.
+    @Test(arguments: [
+        "on Friday at ten add dentist to my calendar", "tomorrow at 3 put lunch with Anna in my calendar", "tomorrow at 3 put lunch with Anna on the calendar",
+        "on Friday at ten add dentist to my work calendar", "every Monday at six add gym to our family calendar", "on Friday add mum's birthday to my calendar",
+        "tomorrow at nine delete dentist from my calendar", "at four add a reminder to call mum", "on Friday at one put lunch with Anna in my diary",
+        "tomorrow at nine set a reminder to pay the rent",
+        "reedel kell kümme lisa hambaarst kalendrisse", "homme kell kolm pane lõuna Annaga mu kalendrisse", "igal esmaspäeval kell kuus lisa trenn kalendrisse",
+        "reedel lisa ema sünnipäev kalendrisse", "homme kell üheksa märgi hambaarst kalendrisse", "homme kell üheksa lisa meeldetuletus maksta üür",
+        "on Friday at ten schedule dentist", "on Friday at seven book a table for two", "tomorrow at 3 put lunch with Anna", "reedel kell kümme lisa hambaarst", "homme kell kaks broneeri laud kahele",
+        "reedel kell üks kanna lõuna Annaga kalendrisse", "homme pane koosolek kirja kell üheksa", "ülehomme kell 10 broneeri koosolek Annaga", "reedel kell kümme kustuta kohtumine Annaga",
+    ])
+    func whatGoesInTheCalendarGoesThereNow(text: String) {
+        #expect(LaterFixture.parse(text) == nil, "\(text)")
+    }
+
+    /// "Next Friday" on a Friday is the one a week later.
+    @Test func nextFridayOnAFriday() {
+        let friday = LaterFixture.date(12, 25, 9)
+        func parse(_ text: String) -> LaterCommand? { LaterGrammar.parse(text, now: friday, calendar: LaterFixture.calendar) }
+        let later = SpokenTime.When.once(LaterFixture.date(1, 1, 16, year: 2027), timed: true)
+        #expect(parse("next Friday at four send the report") == .schedule(request: "send the report", when: later, estonian: false))
+        #expect(parse("saada aruanne järgmisel reedel kell neli") == .schedule(request: "saada aruanne", when: later, estonian: true))
+        #expect(parse("on Friday at four send the report") == .schedule(request: "send the report", when: .once(LaterFixture.date(12, 25, 16), timed: true), estonian: false))
+    }
+
     /// For the calendar, for the message being written, for the search, for right now: never a schedule.
     @Test(arguments: [
         "remind me to call mum tomorrow at nine", "remind me every Friday at four to do my weekly report", "every Friday at four remind me to water the plants",
@@ -152,13 +326,118 @@ enum LaterFixture {
         #expect(LaterFixture.parse(text) == .watch(WatchRequest(condition: condition, followUp: followUp, estonian: estonian)))
     }
 
+    /// Asked only to tell, Superdive does nothing else, whatever verb the words end with. A name with such a word in it stays
+    /// whole.
+    @Test(arguments: [
+        ("tell me when the update is ready to install", "the update is ready to install"),
+        ("let me know when the PR is ready to merge", "the PR is ready to merge"),
+        ("let me know when the report is ready to send", "the report is ready to send"),
+        ("tell me when the PR is ready to review and merge", "the PR is ready to review and merge"),
+        ("tell me when it's done to install it", "it's done to install it"),
+        ("notify me when the build is ready to deploy", "the build is ready to deploy"),
+        ("tell me when the tests pass and merge", "the tests pass and merge"),
+        ("let me know when the upload and sync finishes", "the upload and sync finishes"),
+        ("tell me when the export is done and sync finishes", "the export is done and sync finishes"),
+        ("let me know when the download is finished, so I can install it", "the download is finished"),
+        ("tell me when the import is done but don't close it", "the import is done"),
+        ("tell me when the restart is complete", "the restart is complete"),
+        ("ping me when the export is ready to share", "the export is ready to share"),
+        ("tell me when my online order is ready", "my online order is ready"),
+        ("let me know when the failed build passes", "the failed build passes"),
+        ("tell me when the finished report is ready", "the finished report is ready"),
+        ("let me know when the approved order is delivered", "the approved order is delivered"),
+        ("tell me when the live build is done", "the live build is done"),
+        ("let me know when the completed download is ready to open", "the completed download is ready to open"),
+        ("send me a notification when the build is ready to install", "the build is ready to install"),
+        ("tell me when the build is done open", "the build is done open"),
+        ("tell me when the tests are green and deploy started", "the tests are green and deploy started"),
+        ("tell me when the update is downloaded and ready to install", "the update is downloaded and ready to install"),
+        ("let me know when the backup is done and restore begins", "the backup is done and restore begins"),
+        ("anna teada, kui ehitus on valmis ja test läbib", "ehitus on valmis ja test läbib"),
+        ("anna teada, kui testid on valmis ja deploy tehtud", "testid on valmis ja deploy tehtud"),
+        ("anna teada, kui uuendus on valmis paigaldamiseks", "uuendus on valmis paigaldamiseks"),
+        ("anna teada, kui aruanne on saatmiseks valmis", "aruanne on saatmiseks valmis"),
+        ("anna teada kui fail on valmis ja saada", "fail on valmis ja saada"),
+        ("ütle mulle, kui leht on valmis avaldamiseks", "leht on valmis avaldamiseks"),
+        ("anna teada, kui eksport on valmis, et saaksin selle saata", "eksport on valmis"),
+        ("anna mulle teada, kui kinnitatud tellimus on kohal", "kinnitatud tellimus on kohal"),
+        ("teavita mind, kui ebaõnnestunud ehitus on valmis", "ebaõnnestunud ehitus on valmis"),
+        ("anna teada, kui allalaadimine ja kogu paigaldus on valmis", "allalaadimine ja kogu paigaldus on valmis"),
+        ("anna märku, kui valmis video on üles laaditud", "valmis video on üles laaditud"),
+        ("saada mulle teade, kui ehitus on valmis", "ehitus on valmis"),
+        ("anna teada kohe kui eksport on valmis", "eksport on valmis"),
+        ("anna teada, kui kõik allalaadimised lõppevad", "kõik allalaadimised lõppevad"),
+    ])
+    func askedToTellItOnlyTells(text: String, condition: String) {
+        guard case .watch(let watch)? = LaterFixture.parse(text) else { Issue.record("not a watch: \(text)"); return }
+        #expect(watch.condition == condition)
+        #expect(watch.followUp == nil && watch.reminder == nil, "\(text): \(watch)")
+    }
+
+    /// What to be reminded of is said when the time comes. It is never done.
+    @Test(arguments: [
+        ("remind me when the build is done to email Anna", "the build is done", "email Anna"),
+        ("remind me when the export finishes to send it to my boss", "the export finishes", "send it to my boss"),
+        ("remind me when the upload is complete, to delete the old files", "the upload is complete", "delete the old files"),
+        ("when the build is done, remind me to merge it", "the build is done", "merge it"),
+        ("kui eksport on valmis, tuleta mulle meelde see Annale saata", "eksport on valmis", "see Annale saata"),
+        ("kui ehitus on valmis tuleta meelde logi vaadata", "ehitus on valmis", "logi vaadata"),
+        ("remind me once the export is done that I have to call Anna", "the export is done", "I have to call Anna"),
+    ])
+    func aReminderIsToldAndNotDone(text: String, condition: String, reminder: String) {
+        #expect(LaterFixture.parse(text) == .watch(WatchRequest(condition: condition, reminder: reminder, estonian: text.contains("kui"))))
+    }
+
+    /// A second sentence that isn't more to do isn't part of what is waited for.
+    @Test(arguments: ["Tell me when the build is done. What's the weather like?", "Open the log. Close the window when it's done.", "Anna teada, kui ehitus on valmis. Mis ilm homme on?"])
+    func aSentenceThatIsNotReadIsTheBrains(text: String) {
+        #expect(LaterFixture.parse(text) == nil, "\(text)")
+    }
+
+    /// What to do then has a time of its own: at once would be wrong.
+    @Test(arguments: [
+        "when the export is done, send it to Anna tomorrow at nine", "when the build is done, open the log in 10 minutes", "tell me when the export is done and open the folder tomorrow at nine",
+        "open the log tomorrow at nine when the build is done", "kui ehitus on valmis, ava logi homme kell üheksa",
+    ])
+    func aFollowUpWithItsOwnTimeIsTheBrains(text: String) {
+        #expect(LaterFixture.parse(text) == nil, "\(text)")
+    }
+
+    /// More to do, in so many words, is done as before.
+    @Test(arguments: [
+        ("tell me when the export finishes and open the folder", "the export finishes", "open the folder"),
+        ("tell me when the PR is ready to merge, then merge it", "the PR is ready to merge", "merge it"),
+        ("tell me when the export finishes and open the finished file", "the export finishes", "open the finished file"),
+        ("let me know when Anna answers and read me the reply", "Anna answers", "read me the reply"),
+        ("when the PR is ready to merge, merge it", "the PR is ready to merge", "merge it"),
+        ("when the online order is ready, open the receipt", "the online order is ready", "open the receipt"),
+        ("when the upload is done and sync finishes, open the log", "the upload is done and sync finishes", "open the log"),
+        ("when all uploads finish close Safari", "all uploads finish", "close Safari"),
+        ("when the build is done, tell me and open the log", "the build is done", "open the log"),
+        ("Tell me when the PR is ready to merge. Merge it then.", "the PR is ready to merge", "Merge it then"),
+        ("tell me when everything is done and shut down the Mac", "everything is done", "shut down the Mac"),
+        ("when everything is done shut down the Mac", "everything is done", "shut down the Mac"),
+        ("when Anna replies, book a table for Friday at seven", "Anna replies", "book a table for Friday at seven"),
+        ("kui ehitus on valmis, anna teada ja ava logi", "ehitus on valmis", "ava logi"),
+        ("when the build is finally done open the log", "the build is finally done", "open the log"),
+        ("turn on the lights when the export is done", "the export is done", "turn on the lights"),
+        ("anna teada, kui eksport on valmis, ja ava kaust", "eksport on valmis", "ava kaust"),
+        ("kui kogu ehitus on valmis ava logi", "kogu ehitus on valmis", "ava logi"),
+        ("kui uuendus on valmis, paigalda see", "uuendus on valmis", "paigalda see"),
+        ("kui allalaadimine ja kogu paigaldus on valmis, ava logi", "allalaadimine ja kogu paigaldus on valmis", "ava logi"),
+    ])
+    func whatElseWasAskedForIsDone(text: String, condition: String, followUp: String) {
+        guard case .watch(let watch)? = LaterFixture.parse(text) else { Issue.record("not a watch: \(text)"); return }
+        #expect(watch.condition == condition && watch.followUp == followUp && watch.reminder == nil, "\(text): \(watch)")
+    }
+
     /// Questions about a time, corrections of the task, and what one task does in one go.
     @Test(arguments: [
         "tell me when the meeting is", "tell me when the shop opens", "tell me when my flight leaves", "tell me when to stop", "tell me when you're done",
         "tell me when Anna's birthday is", "let me know if you can open Mail", "let me know if it's ready", "let me know what Anna said",
         "when does the build finish", "when is the meeting done", "when will the export be ready?", "when I say so, close the window",
         "when you're done, open Notes", "when the page loads, click Sign in", "when the dialog appears, click OK", "when I snap, send the draft",
-        "tell me when the movie ends", "tell me a joke", "tell Anna when the export finishes", "tell me the time", "click Save when the page is loaded",
+        "tell me when the movie ends", "tell me when the online shop opens", "when the failed build opens the log", "tell me a joke", "tell Anna when the export finishes", "tell me the time", "click Save when the page is loaded",
         "write to Anna that I'll call when the build is done", "type when it's done", "remind me when the meeting starts",
         "kui palju see maksab", "kui kaua see aega võtab", "anna teada, kui kaua see võtab", "kui oled valmis, sulge aken", "ütle mulle, millal koosolek on",
         "kui leht on laetud, vajuta Logi sisse", "ütle Annale tere",

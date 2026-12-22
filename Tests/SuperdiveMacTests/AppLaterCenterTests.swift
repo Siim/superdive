@@ -652,6 +652,27 @@ private final class BusyWindow: WatchEyes {
         #expect(await rig.until { rig.submitted == ["open the log"] })
     }
 
+    /// Asked only to tell or to remind, it does nothing when the time comes.
+    @Test(arguments: [
+        ("tell me when the update is ready to install", "Watching Xcode until the update is ready to install, for 2 hours at most.", "The update is ready to install."),
+        ("remind me when the build is done to email my boss", "Watching Xcode until the build is done, for 2 hours at most. Reminder: email your boss.", "The build is done. Reminder: email your boss."),
+    ])
+    func whatWasOnlyToBeToldIsNeverDone(asked: String, started: String, told: String) async {
+        let rig = LaterRig()
+        rig.answers.withLock { $0 = [0.1, 0.1, 0.95] }
+        await rig.launch()
+        #expect(await rig.ask(asked) == started)
+        for _ in 0..<600 where rig.posted.isEmpty {
+            rig.set(rig.now + 4)
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(await rig.until { !rig.posted.isEmpty })
+        #expect(rig.posted.first?.text.hasSuffix(told) == true, "\(rig.posted)")
+        #expect(rig.center.book.schedules.isEmpty && rig.center.banner == nil)
+        await rig.pass(12)
+        #expect(rig.submitted.isEmpty)
+    }
+
     @Test func aFourthWatchIsRefusedAndAllCanBeStopped() async {
         let rig = LaterRig()
         await rig.launch()

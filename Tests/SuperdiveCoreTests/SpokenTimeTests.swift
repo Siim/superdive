@@ -52,6 +52,7 @@ import Testing
         ("every Friday at four, do my weekly report", Recurrence.weekly(days: [6], hour: 16, minute: 0), "do my weekly report"),
         ("open Calendar every weekday at 9", .weekly(days: Recurrence.weekdays, hour: 9, minute: 0), "open Calendar"),
         ("every day at 17:30 check my mail", .daily(hour: 17, minute: 30), "check my mail"),
+        ("on weekdays at 9 open Calendar", .weekly(days: Recurrence.weekdays, hour: 9, minute: 0), "open Calendar"),
         ("every morning open Calendar", .daily(hour: 9, minute: 0), "open Calendar"),
         ("every Monday and Thursday at 10am open Notes", .weekly(days: [2, 5], hour: 10, minute: 0), "open Notes"),
         ("Fridays at 4pm, send the report", .weekly(days: [6], hour: 16, minute: 0), "send the report"),
@@ -68,6 +69,166 @@ import Testing
         let match = find(text)
         #expect(match?.when == .every(recurrence))
         #expect(match?.rest == rest)
+    }
+
+    @Test(arguments: [
+        ("take my pills at ten at night", date(12, 22, 22), "take my pills"),
+        ("this evening at eight open Music", date(12, 22, 20), "open Music"),
+        ("this evening open Music", date(12, 22, 19), "open Music"),
+        ("call mum in two days at nine", date(12, 24, 9), "call mum"),
+        ("two weeks from now at 10 call the dentist", date(1, 5, 10, year: 2027), "call the dentist"),
+        ("the day after tomorrow at nine open Mail", date(12, 24, 9), "open Mail"),
+        ("open Mail in an hour and a half", date(12, 22, 15, 30), "open Mail"),
+        ("open Mail at a quarter to five", date(12, 22, 16, 45), "open Mail"),
+        ("open Mail at twenty to five", date(12, 22, 16, 40), "open Mail"),
+        ("at four thirty five open Mail", date(12, 22, 16, 35), "open Mail"),
+        ("call mum on Friday next week at nine", date(1, 1, 9, year: 2027), "call mum"),
+        ("next week on Friday at nine call mum", date(1, 1, 9, year: 2027), "call mum"),
+        ("sel õhtul kell kaheksa ava Music", date(12, 22, 20), "ava Music"),
+        ("helista emale kolme päeva pärast kell üheksa", date(12, 25, 9), "helista emale"),
+        ("nädala pärast kell kümme helista emale", date(12, 29, 10), "helista emale"),
+        ("pooleteise tunni pärast ava Mail", date(12, 22, 15, 30), "ava Mail"),
+        ("kahekümne viie minuti pärast ava Mail", date(12, 22, 14, 25), "ava Mail"),
+        ("kell kakskümmend kaks sulge Safari", date(12, 22, 22), "sulge Safari"),
+        ("kell neli kolmkümmend viis ava Mail", date(12, 22, 16, 35), "ava Mail"),
+        ("kell kümne minuti pärast viis ava Mail", date(12, 22, 16, 50), "ava Mail"),
+        ("järgmise nädala reedel kell üheksa helista emale", date(1, 1, 9, year: 2027), "helista emale"),
+        ("ülejärgmisel reedel kell üheksa helista emale", date(1, 8, 9, year: 2027), "helista emale"),
+    ])
+    func longerTimes(text: String, date: Date, rest: String) {
+        let match = find(text)
+        #expect(match?.when == .once(date, timed: true), "\(text)")
+        #expect(match?.rest == rest)
+    }
+
+    @Test(arguments: [
+        ("call the doctor in 3 days", date(12, 25)), ("renew my passport in two weeks", date(1, 5, year: 2027)), ("cancel the trial in a month", date(1, 22, year: 2027)),
+        ("renew the domain in a year", date(12, 22, year: 2027)), ("helista arstile kolme päeva pärast", date(12, 25)), ("uuenda passi kahe nädala pärast", date(1, 5, year: 2027)),
+        ("tühista proov kuu aja pärast", date(1, 22, year: 2027)), ("uuenda domeeni aasta pärast", date(12, 22, year: 2027)),
+    ])
+    func daysAndLongerLeaveTheHourOpen(text: String, day: Date) {
+        #expect(find(text)?.when == .once(day, timed: false), "\(text)")
+    }
+
+    /// Now is Friday, 25 December 2026, 10:00.
+    @Test func nextFridayOnAFridayIsAWeekLater() {
+        let friday = Self.date(12, 25, 10)
+        func when(_ text: String) -> SpokenTime.When? { SpokenTime.find(in: text, now: friday, calendar: Self.calendar)?.when }
+        let later = Self.date(1, 1, year: 2027), laterAtEleven = Self.date(1, 1, 11, year: 2027)
+        #expect(when("dentist next Friday at 11") == .once(laterAtEleven, timed: true))
+        #expect(when("next Friday") == .once(later, timed: false))
+        #expect(when("hambaarst järgmisel reedel kell 11") == .once(laterAtEleven, timed: true))
+        #expect(when("järgmisel reedel") == .once(later, timed: false))
+        #expect(when("dentist on Friday next week at 11") == .once(laterAtEleven, timed: true))
+        for today in ["dentist on Friday at 11", "dentist this Friday at 11", "hambaarst reedel kell 11", "hambaarst sel reedel kell 11"] {
+            #expect(when(today) == .once(Self.date(12, 25, 11), timed: true), "\(today)")
+        }
+        #expect(when("next Monday at nine") == .once(Self.date(12, 28, 9), timed: true))
+        #expect(when("järgmisel esmaspäeval kell üheksa") == .once(Self.date(12, 28, 9), timed: true))
+    }
+
+    /// Now is Friday, 25 December 2026, 10:00: which days "next" and "järgmisel" are.
+    @Test(arguments: [
+        ("next Friday morning", date(1, 1, 9, year: 2027)), ("next Friday at noon", date(1, 1, 12, year: 2027)), ("at nine next Friday", date(1, 1, 9, year: 2027)),
+        ("on next Friday at nine", date(1, 1, 9, year: 2027)), ("next Friday afternoon at three", date(1, 1, 15, year: 2027)), ("next Friday night at twelve", date(1, 2, year: 2027)),
+        ("next Tuesday at nine", date(12, 29, 9)), ("next Thursday at half past four", date(12, 31, 16, 30)), ("on Friday next week at 16:00", date(1, 1, 16, year: 2027)),
+        ("Monday next week at nine", date(12, 28, 9)),
+        ("järgmisel reedel hommikul", date(1, 1, 9, year: 2027)), ("järgmisel reedel keskpäeval", date(1, 1, 12, year: 2027)), ("kell üheksa järgmisel reedel", date(1, 1, 9, year: 2027)),
+        ("järgmine reede kell üheksa", date(1, 1, 9, year: 2027)), ("järgmisel reedel pärastlõunal kell kolm", date(1, 1, 15, year: 2027)), ("järgmisel reedel õhtul kell kaksteist", date(1, 2, year: 2027)),
+        ("järgmisel teisipäeval kell üheksa", date(12, 29, 9)), ("järgmisel neljapäeval pool viis", date(12, 31, 16, 30)), ("järgmise nädala reedel kell 16", date(1, 1, 16, year: 2027)),
+        ("järgmisel nädalal reedel kell üheksa", date(1, 1, 9, year: 2027)), ("ülejärgmisel reedel kell üheksa", date(1, 8, 9, year: 2027)),
+    ])
+    func nextIsNeverToday(text: String, date: Date) {
+        let friday = Self.date(12, 25, 10)
+        #expect(SpokenTime.find(in: text, now: friday, calendar: Self.calendar)?.when == .once(date, timed: true), "\(text)")
+        #expect(SpokenTime.find(in: "helista emale " + text, now: friday, calendar: Self.calendar)?.when == .once(date, timed: true), "\(text)")
+    }
+
+    /// On a Tuesday "next Friday" is this week's to some and next week's to others, so nobody but the user can say. Estonian
+    /// means next week's.
+    @Test func nextFridayEarlierInTheWeekMayBeTwo() {
+        #expect(find("next Friday at 11 call mum") == nil)
+        #expect(find("call mum next Friday") == nil)
+        #expect(find("next Monday at 11 call mum")?.when == .once(Self.date(12, 28, 11), timed: true))
+        #expect(find("järgmisel reedel kell 11 helista emale")?.when == .once(Self.date(1, 1, 11, year: 2027), timed: true))
+        #expect(find("this Friday at 11 call mum")?.when == .once(Self.date(12, 25, 11), timed: true))
+        // Where weeks begin on Sunday, Sunday is the first day of one.
+        var american = Self.calendar
+        american.firstWeekday = 1
+        let sunday = Self.date(12, 27, 10)
+        #expect(SpokenTime.find(in: "next Friday at 11", now: sunday, calendar: american) == nil)
+        #expect(SpokenTime.find(in: "järgmisel reedel kell 11", now: sunday, calendar: american)?.when == .once(Self.date(1, 1, 11, year: 2027), timed: true))
+        #expect(SpokenTime.find(in: "Friday next week at 11", now: sunday, calendar: american)?.when == .once(Self.date(1, 8, 11, year: 2027), timed: true))
+    }
+
+    /// Twelve at night is where the day ends, not noon, and one o'clock tonight is after it.
+    @Test(arguments: [9, 20])
+    func midnightTonightIsTheOneThatComes(hour: Int) {
+        let now = Self.date(12, 22, hour), midnight = SpokenTime.When.once(Self.date(12, 23), timed: true)
+        func when(_ text: String) -> SpokenTime.When? { SpokenTime.find(in: text, now: now, calendar: Self.calendar)?.when }
+        for text in ["tonight at twelve lock the door", "tonight at midnight lock the door", "this evening at twelve lock the door", "lock the door tonight at 12", "today at midnight lock the door",
+                     "at midnight lock the door", "at twelve at night lock the door", "täna õhtul kell kaksteist lukusta uks", "täna öösel kell kaksteist lukusta uks", "sel õhtul kell 12 lukusta uks",
+                     "täna keskööl lukusta uks", "lukusta uks täna kell 24"] {
+            #expect(when(text) == midnight, "\(text)")
+        }
+        #expect(when("tonight at one lock the door") == .once(Self.date(12, 23, 1), timed: true))
+        #expect(when("täna öösel kell kolm lukusta uks") == .once(Self.date(12, 23, 3), timed: true))
+        #expect(when("tonight at 2am lock the door") == .once(Self.date(12, 23, 2), timed: true))
+        #expect(when("tomorrow night at twelve lock the door") == .once(Self.date(12, 24), timed: true))
+        #expect(when("Friday night at two lock the door") == .once(Self.date(12, 26, 2), timed: true))
+        #expect(when("every night at twelve lock the door") == .every(.daily(hour: 0, minute: 0)))
+        #expect(when("igal õhtul kell kaksteist lukusta uks") == .every(.daily(hour: 0, minute: 0)))
+        #expect(when("every Friday night at one lock the door") == .every(.weekly(days: [7], hour: 1, minute: 0)))
+        #expect(when("tonight at eleven lock the door") == .once(Self.date(12, 22, 23), timed: true))
+    }
+
+    @Test func tonightAtOneIsStillTonightAfterMidnight() {
+        let now = Self.date(12, 23, 0, 30)
+        #expect(SpokenTime.find(in: "tonight at one lock the door", now: now, calendar: Self.calendar)?.when == .once(Self.date(12, 23, 1), timed: true))
+    }
+
+    /// Every word says when, and still it could be two times, or none.
+    @Test(arguments: [
+        "tonight at four", "this evening at two", "tomorrow at midnight", "Friday at midnight", "Friday at 12 am", "tomorrow evening at 9 am", "Monday and Thursday at ten",
+        "tomorrow morning at twelve", "every Friday at midnight", "Friday at two at night", "next week",
+        "täna õhtul kell kolm", "homme keskööl", "homme kell 24", "homme hommikul kell 15", "esmaspäeval ja neljapäeval kell kümme", "järgmisel nädalal", "reedel kell kaks öösel",
+    ])
+    func whatMayBeTwoTimesIsNone(text: String) {
+        #expect(find(text) == nil, "\(text)")
+        #expect(find("lock the door " + text) == nil, "\(text)")
+    }
+
+    @Test(arguments: [
+        "print pages 5 to 10", "download Python 3.12", "update Node to 22.11", "print pages five to ten", "lunch with Anna tomorrow 1 to 2", "tomorrow 1 to 2 lunch with Anna",
+        "lunch tomorrow from 12 to 1pm", "read John 3:16", "open the 16:10 wallpaper", "in 999999999999999999 hours open Mail", "every 999999999999999999 hours open Mail",
+        "prindi leheküljed 5 kuni 10", "laadi alla Python 3.12", "homme 1 kuni 2 lõuna Annaga", "loe Johannese 3:16", "ava Mail paari tunni pärast", "ava Mail mõne minuti pärast",
+        "ava Mail saja kahekümne minuti pärast", "uuenda Node versioonile 22.11", "lõuna homme kella 12 kuni 1",
+    ])
+    func numbersThatAreNoTime(text: String) {
+        #expect(find(text) == nil, "\(text): \(String(describing: find(text)))")
+    }
+
+    @Test func aClockTimeWithSomethingBeforeItStillReads() {
+        #expect(find("at 16.30, open the report")?.when == .once(Self.date(12, 22, 16, 30), timed: true))
+        #expect(find("16:30 open the report")?.when == .once(Self.date(12, 22, 16, 30), timed: true))
+        #expect(find("reedel 16.30 ava aruanne")?.when == .once(Self.date(12, 25, 16, 30), timed: true))
+        #expect(find("at ten to five call mum")?.when == .once(Self.date(12, 22, 16, 50), timed: true))
+        #expect(find("open Mail at 4.30 pm")?.when == .once(Self.date(12, 22, 16, 30), timed: true))
+        #expect(find("ten past four open Mail")?.when == .once(Self.date(12, 22, 16, 10), timed: true))
+    }
+
+    /// What is left of a request once its time was read.
+    @Test func whatIsLeftMaySayMoreAboutWhen() {
+        for left in ["send the report this evening", "send the report in two weeks", "do my report every other", "send it weekly", "send the report on january 5", "send it on the 5th",
+                     "do my report every second", "open mail today", "send the report friday", "clean up once a week", "turn it off on friday night",
+                     "saada aruanne täna", "tee aruanne igal teisel", "saada aruanne reedel", "ava mail pärast lõunat", "saada see hommikul", "saada aruanne jaanuaril"] {
+            #expect(SpokenTime.saysMore(left.split(separator: " ").map(String.init)), "\(left)")
+        }
+        for left in ["send the friday report", "do my weekly report", "play my morning playlist", "play music for 20 minutes", "start the 25 minute timer", "open the evening news", "open mail",
+                     "send this", "open the january report", "search in mail", "reply to every email", "open the draft in mail", "archive the last 30 days",
+                     "tee nädala aruanne", "ava reede aruanne", "saada see", "ava kahe kuu aruanne", "mängi muusikat 20 minutit"] {
+            #expect(!SpokenTime.saysMore(left.split(separator: " ").map(String.init)), "\(left)")
+        }
     }
 
     @Test func aDayWithoutATimeIsTheWholeDay() {

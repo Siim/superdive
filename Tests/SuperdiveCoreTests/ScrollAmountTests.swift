@@ -23,6 +23,7 @@ import Testing
         ("keri natuke alla", .down), ("keri veidi üles", .up), ("keri lehte alla", .down), ("keri algusesse", .top),
         // New wordings of the same.
         ("scroll down a little bit", .down), ("scroll up slightly", .up), ("scroll down again", .down), ("keri natuke", .down), ("keri veel alla", .down),
+        ("scroll back up", .up), ("keri tagasi üles", .up),
     ])
     func withoutAnAmount(said: String, direction: ScrollDirection) {
         #expect(Grammar.parse(said, apps: Self.apps) == .scroll(direction))
@@ -47,6 +48,38 @@ import Testing
     func followsAScroll(said: String, wanted: Command) {
         #expect(ScrollAmount.again(Grammar.normalize(said), after: .scroll(.down, pages: 0.5)) == wanted)
         #expect(ScrollAmount.again(Grammar.normalize(said), after: .openApp("Notes")) == nil)
+    }
+
+    /// Which way "back" and "again" go, only the last scroll says. Nobody scrolls back to read on.
+    @Test(arguments: [
+        "scroll back a bit", "scroll back", "scroll back just a little", "scroll again", "scroll further", "scroll a bit more", "scroll another page", "scroll two more pages",
+        "keri natuke tagasi", "keri tagasi natuke", "keri tagasi", "keri veel", "keri uuesti", "keri natuke veel", "keri veel natuke", "keri edasi", "skrolli tagasi",
+    ])
+    func withoutADirectionTheLastScrollDecides(said: String) {
+        #expect(Grammar.parse(said, apps: Self.apps) == nil)
+        for (last, onward, back) in [(ScrollDirection.down, ScrollDirection.down, ScrollDirection.up), (.up, .up, .down)] {
+            guard case .scroll(let direction, _)? = ScrollAmount.again(Grammar.normalize(said), after: .scroll(last, pages: 0.5)) else { Issue.record("\(said) isn't read"); return }
+            #expect(direction == (said.contains("back") || said.contains("tagasi") ? back : onward), "\(said) after \(last)")
+        }
+    }
+
+    @Test(arguments: [("scroll back a page", 1.0), ("scroll back two pages", 2), ("scroll back half a page", 0.5), ("scroll a page back", 1),
+                      ("keri lehekülg tagasi", 1), ("keri kaks lehekülge tagasi", 2), ("keri tagasi pool lehte", 0.5), ("skrolli leht tagasi", 1)])
+    func pagesBackAreUp(said: String, pages: Double) {
+        #expect(Grammar.parse(said, apps: Self.apps) == .scroll(.up, pages: pages))
+        #expect(ScrollAmount.again(Grammar.normalize(said), after: .scroll(.down)) == .scroll(.up, pages: pages))
+        #expect(ScrollAmount.again(Grammar.normalize(said), after: .scroll(.up)) == .scroll(.down, pages: pages), "back to where it was")
+    }
+
+    @Test func theLastScrollSaysHowFar() {
+        #expect(ScrollAmount.again("scroll again", after: .scroll(.up, pages: 2)) == .scroll(.up, pages: 2))
+        #expect(ScrollAmount.again("scroll back", after: .scroll(.down, pages: 2)) == .scroll(.up, pages: 2))
+        #expect(ScrollAmount.again("scroll back a bit", after: .scroll(.down, pages: 2)) == .scroll(.up, pages: 0.2))
+        #expect(ScrollAmount.again("scroll two more pages", after: .scroll(.up)) == .scroll(.up, pages: 2))
+        #expect(ScrollAmount.again("keri natuke veel", after: .scroll(.up)) == .scroll(.up, pages: 0.2))
+        for said in ["scroll down", "scroll up a page", "scroll two pages", "scroll a bit", "keri alla", "scroll back to the top"] {
+            #expect(ScrollAmount.again(said, after: .scroll(.up)) == nil, "\(said) says it itself")
+        }
     }
 
     @Test func followsAnyScroll() {
@@ -95,6 +128,19 @@ import Testing
         #expect(await rig.pilot.scrollAgain("again") == .scroll(.up, pages: 0.2))
         #expect(await rig.run("press escape") == .done(nil))
         #expect(await rig.pilot.scrollAgain("again") == nil, "something else came after it")
+    }
+
+    /// The Grammar reads some of these too, and doesn't know which way the page went.
+    @Test func backAndAgainGoByTheLastScroll() async {
+        let rig = PilotRig(reflexes: ScriptedReflexes { _, obs, _ in .done(obs) }, plans: [])
+        rig.ax.windowFrame.set(CGRect(x: 100, y: 100, width: 800, height: 600))
+        for said in ["scroll down half a page", "scroll back a bit", "scroll up", "scroll again", "scroll more", "keri veel", "scroll back a page", "scroll down", "keri natuke tagasi"] {
+            #expect(await rig.run(said) == .done(nil), "\(said)")
+        }
+        let scrolls = rig.hands.actions.get().compactMap { action -> String? in
+            if case .scroll(let direction, _, let pages) = action { "\(direction) \(pages ?? 0)" } else { nil }
+        }
+        #expect(scrolls == ["down 0.5", "up 0.2", "up 0.0", "up 0.0", "up 0.0", "up 0.0", "down 1.0", "down 0.0", "up 0.2"])
     }
 
     @Test func againIsForgottenAfterAWhile() async {

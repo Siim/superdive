@@ -15,16 +15,19 @@ public struct Watch: Codable, Sendable, Equatable, Identifiable {
     public var condition: String
     /// What to do then, in their words ("open the log").
     public var followUp: String?
+    /// What to remind the user of then, in their words ("email Anna"). Never done.
+    public var reminder: String?
     public var place: Place
     public var estonian: Bool
     public var startedAt: Date
     public var until: Date
 
-    public init(id: UUID = UUID(), condition: String, followUp: String? = nil, place: Place, estonian: Bool = false,
+    public init(id: UUID = UUID(), condition: String, followUp: String? = nil, reminder: String? = nil, place: Place, estonian: Bool = false,
                 startedAt: Date, until: Date) {
         self.id = id
         self.condition = condition
         self.followUp = followUp
+        self.reminder = reminder
         self.place = place
         self.estonian = estonian
         self.startedAt = startedAt

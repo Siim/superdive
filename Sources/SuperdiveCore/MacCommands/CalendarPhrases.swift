@@ -72,6 +72,8 @@ extension CalendarCommand {
         case reminderAfterTime([Word])
         /// `when`: said after "to my calendar".
         case event(when: [Word], what: [Word], Language)
+        /// It adds something, but where to or what isn't sure: the Brain reads it.
+        case unclear
 
         init?(_ words: [Word]) {
             let keys = words.map(\.key)
@@ -82,8 +84,7 @@ extension CalendarCommand {
             case "add", "set", "create", "make", "put":
                 let start = keys.dropFirst().first.map { ["a", "me"].contains($0) } == true ? (keys.dropFirst(2).first == "a" ? 3 : 2) : 1
                 if keys[0] != "put", keys.dropFirst(start).first == "reminder", keys.count > start + 1 {
-                    let rest = words[(start + 1)...]
-                    guard let addition = Self.reminder(rest.first?.key == "for" ? rest.dropFirst() : rest) else { return nil }
+                    guard let addition = Self.placedReminder(Array(words[(start + 1)...])) else { return nil }
                     self = addition
                     return
                 }
@@ -100,11 +101,17 @@ extension CalendarCommand {
                 self = .reminder(when: words[1..<end].filter { !["mulle", "mul", "palun"].contains($0.key) }, what: Array(what), .estonian)
             case "lisa", "lisada", "pane", "märgi", "kanna":
                 if ["lisa", "lisada", "pane"].contains(keys[0]), keys.count > 2, keys[1] == "meeldetuletus" {
-                    self = .reminder(when: [], what: Array(words[2...]), .estonian)
+                    var what = words[2...]
+                    // "lisa meeldetuletus minu kalendrisse helistada emale"
+                    if let place = what.prefix(2).firstIndex(where: { $0.key == "kalendrisse" }), place == 2 || Self.estonianMine.contains(words[2].key) {
+                        what = words[(place + 1)...]
+                    }
+                    let isSure = !what.isEmpty && !what.contains { ["kalendrisse", "nimekirja", "loendisse", "loetellu", "meeldetuletustesse"].contains($0.key) }
+                    self = isSure ? .reminder(when: [], what: Array(what), .estonian) : .unclear
                     return
                 }
                 guard let end = keys.firstIndex(of: "kalendrisse") else { return nil }
-                self = Self.event(words, verb: 1, place: (["mu", "minu", "mulle"].contains(keys[end - 1]) ? end - 1 : end)...end, .estonian)
+                self = Self.event(words, verb: 1, place: (Self.estonianMine.contains(keys[end - 1]) ? end - 1 : end)...end, .estonian)
             default: return nil
             }
         }
@@ -112,6 +119,9 @@ extension CalendarCommand {
         /// "add dentist on Friday to my calendar on Friday" and "add to my calendar dentist on Friday".
         private static func event(_ words: [Word], verb: Int, place: ClosedRange<Int>, _ language: Language) -> Addition {
             let after = Array(words[(place.upperBound + 1)...])
+            // "Add to my calendar a reminder to call mum": which of the two it is to be isn't said.
+            let what = place.lowerBound <= verb ? after[...] : words[verb..<place.lowerBound]
+            if what.prefix(2).contains(where: { ["reminder", "meeldetuletus"].contains($0.key) }) { return .unclear }
             return place.lowerBound <= verb ? .event(when: [], what: after, language)
                 : .event(when: after, what: Array(words[verb..<place.lowerBound]), language)
         }
@@ -124,7 +134,32 @@ extension CalendarCommand {
             return joiners.contains(first) ? .reminder(when: [], what: Array(words.dropFirst()), .english) : .reminderAfterTime(Array(words))
         }
 
+        /// After "add a reminder", which may say where it goes: "to my calendar to call mum" isn't what to be reminded of. The
+        /// Reminders app has them all, and Calendar shows them. Another list, or a place after what it is about ("to add lunch
+        /// to my calendar"), is for the Brain.
+        private static func placedReminder(_ words: [Word]) -> Addition? {
+            var words = words
+            if let place = place(in: words) {
+                let name = words[(place.lowerBound + 2)...place.upperBound].map(\.key)
+                guard [["calendar"], ["reminders"], ["reminders", "app"], ["reminders", "list"]].contains(name),
+                      !words[..<place.lowerBound].contains(where: { joiners.contains($0.key) }) else { return .unclear }
+                words.removeSubrange(place)
+            }
+            if words.first?.key == "for" { words.removeFirst() }
+            return words.isEmpty ? .unclear : reminder(words[...])
+        }
+
+        /// "to my calendar", "on my to-do list".
+        private static func place(in words: [Word]) -> ClosedRange<Int>? {
+            for start in words.indices.dropLast(2) where ["to", "in", "into", "on", "onto"].contains(words[start].key) && ["my", "the", "our"].contains(words[start + 1].key) {
+                let end = words[(start + 2)...].prefix(3).lastIndex { ["calendar", "reminders", "list", "app"].contains($0.key) }
+                if let end { return start...end }
+            }
+            return nil
+        }
+
         static let joiners: Set<String> = ["to", "about"]
+        private static let estonianMine: Set<String> = ["mu", "minu", "mulle"]
     }
 
     // MARK: - Reading
@@ -135,6 +170,7 @@ extension CalendarCommand {
 
         func command(_ addition: Addition) -> CalendarCommand? {
             switch addition {
+            case .unclear: return nil
             case .reminderAfterTime(let words):
                 guard let joint = words.indices.last(where: { Addition.joiners.contains(words[$0].key) && time(Array(words[..<$0])) != nil }) else { return nil }
                 return command(.reminder(when: Array(words[..<joint]), what: Array(words[(joint + 1)...]), .english))
@@ -151,7 +187,7 @@ extension CalendarCommand {
             case .event(let after, let what, let language):
                 let articles: Set<String> = ["a", "an", "the"]
                 let named = articles.contains(what.first?.key ?? "") ? Array(what.dropFirst()) : what
-                guard let (title, when) = split(named, before: [], after: after), let when else { return nil }
+                guard let (title, when) = split(named, before: [], after: after, isEvent: true), let when else { return nil }
                 switch when {
                 case .once(let date, true):
                     return CalendarCommand(.event(EventDraft(title: title, time: hour(from: date))), language: language)
@@ -168,7 +204,7 @@ extension CalendarCommand {
         private func hour(from start: Date) -> EventDraft.Time { .at(start: start, end: start.addingTimeInterval(EventDraft.usualLength)) }
 
         /// The title in `what`, and the time in the words around it. Nil when any of it is unsure.
-        private func split(_ what: [Word], before: [Word], after: [Word] = []) -> (title: String, when: SpokenTime.When?)? {
+        private func split(_ what: [Word], before: [Word], after: [Word] = [], isEvent: Bool = false) -> (title: String, when: SpokenTime.When?)? {
             var title = what, first = before, last = after
             // The time may stand around the name: "tomorrow call mum at nine". `cut` finds one end at a time.
             for _ in 0..<2 {
@@ -185,9 +221,16 @@ extension CalendarCommand {
                 }
                 title = part.rest
             }
+            // "Tuleta mulle meelde homme, | et pean Annale helistama"
+            if title.count > 1, title[0].key == "et" { title.removeFirst() }
             let said = first + last
             let when = said.isEmpty ? nil : time(said)
-            guard said.isEmpty || when != nil, let name = name(title) else { return nil }
+            // "Berlin trip for two days" isn't on for one.
+            if isEvent, SpokenTime.saysHowLong(title.map(\.key)) { return nil }
+            guard said.isEmpty || when != nil, let name = name(title, hasTime: when != nil) else { return nil }
+            // "Buy tickets for the concert | on Friday at seven": then it starts, and nobody wants to be reminded only then.
+            if !isEvent, first.isEmpty, when != nil, let last = title.last?.key, LaterGrammar.isAnAppointment(last),
+               title.contains(where: { ["for", "about"].contains($0.key) }) || last.hasSuffix("le") { return nil }
             return (name, when)
         }
 
@@ -203,16 +246,17 @@ extension CalendarCommand {
 
         /// `words` when all of them are one time.
         private func time(_ words: [Word]) -> SpokenTime.When? {
-            guard !words.isEmpty, let match = SpokenTime.find(in: Self.text(words), now: now, calendar: calendar), match.rest.isEmpty else { return nil }
-            return match.when
+            SpokenTime.whole(Self.text(words), now: now, calendar: calendar)
         }
 
         private static func text(_ words: [Word]) -> String { words.map(\.said).joined(separator: " ") }
 
         /// The title these words make, or nil when they may say more than what to call it: a time that wasn't read, a
         /// condition, a second sentence, or something only the screen explains ("this").
-        private func name(_ words: [Word]) -> String? {
-            guard let last = words.last, words.count <= 40, !Self.openEnds.contains(last.key) else { return nil }
+        private func name(_ words: [Word], hasTime: Bool) -> String? {
+            guard let last = words.last, words.count <= 40, !Self.openEnds.contains(last.key), !SpokenTime.saysMore(words.map(\.key)) else { return nil }
+            // "First thing | tomorrow", "nine | sharp": it says when, too.
+            if Self.nearTimes.contains(last.key) || words.suffix(2).map(\.key) == ["first", "thing"] { return nil }
             for (index, word) in words.enumerated() {
                 let before = index > 0 ? words[index - 1].key : "", after = index + 1 < words.count ? words[index + 1].key : ""
                 if Self.unsure.contains(word.key) { return nil }
@@ -220,13 +264,22 @@ extension CalendarCommand {
                 if Self.days.contains(word.key), !["the", "my", "our", "his", "her", "their"].contains(before), !Self.estonianDayNames.contains(word.key) { return nil }
                 if ["this", "next", "järgmisel", "sel", "the"].contains(before), ["week", "month", "year", "weekend", "morning", "afternoon", "evening", "night",
                                                                          "nädalal", "kuul", "aastal"].contains(word.key) { return nil }
+                // "By nine", "from twelve to one": a time this doesn't read.
+                if Self.timeLeads.contains(before), word.key.first?.isNumber == true || Self.halves.contains(word.key) || SpokenNumber.single(word.key[...]) != nil { return nil }
+                // "Feed the cat morning and evening". "Movie night" is a thing.
+                let parts: Set<String> = ["morning", "noon", "afternoon", "evening", "night"]
+                if parts.contains(word.key), ["and", "or"].contains(after), index + 2 < words.count, parts.contains(words[index + 2].key) { return nil }
+                // Saved without a time, "call mum at Christmas" would never come up.
+                if !hasTime, Self.occasions.contains(word.key) || ["at", "during", "over"].contains(before) && Self.partsOfADay.contains(word.key)
+                    || word.key == "birthday" && index > 1 && words[index - 2].key == "on" { return nil }
                 if word.key.first?.isNumber == true {
-                    if Self.months.contains(before) || Self.months.contains(after) || ["at", "from", "kell", "till"].contains(before) { return nil }
+                    if SpokenTime.months.contains(before) || SpokenTime.months.contains(after) { return nil }
                     if word.key.contains(where: { ":.".contains($0) }) || word.key.last.map({ "mhdt".contains($0) }) == true { return nil }
                     if after.isEmpty == false, word.said.hasSuffix(".") { return nil }
                 }
                 // Two sentences, or a list of things to do.
-                if index + 1 < words.count, let end = word.said.last, ".!?;".contains(end), word.key.count > 3 { return nil }
+                if index + 1 < words.count, let end = word.said.last, ".!?;".contains(end),
+                   word.key.count > 3 || word.key.count == 3 && word.key != "mrs" && words[index + 1].said.first?.isUppercase == true { return nil }
             }
             let said = Self.text(words).trimmingCharacters(in: CharacterSet(charactersIn: " ,;:!?.–—-\"“”„«»"))
             guard let start = said.first, said.count > 1 else { return nil }
@@ -242,13 +295,19 @@ extension CalendarCommand {
         }()
         /// The forms without an ending belong to a name in Estonian ("reede aruanne").
         private static let estonianDayNames: Set<String> = ["esmaspäeva", "teisipäeva", "kolmapäeva", "neljapäeva", "reede", "laupäeva", "pühapäeva"]
-        private static let months: Set<String> = [
-            "january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december",
-            "jan", "feb", "mar", "apr", "jun", "jul", "aug", "sep", "sept", "oct", "nov", "dec",
-            "jaanuar", "veebruar", "märts", "aprill", "mai", "juuni", "juuli", "oktoober", "detsember",
-            "jaanuaril", "veebruaril", "märtsil", "aprillil", "mail", "juunil", "juulil", "augustil", "septembril", "oktoobril", "novembril", "detsembril",
+        private static let timeLeads: Set<String> = ["at", "from", "till", "until", "by", "around", "about", "between", "in", "past", "kell", "kella", "umbes", "kuni", "alates"]
+        /// "At half three".
+        private static let halves: Set<String> = ["half", "quarter", "pool", "veerand", "kolmveerand"]
+        private static let occasions: Set<String> = [
+            "weekend", "weekends", "christmas", "xmas", "easter", "midsummer", "thanksgiving", "halloween", "bedtime", "lunchtime", "dinnertime", "dawn",
+            "sunrise", "sunset", "dusk", "overnight", "twice", "often", "sometimes",
+            "jõuludel", "jõuluks", "jõuludeks", "jõululaupäeval", "jaanipäeval", "jaanipäevaks", "jaaniõhtul", "sünnipäeval", "sünnipäevaks", "lõunaks", "lõunapausil",
+            "vahel", "tihti", "korda", "kuskil",
         ]
+        private static let nearTimes: Set<String> = ["early", "late", "latest", "sharp", "exactly", "promptly", "vara", "varakult", "hilja", "täpselt"]
+        private static let partsOfADay: Set<String> = ["lunch", "dinner", "breakfast", "work", "home", "school"]
         private static let openEnds: Set<String> = ["to", "from", "at", "until", "till", "on", "in", "for", "by", "and", "or", "with", "the", "a", "an", "my",
+                                                    "is", "are", "of", "about", "than", "that", "around", "umbes", "oli",
                                                     "ja", "või", "ning", "kuni", "kell", "et", "alates"]
         /// Words that say when, on what condition, or that point at the screen.
         private static let unsure: Set<String> = [
@@ -380,8 +439,7 @@ extension CalendarCommand {
         }
 
         private func wholeDay(_ keys: [String]) -> DateInterval? {
-            guard let match = SpokenTime.find(in: keys.joined(separator: " "), now: now, calendar: calendar), match.rest.isEmpty,
-                  case .once(let date, false) = match.when else { return nil }
+            guard case .once(let date, false)? = SpokenTime.whole(keys.joined(separator: " "), now: now, calendar: calendar) else { return nil }
             return day(of: date)
         }
 

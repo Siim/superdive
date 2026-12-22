@@ -363,6 +363,20 @@ private func book(_ when: LaterWhen, created: Date = now) -> (book: LaterBook, i
         #expect(submitted("eksport on valmis", "saada see Annale", estonian: true) == "Eksport on valmis (Final Cut Pro). Nüüd saada see Annale")
     }
 
+    /// A reminder is said as one, so nobody waits for Superdive to do it. A watch saved before there were any still reads.
+    @Test func aReminderIsSaidWhenItHappens() throws {
+        let place = Watch.Place.window(app: "Xcode", bundleID: nil, pid: 1, windowID: 1)
+        let watch = Watch(condition: "the build is done", reminder: "email my boss", place: place, startedAt: now, until: now + 7200)
+        #expect(copy().watchStarted(watch, hours: 2) == "Watching Xcode until the build is done, for 2 hours at most. Reminder: email your boss.")
+        #expect(copy().watchEnded(watch, .happened(already: false), now: now) == "The build is done. Reminder: email your boss.")
+        #expect(copy(estonian: true).watchEnded(Watch(condition: "ehitus on valmis", reminder: "Annale kirjutada", place: place, estonian: true, startedAt: now, until: now),
+                                                .happened(already: false), now: now) == "Ehitus on valmis. Meeldetuletus: Annale kirjutada.")
+        #expect(try JSONDecoder().decode(Watch.self, from: JSONEncoder().encode(watch)) == watch)
+        var saved = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(watch)) as? [String: Any])
+        saved["reminder"] = nil
+        #expect(try JSONDecoder().decode(Watch.self, from: JSONSerialization.data(withJSONObject: saved)).reminder == nil)
+    }
+
     @Test(arguments: [("the export finishes", "The export has finished."), ("Anna replies", "Anna has replied."), ("the build is done", "The build is done."),
                       ("my order is ready", "Your order is ready."), ("all tests pass", "All tests have passed."), ("I get a reply from Anna", "You got a reply from Anna."),
                       ("eksport on valmis", "Eksport on valmis."), ("Anna vastab", "Anna vastas.")])

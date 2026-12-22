@@ -40,46 +40,73 @@ public enum ScrollAmount {
     /// Reads "scroll down half a page", "scroll two pages up", "keri pool lehte alla". `text` is normalised. A number
     /// needs its pages: "scroll to page 3" and "scroll down to the end of chapter 5" are for the Brain.
     static func phrase(_ text: String) -> Command? {
-        var words = ArraySlice(text.split(separator: " "))
-        guard let verb = words.popFirst(), ["scroll", "keri", "skrolli"].contains(verb), (1...7).contains(words.count) else { return nil }
-        var direction: ScrollDirection?
-        var pages: Double?
-        var bit = false, again = false
-        while let word = words.first {
-            if let way = directions[word] {
-                guard direction == nil else { return nil }
-                direction = way
-                words.removeFirst()
-            } else if dropped.contains(word) {
-                words.removeFirst()
-            } else if bits.contains(word) {
-                bit = true
-                words.removeFirst()
-            } else if more.contains(word) {
-                again = true
-                words.removeFirst()
-            } else if lots.contains(word), pages == nil {
-                pages = 3
-                words.removeFirst()
-            } else if let (amount, count) = amount(words), pages == nil {
-                pages = amount
-                words.removeFirst(count)
-            } else {
-                return nil
-            }
-        }
-        guard !(bit && pages != nil), bit || again || pages != nil else { return nil }
-        return .scroll(direction ?? .down, pages: pages)
+        guard let said = Said(text) else { return nil }
+        if let direction = said.direction { return .scroll(direction, pages: said.pages) }
+        // "Scroll again" and "scroll back a bit" go by the last scroll (`again`). Without one, only "back two pages" says
+        // which way: up, to what was read before.
+        if said.isBack { return said.pages.map { .scroll(.up, pages: $0) } }
+        return said.isAgain ? nil : .scroll(.down, pages: said.pages)
     }
 
     /// The scroll `text` asks for just after `last`: the same again, a bit more of it, or a bit back.
     static func again(_ text: String, after last: Command) -> Command? {
-        guard case .scroll(let direction, _) = last, let follow = followUps[text] else { return nil }
+        guard case .scroll(let direction, let lastPages) = last else { return nil }
         let onward: ScrollDirection = [.up, .top].contains(direction) ? .up : .down
-        switch follow {
+        let back: ScrollDirection = onward == .down ? .up : .down
+        switch followUps[text] {
         case .same: return last
         case .more: return .scroll(onward, pages: bit)
-        case .back: return .scroll(onward == .down ? .up : .down, pages: bit)
+        case .back: return .scroll(back, pages: bit)
+        case nil: break
+        }
+        // The same with its verb: "scroll back a page", "scroll a bit more", "keri veel".
+        guard let said = Said(text), said.direction == nil, said.isBack || said.isAgain else { return nil }
+        let pages = said.pages ?? (said.isBit ? bit : nil)
+        if said.isBack { return .scroll(back, pages: pages ?? lastPages) }
+        return pages.map { .scroll(onward, pages: $0) } ?? last
+    }
+
+    /// The words of a sentence that starts with "scroll" or "keri", when it has no others.
+    private struct Said {
+        var direction: ScrollDirection?
+        var pages: Double?
+        var isBit = false, isAgain = false, isBack = false
+
+        init?(_ text: String) {
+            var words = ArraySlice(text.split(separator: " "))
+            guard let verb = words.popFirst(), ["scroll", "keri", "skrolli"].contains(verb), (1...7).contains(words.count) else { return nil }
+            while let word = words.first {
+                // "two more pages"
+                if let (_, used) = SpokenNumber.read(words), let next = words.dropFirst(used).first, more.contains(next) {
+                    isAgain = true
+                    words.remove(at: words.startIndex + used)
+                }
+                if let way = directions[word] {
+                    guard direction == nil else { return nil }
+                    direction = way
+                    words.removeFirst()
+                } else if dropped.contains(word) {
+                    words.removeFirst()
+                } else if backwards.contains(word) {
+                    isBack = true
+                    words.removeFirst()
+                } else if bits.contains(word) {
+                    isBit = true
+                    words.removeFirst()
+                } else if more.contains(word) {
+                    isAgain = true
+                    words.removeFirst()
+                } else if lots.contains(word), pages == nil {
+                    pages = 3
+                    words.removeFirst()
+                } else if let (amount, count) = amount(words), pages == nil {
+                    pages = amount
+                    words.removeFirst(count)
+                } else {
+                    return nil
+                }
+            }
+            guard !(isBit && pages != nil), isBit || isAgain || isBack || pages != nil else { return nil }
         }
     }
 
@@ -103,9 +130,10 @@ public enum ScrollAmount {
     private static let directions: [Substring: ScrollDirection] = [
         "up": .up, "down": .down, "üles": .up, "ülespoole": .up, "alla": .down, "allapoole": .down,
     ]
-    private static let dropped: Set<Substring> = ["a", "an", "the", "by", "back", "whole", "full", "terve", "võrra", "tagasi", "of"]
+    private static let dropped: Set<Substring> = ["a", "an", "the", "by", "just", "whole", "full", "terve", "võrra", "of"]
+    private static let backwards: Set<Substring> = ["back", "tagasi"]
     private static let bits: Set<Substring> = ["bit", "little", "slightly", "tad", "natuke", "natukene", "veidi", "veidike", "pisut"]
-    private static let more: Set<Substring> = ["again", "more", "further", "veel", "uuesti", "edasi"]
+    private static let more: Set<Substring> = ["again", "more", "further", "another", "veel", "uuesti", "edasi"]
     private static let lots: Set<Substring> = ["lot", "palju"]
     private static let nouns: Set<Substring> = [
         "page", "pages", "screen", "screens", "screenful", "leht", "lehe", "lehte", "lehekülg", "lehekülge", "lehekülje",
