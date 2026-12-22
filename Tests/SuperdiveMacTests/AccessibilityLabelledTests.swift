@@ -109,6 +109,7 @@ struct LabelledLiveTests {
     }
 
     @Test func wifiStatusItem() async throws {
+        guard AXIsProcessTrusted() else { try skipLive("Accessibility isn't granted to this process") }
         var times: [Duration] = []
         var found: [UIElement] = []
         for _ in 0..<3 {
@@ -126,14 +127,20 @@ struct LabelledLiveTests {
     }
 
     @Test func otherStatusItemsAfterDiscovery() async throws {
+        if let blocker = CheckEnvironment.screenBlocker() { try skipLive(blocker) }
+        guard AXIsProcessTrusted() else { try skipLive("Accessibility isn't granted to this process") }
         let start = ContinuousClock.now
         await ax.prepareMenuBarExtras()
         log("prepareMenuBarExtras in \((ContinuousClock.now - start).formatted(.units(allowed: [.milliseconds], fractionalPart: .show(length: 1))))")
-        for target in ["the control centre icon in the menu bar", "the battery icon in the menu bar",
-                       "the clock in the menu bar", "the ChatGPT icon in the menu bar", "the File menu"] {
-            _ = await timed(target)
-            _ = await timed(target)
+        // Every Mac shows Control Center and the clock. The others only have to be right if they are there.
+        for (target, isAlwaysThere) in [("the control centre icon in the menu bar", true), ("the clock in the menu bar", true),
+                                        ("the battery icon in the menu bar", false), ("the ChatGPT icon in the menu bar", false),
+                                        ("the File menu", false)] {
+            for look in 1...2 {
+                let (found, _) = await timed(target)
+                #expect(!found.isEmpty || !isAlwaysThere, "\(target), look \(look)")
+                #expect(found.allSatisfy { $0.role == "AXMenuBarItem" && $0.frame.minY < 10 }, "\(target), look \(look): \(found)")
+            }
         }
-        _ = await timed("Control Center", near: CGPoint(x: 1620, y: 16))
     }
 }

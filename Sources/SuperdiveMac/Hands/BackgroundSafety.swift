@@ -305,7 +305,7 @@ public final class FocusSentinel: Sendable {
     private let onTheft: (@Sendable (FocusTheft) -> Void)?
     private let state = Mutex<State>(State())
 
-    /// `pollInterval` defaults to 25 ms so a stolen menu is caught and cancelled well within the 50 ms bound.
+    /// `pollInterval` defaults to 25 ms: a menu that takes the keyboard is seen at one look and cancelled at the next.
     public init(target: TargetWindow, accessibility: ScopedAccessibility, writer: any AXWriter = LiveAXWriter(),
                 frontmostPID: (@Sendable () -> Int32?)? = nil, pollInterval: Duration = .milliseconds(25),
                 onTheft: (@Sendable (FocusTheft) -> Void)? = nil) {

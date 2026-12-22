@@ -85,7 +85,7 @@ struct BrainLiveTests {
         await brain.prewarm()
         try await Task.sleep(for: .seconds(3)) // let the spare boot
         let session = try await brain.openSession()
-        print("[live] session on warm spare: \(session.usedWarmSpare)")
+        #expect(session.usedWarmSpare)
         let first = try await Self.timedTurn(session, BrainRequest(task: Self.task), label: "Claude session turn 1")
         #expect(first.contains { if case .step(let step) = $0 { step.kind == .openApp } else { false } })
         #expect(first.last.map { if case .end = $0 { true } else { false } } == true)
@@ -207,6 +207,7 @@ struct BrainLiveTests {
         let session = try await brain.openSession()
         print("[live] Codex session opened in \(Self.ms(ContinuousClock.now - opening)) ms "
               + "(warm spare: \(await brain.lastPlanUsedWarmSpare))")
+        #expect(await brain.lastPlanUsedWarmSpare)
         let screen = Observation(frame: BrainClaudeSessionTests.pngFrame(width: 1600, height: 1000),
                                  app: AppInfo(name: "Finder", bundleID: "com.apple.finder"))
         let (first, firstStep, _, usage) = try await Self.timedTurn(session, BrainRequest(task: Self.task, observation: screen),
