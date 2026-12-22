@@ -646,7 +646,7 @@ import Testing
     }
 
     /// Return in a browser's own address bar loads the URL typed there: no card (live: "Needs you: Press return" after
-    /// typing x.com, explicit from the second plan on). Return in a field of the page still asks.
+    /// typing x.com). Return in a field of the page still asks.
     @Test func brainPlannedReturnInTheAddressBarDoesNotAsk() async {
         let chrome = AppInfo(name: "Google Chrome", bundleID: "com.google.Chrome", pid: 7)
         let addressBar = UIElement(id: 1, role: "AXTextField", label: "Address and search bar",

@@ -1019,11 +1019,8 @@ struct BG11SafariDeclineTakeoverLiveTests {
             case .catalyst:
                 #expect(classified == .catalyst, "\(candidate.label) (\(candidate.bundleID)) should classify as .catalyst")
             case .electron:
-                // Some modern Electron apps (e.g. Discord's thin updater stub) download Electron Framework at runtime
-                // rather than shipping it under Contents/Frameworks; assert .electron whenever the framework is bundled.
-                if AXAccessibility.isElectron(bundleURL: url) {
-                    #expect(classified == .electron, "\(candidate.label) (\(candidate.bundleID)) should classify as .electron")
-                }
+                // Discord's bundle is an updater without the framework: known by its bundle ID.
+                #expect(classified == .electron, "\(candidate.label) (\(candidate.bundleID)) should classify as .electron")
             default:
                 break
             }

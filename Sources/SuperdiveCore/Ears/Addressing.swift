@@ -22,9 +22,10 @@ public enum VoiceMode: String, Sendable, Equatable, Codable, CaseIterable {
     public var staysOpen: Bool { self != .pushToTalk }
 }
 
-/// A short spoken command that acts at once while a task runs, with no addressee check: stopping or pausing is never
-/// the wrong way to be safe, and standalone resume phrases ("resume", "continue", "go ahead") resume a paused task
-/// when no review card is waiting.
+/// A short spoken command for the task under way. Stopping and pausing act at once, with no addressee check: they are
+/// never the wrong way to be safe. A standalone resume phrase ("resume", "continue", "go ahead") resumes a paused task
+/// when no review card is waiting; from the open mic without the name it is checked first (`VoiceRouting.heard`), as a
+/// colleague's "go ahead" mustn't restart work.
 public enum SpokenControl: Sendable, Equatable {
     case stop
     case pause
@@ -111,6 +112,12 @@ public enum WakePhrase {
         return names.contains(words.joined(separator: " "))
     }
 
+    /// Whether `utterance` has the name in it anywhere ("Superdive, continue", "keep going, Superdive").
+    public static func isNamed(in utterance: String) -> Bool {
+        let words = " " + EchoFilter.normalized(utterance).joined(separator: " ") + " "
+        return names.contains { words.contains(" \($0) ") }
+    }
+
     /// The request after the wake phrase, or nil when `utterance` doesn't start with it (or has nothing after it).
     public static func request(in utterance: String) -> String? {
         var rest = Substring(utterance.trimmingCharacters(in: .whitespacesAndNewlines))
@@ -144,10 +151,14 @@ public struct AddressContext: Sendable, Equatable {
     /// A call or meeting is on, though maybe not in front: a call app or a browser holds the microphone
     /// (`AddressPolicy.inCall(micHolders:)`), like a Zoom call behind the deck being shared or Meet in a browser.
     public var inCall: Bool
+    /// The words only tell a paused `activeTask` to go on ("resume", "go ahead"): work starts again on them.
+    public var resumesTask: Bool
+    /// The open mic heard clear side talk within `AddressPolicy.conversationWindow`: a conversation is under way.
+    public var amidSideTalk: Bool
 
     public init(utterance: String, frontmostApp: String? = nil, frontmostBundleID: String? = nil,
                 activeTask: String? = nil, lastRequest: String? = nil, secondsSinceLastCommand: Int? = nil,
-                inCall: Bool = false) {
+                inCall: Bool = false, resumesTask: Bool = false, amidSideTalk: Bool = false) {
         self.utterance = utterance
         self.frontmostApp = frontmostApp
         self.frontmostBundleID = frontmostBundleID
@@ -155,6 +166,8 @@ public struct AddressContext: Sendable, Equatable {
         self.lastRequest = lastRequest ?? activeTask
         self.secondsSinceLastCommand = secondsSinceLastCommand
         self.inCall = inCall
+        self.resumesTask = resumesTask
+        self.amidSideTalk = amidSideTalk
     }
 }
 
@@ -165,7 +178,8 @@ public struct AddressContext: Sendable, Equatable {
 /// bar is 0.45: corrections and "keep going" said then scored 0.49–0.52 live and were dropped as side talk, so the user
 /// had to say them again (2026-12-18), while side talk said mid-task scores 0.06–0.14 on the live fixtures
 /// (`OpenMicLiveTests`). Only while the task runs: just after one, side talk scored 0.45 there, so the standard bar
-/// stays.
+/// stays. It stays too for a bare "resume" or "go ahead" to a paused task, which people say to each other as well; in
+/// the middle of side talk those need the bar of a call.
 ///
 /// The standard bar was 0.65 until 2026-12-22, when a live session had 37 of 65 sentences dropped, most of them commands
 /// at 0.40–0.64. Jev now also knows the last request, and is told that fragments and follow-ups count: commands and side
@@ -174,6 +188,8 @@ public enum AddressPolicy {
     public static let threshold = 0.50
     public static let callThreshold = 0.85
     public static let taskUnderWayThreshold = 0.45
+    /// How long after clear side talk a bare "go ahead" may still belong to that conversation.
+    public static let conversationWindow: Duration = .seconds(20)
 
     /// Dedicated call and meeting apps whose frontmost window implies a live call, by bundle ID prefix.
     public static let callApps = ["us.zoom.xos", "com.microsoft.teams", "com.apple.FaceTime",
@@ -211,6 +227,7 @@ public enum AddressPolicy {
 
     public static func threshold(for context: AddressContext) -> Double {
         if isCallApp(context.frontmostBundleID) || context.inCall { return callThreshold }
+        if context.resumesTask { return context.amidSideTalk ? callThreshold : threshold }
         return context.activeTask != nil ? taskUnderWayThreshold : threshold
     }
 

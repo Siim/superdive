@@ -162,6 +162,8 @@ final class HUDModel {
             }
         }
     }
+    /// The card's countdown was stopped (`stopCountdown`): it stays until the user answers it, and says so.
+    private(set) var countdownStopped = false
     /// True while paused after stepping away from a waiting review card, so Resume shows the card again.
     private(set) var hasHeldReview = false
     private(set) var teachLabel: String?
@@ -950,6 +952,7 @@ final class HUDModel {
         if planExpanded { planExpanded = false }
         countdownTask?.cancel()
         countdownTask = nil
+        if countdownStopped { countdownStopped = false }
         // Background reviews and sensitive data findings always ask explicitly — never a countdown.
         if backgroundTarget == nil, case .countdown(let duration) = session.confirmMode,
            nextReview.sensitiveFindings.isEmpty {
@@ -966,6 +969,17 @@ final class HUDModel {
         Announcer.announce("Needs you. \(nextReview.title)")
     }
 
+    /// The card on screen doesn't go ahead by itself any more: it stays, and waits for a click (or Escape). The user's hand
+    /// on the mouse does this, on the way to the card or away from it; whatever else should hold a card back calls it too.
+    func stopCountdown() {
+        guard countdown != nil, review != nil else { return }
+        countdownTask?.cancel()
+        countdownTask = nil
+        countdown = nil
+        countdownStopped = true
+        Announcer.announce(HUDCopy.countdownStopped)
+    }
+
     /// Approve or cancel the risky step or bring-forward request. Escape and Cancel decline; nothing approves by keyboard.
     func answer(_ approved: Bool) {
         guard activeReview != nil else { return }
@@ -980,6 +994,7 @@ final class HUDModel {
         countdownTask?.cancel()
         countdownTask = nil
         countdown = nil
+        if countdownStopped { countdownStopped = false }
         if review != nil { review = nil }
         clearPreview()
     }

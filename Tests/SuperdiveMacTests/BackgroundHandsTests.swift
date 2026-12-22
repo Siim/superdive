@@ -207,6 +207,7 @@ private struct Harness: @unchecked Sendable {
         modifierTimeout: Duration = .milliseconds(80),
         sentinelPollInterval: Duration = .milliseconds(10),
         postActionFocusWindow: Duration = .zero,
+        focusWatch: Duration = .zero,
         keyVerifyTimeout: Duration = .milliseconds(30)
     ) -> BackgroundHands.Config {
         BackgroundHands.Config(
@@ -219,6 +220,7 @@ private struct Harness: @unchecked Sendable {
             modifierPollInterval: .milliseconds(5),
             sentinelPollInterval: sentinelPollInterval,
             postActionFocusWindow: postActionFocusWindow,
+            focusWatch: focusWatch,
             keyVerifyTimeout: keyVerifyTimeout
         )
     }
@@ -896,6 +898,7 @@ private struct Harness: @unchecked Sendable {
         #expect(config.keyHold == .milliseconds(1))
         #expect(config.focusPollInterval == .milliseconds(5))
         #expect(config.postActionFocusWindow == .milliseconds(12))
+        #expect(config.focusWatch == .seconds(1))
         #expect(config.keyVerifyTimeout == .milliseconds(50))
     }
 
@@ -1109,7 +1112,7 @@ private struct Harness: @unchecked Sendable {
         #expect(h.hands.isBackgroundEnded)
     }
 
-    @Test func rule3ContinuousFocusSentinelCatchesTimerTriggeredMenuWithin50ms() async throws {
+    @Test func rule3FocusSentinelCatchesTimerTriggeredMenuAtItsSecondLook() async throws {
         let h = Harness(config: Harness.fastConfig(sentinelPollInterval: .milliseconds(10)))
         let openMenu = h.calculator.tree.add("AXMenu", parent: h.calculator.tree.app,
                                              frame: CGRect(x: 200, y: 520, width: 140, height: 80), actions: [AX.cancel])
@@ -1120,18 +1123,127 @@ private struct Harness: @unchecked Sendable {
             return .success
         }
 
-        h.hands.sentinel.start()
-        defer { h.hands.sentinel.stop() }
+        // Counted in looks, one per poll interval, as a busy test run makes any of them late.
+        let looks = Mutex(0)
+        h.calculator.tree.onFocusedApplicationRead = { if $0 == FakeCalculator.pid { looks.withLock { $0 += 1 } } }
+        h.hands.sentinel.keepWatching(for: .seconds(60))
+        defer { h.hands.sentinel.stopWatching() }
 
-        let stoleAt = ContinuousClock.now
         h.calculator.tree.focusedApplication = FakeCalculator.pid
-
-        let caught = await Starved.eventually { h.hands.isBackgroundEnded }
-        let latency = stoleAt.duration(to: .now)
-        #expect(caught)
-        #expect(latency < .milliseconds(50) + Starved.lag)
+        #expect(await Starved.eventually { h.hands.isBackgroundEnded })
+        #expect(looks.withLock { $0 } == 2, "seen at the first look, and sure at the next")
+        #expect(BackgroundHands.Config().sentinelPollInterval * 2 <= .milliseconds(50))
         #expect(h.hands.focusTheft?.dismissed == true)
         #expect(h.calculator.tree.performedActions.contains { CFEqual($0.element, openMenu) && $0.action == AX.cancel })
+    }
+
+    /// A menu that opens about 300 ms after the press (measured): long after the press has returned, and before the next
+    /// step. The next step doesn't wait for the watch.
+    @Test func rule3TheWatchGoesOnAfterAnActionWithoutHoldingUpTheNextOne() async throws {
+        let told = Mutex<[FocusTheft]>([])
+        let h = Harness(config: Harness.fastConfig(sentinelPollInterval: .milliseconds(10), focusWatch: .seconds(60)),
+                        onFocusStolen: { theft in told.withLock { $0.append(theft) } })
+        defer { h.hands.sentinel.stopWatching() }
+        let menu = h.calculator.tree.add("AXMenu", parent: h.calculator.tree.app,
+                                         frame: CGRect(x: 180, y: 500, width: 150, height: 90), actions: [AX.cancel])
+        h.calculator.tree.onAction = { element, action in
+            if CFEqual(element, menu), action == AX.cancel { h.calculator.tree.focusedApplication = 77 }
+            return .success
+        }
+        let seven = try #require(await h.scoped.element(identifier: "Seven"))
+        let eight = try #require(await h.scoped.element(identifier: "Eight"))
+        let started = ContinuousClock.now
+        try await h.hands.press(seven)
+        try await h.hands.press(eight)
+        #expect(started.duration(to: .now) < Starved.patience, "neither press waited for the watch")
+        #expect(!h.hands.isBackgroundEnded)
+
+        h.calculator.tree.focusedApplication = FakeCalculator.pid
+        #expect(await Starved.eventually { told.withLock { !$0.isEmpty } })
+        let theft = try #require(told.withLock { $0.first })
+        #expect(theft.afterAction, "no action failed with it, so the app has to tell the user")
+        #expect(theft.dismissed)
+        #expect(theft.message == "Calculator opened a menu that took your keyboard. Superdive closed it.")
+        #expect(h.calculator.tree.focusedApplication == 77, "the user has the keyboard back")
+
+        // The next step asks for the front, by name, before it touches anything.
+        do {
+            try await h.hands.press(seven)
+            Issue.record("background mode should have ended")
+        } catch let need as NeedsForeground {
+            #expect(need.reason.contains("Calculator"))
+        }
+    }
+
+    /// The keyboard goes to the app a moment before the system says it came to the front: that is the user, and an open
+    /// sheet of theirs mustn't be cancelled.
+    @Test func rule3TheWatchAfterAnActionLeavesTheUserClickingIntoTheAppAlone() async throws {
+        let h = Harness(config: Harness.fastConfig(sentinelPollInterval: .milliseconds(20), focusWatch: .seconds(60)))
+        let seven = try #require(await h.scoped.element(identifier: "Seven"))
+        try await h.hands.press(seven)
+        // The watch sees the keyboard there once; by its second look the app is in front.
+        let server = h.calculator.server
+        h.calculator.tree.onFocusedApplicationRead = { if $0 == FakeCalculator.pid { server.frontmost = $0 } }
+        h.calculator.tree.focusedApplication = FakeCalculator.pid
+        #expect(await Starved.eventually { server.frontmost == FakeCalculator.pid })
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(!h.hands.isBackgroundEnded)
+        #expect(!h.calculator.tree.performedActions.contains { $0.action == AX.cancel })
+        h.hands.sentinel.stopWatching()
+    }
+
+    @Test func rule3TheWatchEndsByItselfAndWhenTheAppIsBroughtForward() async throws {
+        let h = Harness(config: Harness.fastConfig(sentinelPollInterval: .milliseconds(5), focusWatch: .milliseconds(30)))
+        let seven = try #require(await h.scoped.element(identifier: "Seven"))
+        let looks = { h.calculator.tree.calls.filter { $0 == "systemWide:AXFocusedApplication" }.count }
+        /// No look for 60 ms, twelve of its intervals.
+        func hasEnded() async -> Bool {
+            for _ in 0..<100 {
+                let before = looks()
+                try? await Task.sleep(for: .milliseconds(60))
+                if looks() == before { return true }
+            }
+            return false
+        }
+        try await h.hands.press(seven)
+        #expect(await hasEnded(), "about focusWatch after the last action")
+
+        h.hands.sentinel.keepWatching(for: .seconds(60))
+        h.hands.sentinel.stopWatching()
+        #expect(await hasEnded())
+        h.calculator.tree.focusedApplication = FakeCalculator.pid
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(!h.hands.isBackgroundEnded, "nobody looks any more")
+    }
+
+    /// Found between two keys, it isn't "nothing happened": asking for the front would type the text a second time there.
+    @Test func rule3ATheftFoundWhileTypingEndsTheTaskInsteadOfTypingAgainInFront() async throws {
+        let h = Harness(config: Harness.fastConfig())
+        let field = h.calculator.tree.add("AXTextField", parent: h.calculator.window,
+                                          frame: CGRect(x: 170, y: 470, width: 150, height: 24), identifier: "f")
+        h.calculator.tree.set(h.calculator.tree.app, AX.focusedUIElement, field)
+        // The watch latches the theft from its own task, between two keys.
+        let latched = DispatchSemaphore(value: 0)
+        h.poster.onPost.withLock {
+            $0 = { count, _ in
+                guard count == 4 else { return }
+                h.calculator.tree.focusedApplication = FakeCalculator.pid
+                Task.detached {
+                    await h.hands.sentinel.checkOnce()
+                    latched.signal()
+                }
+                _ = latched.wait(timeout: .now() + 10)
+                h.calculator.tree.focusedApplication = 77
+            }
+        }
+        do {
+            try await h.hands.postKeys(text: "hello")
+            Issue.record("typing should have stopped")
+        } catch let stolen as FocusStolen {
+            #expect(stolen.endingMessage == "Calculator took your keyboard while Superdive worked in it in the background. "
+                + "The task stopped there.")
+        }
+        #expect(h.poster.keyDowns.map(\.text) == ["h", "e"])
     }
 
     @Test func rule3FocusSentinelIgnoresGenuineFrontmostActivationByUser() async {
@@ -1409,8 +1521,13 @@ private struct Harness: @unchecked Sendable {
 /// Run with: `SUPERDIVE_LIVE=1 swift test --filter BackgroundHandsLiveTests`.
 @Suite(.serialized, .enabled(if: ProcessInfo.processInfo.environment["SUPERDIVE_LIVE"] == "1"))
 struct BackgroundHandsLiveTests {
+    private static func requireAMacToTestOn() throws {
+        if let blocker = CheckEnvironment.screenBlocker() { try skipLive(blocker) }
+        guard AXIsProcessTrusted() else { try skipLive("Accessibility isn't granted to this process") }
+    }
+
     @Test func calculator12Times7InCurrentModeWithoutActivating() async throws {
-        guard CheckEnvironment.screenBlocker() == nil, AXIsProcessTrusted() else { return }
+        try Self.requireAMacToTestOn()
         let bundleID = "com.apple.calculator"
         let alreadyRunning = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first
         let running: NSRunningApplication
@@ -1419,9 +1536,9 @@ struct BackgroundHandsLiveTests {
             running = existing
             launchedByTest = false
         } else {
-            guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else { return }
+            guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else { try skipLive("Calculator isn't installed") }
             let launched = try await LiveBackgroundAppLauncher().launch(at: url, opening: [])
-            guard let app = NSRunningApplication(processIdentifier: launched.pid) else { return }
+            let app = try #require(NSRunningApplication(processIdentifier: launched.pid), "the launched Calculator is gone")
             running = app
             launchedByTest = true
         }
@@ -1436,9 +1553,9 @@ struct BackgroundHandsLiveTests {
             foundTarget = await finder.target(in: appInfo)
             if foundTarget == nil { try? await Task.sleep(for: .milliseconds(100)) }
         }
-        guard let target = foundTarget else { return }
+        guard let target = foundTarget else { try skipLive("Calculator has no usable window on screen") }
         // Never touch Calculator if the user is currently in it.
-        guard !(await finder.userPIDs().contains(target.app.pid)) else { return }
+        guard !(await finder.userPIDs().contains(target.app.pid)) else { try skipLive("the user is in Calculator") }
 
         let scoped = ScopedAccessibility(target: target)
         let hands = BackgroundHands(target: target, accessibility: scoped)
@@ -1496,11 +1613,11 @@ struct BackgroundHandsLiveTests {
     }
 
     @MainActor @Test func fixtureKeyWindowTypingAndNonKeyWindowRefusal() async throws {
-        guard CheckEnvironment.screenBlocker() == nil, AXIsProcessTrusted() else { return }
+        try Self.requireAMacToTestOn()
         let buildDir = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent(".build/debug/BackgroundFixture")
-        guard FileManager.default.isExecutableFile(atPath: buildDir.path) else { return }
+        guard FileManager.default.isExecutableFile(atPath: buildDir.path) else { try skipLive("BackgroundFixture isn't built") }
         let bundle = try FixtureBundle.locate(explicit: nil, executable: buildDir)
         let logURL = FileManager.default.temporaryDirectory.appendingPathComponent("bg5-live-\(UUID().uuidString).log")
         defer { try? FileManager.default.removeItem(at: logURL) }
@@ -1533,11 +1650,11 @@ struct BackgroundHandsLiveTests {
     }
 
     @MainActor @Test func fixtureFocusSentinelCatchesStolenMenuWithin50ms() async throws {
-        guard CheckEnvironment.screenBlocker() == nil, AXIsProcessTrusted() else { return }
+        try Self.requireAMacToTestOn()
         let buildDir = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent(".build/debug/BackgroundFixture")
-        guard FileManager.default.isExecutableFile(atPath: buildDir.path) else { return }
+        guard FileManager.default.isExecutableFile(atPath: buildDir.path) else { try skipLive("BackgroundFixture isn't built") }
         let bundle = try FixtureBundle.locate(explicit: nil, executable: buildDir)
         let logURL = FileManager.default.temporaryDirectory.appendingPathComponent("bg5-sentinel-\(UUID().uuidString).log")
         defer { try? FileManager.default.removeItem(at: logURL) }
@@ -1551,18 +1668,18 @@ struct BackgroundHandsLiveTests {
         let hands = BackgroundHands(target: main, accessibility: scoped,
                                     config: BackgroundHands.Config(sentinelPollInterval: .milliseconds(15)))
 
-        guard let popup = await scoped.element(identifier: "fixture.popup") else { return }
-        hands.sentinel.start()
-        defer { hands.sentinel.stop() }
+        let popup = try #require(await scoped.element(identifier: "fixture.popup"), "the fixture shows no pop-up")
+        hands.sentinel.keepWatching(for: .seconds(2))
+        defer { hands.sentinel.stopWatching() }
 
         // Open the fixture's pop-up directly through raw AX (BackgroundHands itself refuses AXPopUpButton).
         let openedAt = ContinuousClock.now
         _ = await scoped.withLiveElement(popup) { AXUIElementPerformAction($0, AX.press as CFString) }
         let caught = await Starved.eventually(within: .seconds(1)) { hands.isBackgroundEnded }
-        if caught, let theft = hands.focusTheft {
-            let delay = openedAt.duration(to: theft.detectedAt)
-            #expect(theft.cancelSent)
-            #expect(delay < .milliseconds(500), "Sentinel detected menu theft in \(delay)")
-        }
+        #expect(caught, "the pop-up's menu took the keyboard and nobody noticed, or it never took it")
+        let theft = try #require(hands.focusTheft)
+        let delay = openedAt.duration(to: theft.detectedAt)
+        #expect(theft.cancelSent)
+        #expect(delay < .milliseconds(500), "Sentinel detected menu theft in \(delay)")
     }
 }

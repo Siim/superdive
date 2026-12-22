@@ -144,9 +144,6 @@ public actor Pilot {
     /// This task was in, acted in or was asked about a sensitive app (`isSensitive`), or handled sensitive data: its
     /// recap keeps only what was asked and how it ended.
     private var touchedSensitive = false
-    /// This task's Brain turn (or adopted speculation) carried a recent-task recap: every risky step in this task
-    /// requires an explicit OK, never a countdown.
-    private var carriedRecap = false
     /// This run ended because the user declined a review card (as opposed to cancellation/Stop).
     private var userDeclined = false
     /// This task was an explicit memory command (remember/forget/reset): kept out of `recent` task recaps so a
@@ -380,9 +377,6 @@ public actor Pilot {
     private var sessionGeneration = 0
     /// True while `session` is a warm session carried over from a prior finished task (cleared if closed and reopened).
     private var sessionIsCarried = false
-    /// True when this task adopted a carried warm session or ran as an open-mic continuation: risky steps always
-    /// require an explicit OK (never countdown mode).
-    private var forceExplicitApproval = false
     /// The turn whose steps are running. FIRE refuses to act once it has died.
     private var feed: TurnFeed?
     /// Brain turns this task: first plan, re-plans and continuations.
@@ -497,9 +491,6 @@ public actor Pilot {
         let warmKey: WarmBrainSessionKey?
         /// `Pilot.warmGeneration` when `session` was adopted/opened.
         let warmGeneration: Int
-        /// True when the speculated Brain request carried a recent-task recap: adopting it forces explicit OK on risky
-        /// steps (`carriedRecap`).
-        let hadRecap: Bool
         /// Leading side-effect-free steps already completed by an earlier prefix partial that this partial extended.
         let carriedOver: [SpeculatedStep]
         /// Leading side-effect-free steps completed for this speculation (indices `0..<count` of `feed` when present).
@@ -517,7 +508,7 @@ public actor Pilot {
              look: TurnLook?, startedAt: ContinuousClock.Instant, effort: String? = nil, memoryEnabled: Bool = false,
              memoryRevision: UInt64 = 0, session: (any BrainSession)?, feed: TurnFeed?,
              sessionIsCarried: Bool = false, warmPriorTurns: Int = 0, warmKey: WarmBrainSessionKey? = nil,
-             warmGeneration: Int = 0, hadRecap: Bool = false, carriedOver: [SpeculatedStep] = []) {
+             warmGeneration: Int = 0, carriedOver: [SpeculatedStep] = []) {
             self.id = id
             self.originalText = originalText
             self.text = text
@@ -536,7 +527,6 @@ public actor Pilot {
             self.warmPriorTurns = warmPriorTurns
             self.warmKey = warmKey
             self.warmGeneration = warmGeneration
-            self.hadRecap = hadRecap
             self.carriedOver = carriedOver
         }
     }
@@ -805,8 +795,10 @@ public actor Pilot {
     /// - Requires active screen capture (`brainObservation`): without a frame it plans nothing and never acts.
     /// - Only non-risky leading `open_app` steps (`SpeculationPrefix.isSideEffectFree`) may run before commit, and
     ///   never over a sensitive app, system prompt, or secure input. Nothing that clicks, types, presses keys,
-    ///   scrolls, drags, points, waits, says, or is risky ever runs before commit. It emits no events and never asks
-    ///   the Guard before commit.
+    ///   scrolls, drags, points, waits, says, or is risky ever runs before commit. The pointer may glide to a safe
+    ///   control the words name (`preLocateAndGlide`). It emits no events and never asks the Guard before commit.
+    /// - With background mode on it only plans (`actsAhead`): no app comes to the front and the pointer stays the
+    ///   user's, as the finished request may well run behind their windows.
     /// - A newer partial that extends the current prefix preserves already-completed leading steps; one that
     ///   contradicts or diverges from it drops the previous speculation immediately.
     /// - `run` adopts the speculation on an exact match or a non-contradicting prefix extension (continuing the Brain
@@ -884,7 +876,7 @@ public actor Pilot {
         // Grammar-recognized prefix: only side-effect-free commands (`open_app`) act ahead, without opening a Brain.
         if let command = Grammar.parse(trimmed, apps: apps) {
             let step = command.step
-            guard SpeculationPrefix.isSideEffectFree(step) else { return }
+            guard SpeculationPrefix.isSideEffectFree(step), actsAhead else { return }
             // Speculative execution requires active screen capture.
             guard let (observation, place) = try? await brainObservation(after: nil, detail: .glance) else { return }
             guard !superseded() else { return }
@@ -936,7 +928,7 @@ public actor Pilot {
             let alreadyOpened = carriedOver.contains {
                 $0.step.kind == .openApp && Self.sameApp($0.step.app ?? "", leadingApp)
             }
-            if !alreadyOpened {
+            if !alreadyOpened, actsAhead {
                 // Speculative execution requires active screen capture.
                 guard let observation = try? await ports.eyes.observe(after: nil, detail: .glance) else { return }
                 guard !superseded() else { return }
@@ -1123,7 +1115,7 @@ public actor Pilot {
             memoryRevision: memoryRevision, session: opened, feed: buffered,
             sessionIsCarried: finalWarmCarry, warmPriorTurns: warmPriorTurns,
             warmKey: adoptedWarmKey, warmGeneration: specWarmGeneration,
-            hadRecap: !recent.isEmpty, carriedOver: carriedOver
+            carriedOver: carriedOver
         )
         speculation = entry
         let entryID = entry.id
@@ -1275,7 +1267,7 @@ public actor Pilot {
     private func glideSpeculativePointerIfAllowed(to point: CGPoint, in displayFrame: CGRect, generation: Int) async {
         guard generation == speculationGeneration, current == nil, !taskRunning, !paused, !Task.isCancelled else { return }
         guard displayFrame.contains(point) else { return }
-        guard ports.canMovePointerSpeculatively?() ?? true else { return }
+        guard actsAhead, ports.canMovePointerSpeculatively?() ?? true else { return }
         if let last = lastSpeculativePointerPoint, hypot(last.x - point.x, last.y - point.y) <= 8 {
             return
         }
@@ -1327,9 +1319,13 @@ public actor Pilot {
         }
     }
 
+    /// Whether a half-said request may already open an app or move the pointer. Not with background mode on: which app
+    /// it runs in, and whether that is behind the user's windows, is only decided on the whole sentence.
+    private var actsAhead: Bool { !settings.backgroundMode }
+
     /// Whether `step` may execute speculatively right now without asking the Guard or touching sensitive UI.
     private func canExecuteSpeculatively(_ step: Step, front: AppInfo?) -> Bool {
-        guard SpeculationPrefix.isSideEffectFree(step) else { return false }
+        guard actsAhead, SpeculationPrefix.isSideEffectFree(step) else { return false }
         guard !isSensitive(front, owners: []) else { return false }
         guard !SafetyRules.isSystemPrompt([front?.bundleID]) else { return false }
         guard !ports.accessibility.isSecureInputActive() else { return false }
@@ -1652,7 +1648,6 @@ public actor Pilot {
             // A look taken before a speculative `open_app` belongs to the previous app, not the newly opened one.
             turnLook = candidate.executedFromFeed.isEmpty ? candidate.look : nil
             if let seq = turnLook?.frame.lastChangeSequence { lastChangeSequence = seq }
-            if candidate.hadRecap { carriedRecap = true }
             if !candidate.carriedOver.isEmpty {
                 emit(.plan(Plan(steps: candidate.carriedOver.map(\.step))))
                 applyCompletedSpeculativeSteps(candidate.carriedOver, emitSteps: true)
@@ -1682,7 +1677,6 @@ public actor Pilot {
                     turns = 1
                     sessionTurnsStarted = candidate.warmPriorTurns + 1
                     sessionTurnMap = [sessionTurnsStarted: 1]
-                    if candidate.hadRecap { carriedRecap = true }
                 } else {
                     await candidateSession.close()
                 }
@@ -1877,7 +1871,6 @@ public actor Pilot {
         planPath = .none
         requestScope = ScopeGuard.scope(for: asked)
         initialApp = nil
-        carriedRecap = false
         userDeclined = false
         workedSteps = []
         lastPointed = nil
@@ -1945,7 +1938,6 @@ public actor Pilot {
         history = []
         turns = 0
         sessionIsCarried = false
-        forceExplicitApproval = isContinuation
         sessionGeneration = warmGeneration
         locateAsk = false
         locateAsks = 0
@@ -2290,6 +2282,9 @@ public actor Pilot {
         } catch let error as PlanError {
             recordPendingSendBlocked()
             return .failed("The plan wasn't usable (\(error)).")
+        } catch let ending as any TaskEnding {
+            recordPendingSendBlocked()
+            return Task.isCancelled ? stopped() : .failed(ending.endingMessage)
         } catch {
             recordPendingSendBlocked()
             return Task.isCancelled ? stopped() : .failed("Something went wrong: \(error.localizedDescription)")
@@ -2580,7 +2575,7 @@ public actor Pilot {
         guard let target = await stage.target(in: candidate) else { return nil }
         if target.app.pid != 0, userPIDs.contains(target.app.pid) { return nil }
         if isSensitive(target.app, owners: []) || isAlwaysInFront(target.app) { return nil }
-        let appClass = await stage.appClass(of: target.app)
+        let appClass = await stage.appClass(in: target)
         if AppClass.frontOnly.contains(appClass) || AppClass.unmeasured.contains(appClass) { return nil }
         return (target, appClass)
     }
@@ -2827,7 +2822,6 @@ public actor Pilot {
         feed = spec.feed
         turnLook = spec.look
         if let seq = spec.look?.frame.lastChangeSequence { lastChangeSequence = seq }
-        if !recentSnapshot.isEmpty { carriedRecap = true }
         if let looked = spec.looked { plannedOn(looked.observation, place: looked.place, mark: spec.mark) }
         if isWarmCarry { emit(.note("Continuing warm Brain session")) }
         emit(.state(.planning))
@@ -3130,7 +3124,6 @@ public actor Pilot {
             unchanged = nil
         }
         let recent = recentTasks()
-        if !recent.isEmpty { carriedRecap = true }
         let request = BrainRequest(task: task, observation: observation, history: history, replanReason: reason,
                                    screenUnchanged: unchanged, heard: heard, effort: effort,
                                    instructions: instructions, recent: recent,
@@ -3223,8 +3216,6 @@ public actor Pilot {
         feed = first
         var activeTask = originalTask
         var userDirected = firstUserDirected
-        /// Plans this task (the Grammar or Router plan counts). Risky steps from the second plan on need an explicit OK.
-        var plans = 1
         var index = startIndex, replans = 0
         /// Step indices amended mid-turn: their replacement always requires fresh explicit approval.
         var amendedIndices: Set<Int> = []
@@ -3261,7 +3252,6 @@ public actor Pilot {
                 let steered = try await applyPendingSteers(originalTask: originalTask, current: current)
                 activeTask = steered.task
                 current = steered.turn
-                plans += 1
                 userDirected = false
                 index = 0
                 lastStepDisplay = nil
@@ -3293,7 +3283,6 @@ public actor Pilot {
                     let steered = try await applyPendingSteers(originalTask: originalTask, current: current)
                     activeTask = steered.task
                     current = steered.turn
-                    plans += 1
                     userDirected = false
                     index = 0
                     lastStepDisplay = nil
@@ -3346,7 +3335,6 @@ public actor Pilot {
                 }
                 current = try await startTurn(task: activeTask, reason: nextReason, detail: settings.locateDetail,
                                               effort: taskEffort, turnReason: .continuation, display: lastStepDisplay)
-                plans += 1
                 userDirected = false
                 index = 0
                 lastStepDisplay = nil
@@ -3558,7 +3546,6 @@ public actor Pilot {
                                           detail: replan.look ? settings.locateDetail : settings.verifyDetail,
                                           effort: effort, turnReason: nextTurnReason, isReplan: true,
                                           display: replan.display)
-            plans += 1
             userDirected = false
             index = 0
             lastStepDisplay = nil
@@ -7342,8 +7329,9 @@ public actor Pilot {
     private var neverAsks: Bool { settings.approval == .automatic && !runOrigin.alwaysAsks }
 
     /// How the Guard asks: a sensitive step, any risky step in background mode (the user may not see the covered
-    /// window), any risky step from the second plan on, or any risky step in a task carrying a recent-task recap
-    /// needs an explicit OK (approvals never carry over).
+    /// window), and one the caller holds `explicitOnly` (a step amended mid-turn, any in a run the user steered, a branch
+    /// the screen chose, one beyond what was asked for) need an explicit OK. A risky step first seen in a re-plan, or in
+    /// a task that knows of recent ones, counts down like any other: that is deliberate. Approvals never carry over.
     private func confirmMode(sensitive: Bool, explicitOnly: Bool) -> ConfirmMode {
         if explicitOnly || sensitive || venue != .foreground { return .explicit }
         switch settings.approval {
@@ -7541,6 +7529,11 @@ public actor Pilot {
             }
             selectedAll = false
             throw unknown
+        } catch let ending as any TaskEnding {
+            // It may well have landed: what it was sending counts as sent, never as held back.
+            if let pending = sendInFlight { recordSendFired(pending) }
+            if riskyInFlight { firedRisky = true }
+            throw ending
         } catch is ActionHeld {
             // Nothing happened. What the step was decided on is stale, as after a pause: it looks again first.
             markStale()

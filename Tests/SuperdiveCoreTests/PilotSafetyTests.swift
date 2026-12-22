@@ -1989,7 +1989,7 @@ private let finder = AppInfo(name: "Finder", bundleID: "com.apple.finder", pid: 
         #expect(explicit.guardian.modes.get() == [.explicit])
     }
 
-    @Test func replanSensitiveAppsAndMultiDeleteForceExplicitWithDefaultCountdown() async {
+    @Test func aReplanCountsDownByDefaultWhileSensitiveAppsAndMultiDeletesStayExplicit() async {
         // Routine re-plan risky step still goes through the Guard and honors default 5 s countdown.
         let replan = SafetyRig(reflexes: ScriptedReflexes { ask, obs, _ in
             ask.target == "the Missing button" ? .found(obs, x: 0.5, y: 0.5, visible: 0.1) : .found(obs, x: 0.5, y: 0.5, done: nil)

@@ -672,14 +672,38 @@ private func until(_ condition: () -> Bool) async {
         #expect(VoiceRouting.planAhead("open Safari and go", mode: .pushToTalk) == .plan("open Safari and go"))
     }
 
-    @Test func aSentenceJevCouldntAnswerForRunsOnlyWithoutAKey() {
+    @Test func aSentenceJevCouldntAnswerForNeverRuns() {
         let context = AddressContext(utterance: "Press command W")
-        #expect(!VoiceRouting.runsChecked(probability: nil, hasJev: true, context: context),
-                "a Jev blip doesn't let a video act")
-        #expect(VoiceRouting.runsChecked(probability: nil, hasJev: false, context: context),
-                "with no key the task says what is missing")
-        #expect(VoiceRouting.runsChecked(probability: 0.9, hasJev: true, context: context))
-        #expect(!VoiceRouting.runsChecked(probability: 0.4, hasJev: true, context: context))
+        #expect(!VoiceRouting.runsChecked(probability: nil, context: context), "a Jev blip doesn't let a video act")
+        #expect(VoiceRouting.runsChecked(probability: 0.9, context: context))
+        #expect(!VoiceRouting.runsChecked(probability: 0.4, context: context))
+    }
+
+    /// Without a Jev key only what directly follows an answer or a question runs without the name.
+    @Test func withNobodyToAskOnlyAFollowUpToWhatWasJustShownRuns() {
+        let context = AddressContext(utterance: "and in Fahrenheit")
+        func runs(_ answer: String?, after seconds: Double, _ context: AddressContext) -> Bool {
+            VoiceRouting.runsUnjudged(lastAnswer: answer.map { ($0, start) }, at: start + .seconds(seconds), context: context)
+        }
+        #expect(!runs(nil, after: 0, context), "nothing was shown")
+        #expect(runs("It is 21 degrees.", after: 0, context))
+        #expect(runs("It is 21 degrees.", after: 10, context))
+        #expect(!runs("It is 21 degrees.", after: 10.5, context))
+        #expect(runs("Which Anna do you mean?", after: 20, context), "a question waits longer for its reply")
+        #expect(!runs("Which Anna do you mean?", after: 20.5, context))
+
+        var onACall = context
+        onACall.inCall = true
+        #expect(!runs("Which Anna do you mean?", after: 1, onACall), "on a call the reply may be for the others")
+        let zoom = AddressContext(utterance: "and in Fahrenheit", frontmostApp: "zoom.us", frontmostBundleID: "us.zoom.xos")
+        #expect(!runs("Which Anna do you mean?", after: 1, zoom))
+
+        for question in ["Which Anna?", "Kas saadan ära? ", "Did you mean \"Anna Tamm?\"", "Send it now?)", "**Which one?**"] {
+            #expect(VoiceRouting.asksBack(question), "\(question)")
+        }
+        for answer in ["Done.", "Is it done? Yes.", "", "?!", "It asked: which one"] {
+            #expect(!VoiceRouting.asksBack(answer), "\(answer)")
+        }
     }
 
     @Test func aCancelledCheckRunsNothing() {

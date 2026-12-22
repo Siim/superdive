@@ -517,13 +517,24 @@ struct SettingsView: View {
 
     // MARK: Background mode
 
+    /// Private clicks run only after a self-test against the fixture app: without it, the switch could do nothing.
+    private static let canTestPrivateClicks = FixtureSelfTestRunner().hasFixture
+    private static let privateClicksUnavailable = "Private event routing for clicks isn't available in this copy: it is "
+        + "tested against a small test app first, which comes only with Superdive built from source."
+
     private var backgroundSection: some View {
         Section {
             Toggle("Work in the background when possible", isOn: $settings.pilot.backgroundModeEnabled)
                 .help("Act in another app's window behind yours using Accessibility, so you keep your pointer and keyboard.")
-            Toggle("Use private event routing for clicks", isOn: $settings.pilot.allowPrivateBackgroundClicks)
-                .disabled(!settings.pilot.backgroundModeEnabled)
-                .help("Allow background clicks on native controls without Accessibility press, after the launch self-test passes.")
+            if Self.canTestPrivateClicks {
+                Toggle("Use private event routing for clicks", isOn: $settings.pilot.allowPrivateBackgroundClicks)
+                    .disabled(!settings.pilot.backgroundModeEnabled)
+                    .help("Allow background clicks on native controls without Accessibility press, after a self-test passes (once per session).")
+            } else {
+                Text(Self.privateClicksUnavailable)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
             AlwaysInFrontEditor(apps: $settings.pilot.alwaysInFrontApps)
         } header: {
             Text("Background mode")

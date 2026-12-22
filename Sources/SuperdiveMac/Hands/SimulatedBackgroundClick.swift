@@ -175,16 +175,19 @@ public struct FixtureSelfTestRunner: SelfTestRunner {
     public let clickHold: Duration
     public let responseTimeout: Duration
     public let settleDuration: Duration
+    private let mainBundle: URL
 
     public init(
         fixturePath: String? = nil,
         executable: URL = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath(),
+        mainBundle: URL = Bundle.main.bundleURL,
         clickHold: Duration = SimulatedBackgroundClick.defaultClickHold,
         responseTimeout: Duration = .seconds(1),
         settleDuration: Duration = .milliseconds(100)
     ) {
         self.fixturePath = fixturePath
         self.executable = executable
+        self.mainBundle = mainBundle
         self.clickHold = clickHold
         self.responseTimeout = responseTimeout
         self.settleDuration = settleDuration
@@ -317,6 +320,25 @@ public struct FixtureSelfTestRunner: SelfTestRunner {
         return .pass(osBuild: osBuild)
     }
 
+    /// Whether the self-test would find its fixture (or the binary to make it from), without making anything. A downloaded
+    /// Superdive.app comes without it, so there the test can never pass.
+    public var hasFixture: Bool {
+        let manager = FileManager.default
+        if let fixturePath { return manager.fileExists(atPath: fixturePath) }
+        let folder = executable.deletingLastPathComponent()
+        return manager.isExecutableFile(atPath: folder.appendingPathComponent(FixtureBundle.executableName).path)
+            || ([folder.appendingPathComponent(FixtureBundle.appName),
+                 folder.appendingPathComponent("dist/\(FixtureBundle.appName)")] + besideTheApp)
+                .contains { manager.fileExists(atPath: $0.appendingPathComponent("Contents/Info.plist").path) }
+    }
+
+    /// Where a fixture may sit next to or in the running app.
+    private var besideTheApp: [URL] {
+        [mainBundle.deletingLastPathComponent().appendingPathComponent(FixtureBundle.appName),
+         mainBundle.appendingPathComponent("Contents/Helpers/\(FixtureBundle.appName)"),
+         mainBundle.appendingPathComponent("Contents/Resources/\(FixtureBundle.appName)")]
+    }
+
     private func locateFixtureBundle() throws -> URL {
         if let fixturePath {
             return try FixtureBundle.locate(explicit: fixturePath, executable: executable)
@@ -324,13 +346,7 @@ public struct FixtureSelfTestRunner: SelfTestRunner {
         if let located = try? FixtureBundle.locate(explicit: nil, executable: executable) {
             return located
         }
-        let mainBundle = Bundle.main.bundleURL
-        let candidates = [
-            mainBundle.deletingLastPathComponent().appendingPathComponent(FixtureBundle.appName),
-            mainBundle.appendingPathComponent("Contents/Helpers/\(FixtureBundle.appName)"),
-            mainBundle.appendingPathComponent("Contents/Resources/\(FixtureBundle.appName)"),
-        ]
-        for candidate in candidates {
+        for candidate in besideTheApp {
             if let located = try? FixtureBundle.locate(explicit: candidate.path, executable: executable) {
                 return located
             }

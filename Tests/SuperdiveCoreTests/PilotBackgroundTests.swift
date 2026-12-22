@@ -129,6 +129,8 @@ private final class FakeStage: Stage, @unchecked Sendable {
         "com.apple.mail": .appKit,
         "com.google.Chrome": .chromium,
     ])
+    /// What a window's own content makes of its app, by window ID.
+    let windowClasses = Locked<[UInt32: AppClass]>([:])
     let userPIDList = Locked<Set<Int32>>([testApp.pid])
     let bringForwardResult = Locked(true)
     let broughtForward = Locked<[TargetWindow]>([])
@@ -154,6 +156,11 @@ private final class FakeStage: Stage, @unchecked Sendable {
     func appClass(of app: AppInfo) async -> AppClass {
         if let bundleID = app.bundleID, let known = classes.get()[bundleID] { return known }
         return .appKit
+    }
+
+    func appClass(in target: TargetWindow) async -> AppClass {
+        if let known = windowClasses.get()[target.windowID] { return known }
+        return await appClass(of: target.app)
     }
 
     func ports(for venue: Venue) -> VenuePorts {
@@ -416,6 +423,34 @@ private func clickAndDoneReflexes(risk: Double = 0.05) -> ScriptedReflexes {
         #expect(rig.stage.broughtForward.get() == [calcWindow])
         #expect(rig.venues == [.background(calcWindow), .foreground])
         #expect(rig.fgHands.actions.get().count == 1)
+    }
+
+    /// The app took the keyboard during a step (`FocusStolen`): the step may have landed, so it is neither tried again nor
+    /// asked about, and the user reads what happened as it is.
+    @Test func anErrorThatEndsTheTaskShowsItsOwnMessageAndNothingIsTriedAgain() async {
+        struct KeyboardTaken: TaskEnding {
+            var endingMessage: String { "Calculator took your keyboard. The task stopped there." }
+        }
+        let key7 = UIElement(id: 7, role: "AXButton", label: "7", frame: CGRect(x: 340, y: 310, width: 40, height: 40),
+                             actions: ["AXPress"], ownerBundleID: calcApp.bundleID)
+        let rig = BackgroundRig(reflexes: clickAndDoneReflexes(), plans: [
+            Plan(steps: [Step(kind: .click, target: "the 7 key", doneWhen: "7 is shown")]),
+            Plan(steps: [Step(kind: .click, target: "the 7 key", doneWhen: "7 is shown")]),
+        ])
+        rig.bgAx.elements.set([key7])
+        rig.bgHands.errors.set([KeyboardTaken()])
+        #expect(await rig.run("in Calculator press 7") == .failed("Calculator took your keyboard. The task stopped there."))
+        #expect(rig.bgHands.actions.get().count == 1)
+        #expect(rig.guardian.foregroundAsks.get().isEmpty)
+        #expect(rig.brain.requests.get().count == 1)
+    }
+
+    /// The class is asked for with the window: one that shows nothing readable stays in front.
+    @Test func anAppWhoseWindowShowsNothingReadableStaysInFront() async {
+        let rig = BackgroundRig(reflexes: clickAndDoneReflexes(), plans: [Plan(reply: "Done.", steps: [])])
+        rig.stage.windowClasses.set([calcWindow.windowID: .opaque])
+        _ = await rig.run("in Calculator press 7")
+        #expect(rig.venues == [.foreground])
     }
 
     @Test func declineAllowForegroundReplansOnceWithAlternativeAndSucceedsInBackground() async {

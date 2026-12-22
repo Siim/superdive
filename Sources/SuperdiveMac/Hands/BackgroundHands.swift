@@ -47,6 +47,9 @@ public final class BackgroundHands: Hands, @unchecked Sendable {
         public var sentinelPollInterval: Duration
         /// Post-action window after synchronous press/click actions to catch immediate menu/sheet focus theft (≤ 50 ms).
         public var postActionFocusWindow: Duration
+        /// How long the sentinel watches on after an action, while the next step is already under way (a menu can open
+        /// about 300 ms after the press behind it, measured).
+        public var focusWatch: Duration
         /// How long `type` waits for an `AXValue` change after `postedKeys` before falling back to `axInsertText` on plain fields.
         public var keyVerifyTimeout: Duration
         /// Bundle IDs of sensitive apps that never run in the background (safety rule 7).
@@ -62,6 +65,7 @@ public final class BackgroundHands: Hands, @unchecked Sendable {
             modifierPollInterval: Duration = .milliseconds(10),
             sentinelPollInterval: Duration = .milliseconds(25),
             postActionFocusWindow: Duration = .milliseconds(12),
+            focusWatch: Duration = .seconds(1),
             keyVerifyTimeout: Duration = .milliseconds(50),
             sensitiveApps: [String] = PilotSettings().sensitiveApps
         ) {
@@ -74,6 +78,7 @@ public final class BackgroundHands: Hands, @unchecked Sendable {
             self.modifierPollInterval = modifierPollInterval
             self.sentinelPollInterval = sentinelPollInterval
             self.postActionFocusWindow = postActionFocusWindow
+            self.focusWatch = focusWatch
             self.keyVerifyTimeout = keyVerifyTimeout
             self.sensitiveApps = sensitiveApps
         }
@@ -357,6 +362,8 @@ public final class BackgroundHands: Hands, @unchecked Sendable {
             elementShape: shape,
             isKeyWindow: isKey
         )
+        // Whatever came of it: a click that seemed to do nothing may still open something a moment later.
+        defer { sentinel.keepWatching(for: config.focusWatch) }
         try await simulatedClick.click(request)
     }
 
@@ -460,6 +467,7 @@ public final class BackgroundHands: Hands, @unchecked Sendable {
                 try await checkPostActionFocus()
                 throw NeedsForeground(reason: "“\(MenuPath.text(item.path))” can't be run through Accessibility")
             }
+            sentinel.keepWatching(for: config.focusWatch)
             // Pressed once: NEVER press again. Poll sentinel + observable effect for up to `menuEffectTimeout` (1 s).
             let deadline = ContinuousClock.now + max(config.menuEffectTimeout, .zero)
             while true {
@@ -1007,6 +1015,8 @@ public final class BackgroundHands: Hands, @unchecked Sendable {
             guard now < deadline else { break }
             try? await Task.sleep(for: min(.milliseconds(5), now.duration(to: deadline)))
         }
+        // The keys went out, wherever they landed.
+        if let theft = sentinel.detectedTheft { throw FocusStolen(theft: theft) }
         try await insertText(text, into: element, isDocument: false)
     }
 
@@ -1053,7 +1063,10 @@ public final class BackgroundHands: Hands, @unchecked Sendable {
         if Task.isCancelled { throw partial ? ActionInterrupted(partial: true) : CancellationError() }
         if brake?.isEngaged == true { throw ActionInterrupted(partial: partial) }
         if let theft = sentinel.detectedTheft {
-            throw NeedsForeground(reason: "background mode ended after \(theft.appName) took keyboard focus")
+            // The sentinel watches on by itself: it may find this between two keys. What is typed already must not be
+            // typed again in front.
+            if partial { throw FocusStolen(theft: theft) }
+            throw NeedsForeground(reason: "background mode ended, as \(theft.appName) took your keyboard")
         }
         if target.app.pid <= 0 || target.app.pid == ownPID {
             throw NeedsForeground(reason: "Superdive never acts on itself in the background")
@@ -1229,20 +1242,25 @@ public final class BackgroundHands: Hands, @unchecked Sendable {
         event.setIntegerValueField(.eventSourceUserData, value: SuperdiveEventTag)
         event.setIntegerValueField(Self.windowField, value: Int64(target.windowID))
         poster.post(event, to: target.app.pid)
+        sentinel.keepWatching(for: config.focusWatch)
         let now = ContinuousClock.now
         state.withLock { $0.lastPosted = now }
         brake?.posted(at: now)
     }
 
-    /// Post-action focus sentinel check within `config.postActionFocusWindow` (safety rule 3).
+    /// Post-action focus sentinel check within `config.postActionFocusWindow` (safety rule 3). The watch goes on for
+    /// `config.focusWatch` after it, without holding up the next step.
     private func checkPostActionFocus() async throws {
+        sentinel.keepWatching(for: config.focusWatch)
         if let theft = await sentinel.watch(for: config.postActionFocusWindow) {
             throw FocusStolen(theft: theft)
         }
     }
 
-    /// Immediate single-shot focus sentinel check (0 ms sleep) for non-menu-opening actions.
+    /// Immediate single-shot focus sentinel check (0 ms sleep) for non-menu-opening actions; the watch goes on after it
+    /// as after any other.
     private func checkPostActionFocusImmediate() async throws {
+        sentinel.keepWatching(for: config.focusWatch)
         if let theft = await sentinel.checkOnce() {
             throw FocusStolen(theft: theft)
         }

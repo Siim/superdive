@@ -652,6 +652,45 @@ enum Noise: String, CaseIterable, Sendable {
         #expect(call["in_call"] == .bool(true), "Jev is told a call is on")
     }
 
+    /// A bare "resume" to a paused task: Jev hears that the task waits for it. Every other question stays word for word as
+    /// it was measured.
+    @Test func jevHearsThatThePausedTaskWaitsToBeToldToGoOn() throws {
+        let plain = JevReflexes.addressedRequest(AddressContext(utterance: "keep going", activeTask: "reply to Anna"))
+        #expect(plain.0["active_task_paused"] == nil)
+        #expect(plain.1 == [JevNamedQuestion("addressed", .noul(instructions: JevReflexes.addressedInstructions))])
+        let paused = JevReflexes.addressedRequest(AddressContext(utterance: "keep going", activeTask: "reply to Anna",
+                                                                 resumesTask: true))
+        #expect(paused.0["active_task"] == .string("reply to Anna"))
+        #expect(paused.0["active_task_paused"] == .bool(true))
+        #expect(paused.1 == [JevNamedQuestion("addressed", .noul(
+            instructions: JevReflexes.addressedInstructions + JevReflexes.resumeInstructions))])
+        #expect(JevReflexes.resumeInstructions.hasPrefix(" `active_task` is paused"))
+        #expect(!JevReflexes.resumeInstructions.contains("\n"))
+    }
+
+    @Test func aBareResumeNeedsTheStandardBarAndMoreAmidSideTalk() {
+        var context = AddressContext(utterance: "go ahead", frontmostApp: "Notes", activeTask: "write a poem")
+        #expect(AddressPolicy.threshold(for: context) == AddressPolicy.taskUnderWayThreshold)
+        context.resumesTask = true
+        #expect(AddressPolicy.threshold(for: context) == AddressPolicy.threshold)
+        context.amidSideTalk = true
+        #expect(AddressPolicy.threshold(for: context) == AddressPolicy.callThreshold)
+        context.resumesTask = false
+        #expect(AddressPolicy.threshold(for: context) == AddressPolicy.taskUnderWayThreshold, "corrections as before")
+        context.resumesTask = true
+        context.amidSideTalk = false
+        context.inCall = true
+        #expect(AddressPolicy.threshold(for: context) == AddressPolicy.callThreshold)
+    }
+
+    @Test func theNameIsFoundAnywhereInASentence() {
+        for named in ["Superdive, continue", "Hey Superdive, carry on", "Keep going, Superdive.", "Super dive, jätka",
+                      "okay superdrive go ahead"] { #expect(WakePhrase.isNamed(in: named), "\(named)") }
+        for other in ["continue", "go ahead", "jätka", "", "the superdiver goes on", "super", "drive on"] {
+            #expect(!WakePhrase.isNamed(in: other), "\(other)")
+        }
+    }
+
     @Test func aMissingAnswerIsAnError() async {
         let transport = FakeTransport(body: #"{"answers":{},"usage":{}}"#)
         let reflexes = JevReflexes(client: makeClient(transport))

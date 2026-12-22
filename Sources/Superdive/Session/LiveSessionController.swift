@@ -83,9 +83,9 @@ import enum SuperdiveCore.WakePhrase
 ///   before a click, scroll or key the user gave during their turn is held back (`beforeAction`), and the Pilot looks
 ///   again first; the task doesn't pause, as the user only did what they were shown. A
 ///   takeover, or a pause asked for on the HUD, before the Pilot's run exists (the task still starting, or a correction
-///   restarting it) pauses the run as soon as it does. While an explicit review waits, moving the pointer
-///   (to the card) is the user's too; a click, scroll or key elsewhere, or another app coming to the front, is a
-///   takeover: the task pauses with the review still waiting, and Resume brings back the app it was about and shows the
+///   restarting it) pauses the run as soon as it does. While a review waits, moving the pointer
+///   (to the card) is the user's too, and stops the card's countdown (`stopCountdown`); a click, scroll or key
+///   elsewhere, or another app coming to the front, is a takeover: the task pauses with the review still waiting, and Resume brings back the app it was about and shows the
 ///   card again, with its window and recipient read again, so the step only goes ahead on an explicit answer given on
 ///   the screen as it is now. After Approve or
 ///   Resume clicked on the HUD, the pointer's one continuous trip back to the user's work doesn't pause.
@@ -122,10 +122,11 @@ import enum SuperdiveCore.WakePhrase
 /// - What a committed sentence does is `SpokenRouter`'s; this controller is its host.
 /// - The open mic (G7): each committed sentence is first checked with Jev for whether it was said to Superdive
 ///   (`AddressPolicy`, higher in call apps; asked ahead on a steady partial, so usually already answered at commit). Side
-///   talk, calls and videos are dropped, and so is a sentence Jev couldn't answer for (with a notice). "Stop" or "wait"
+///   talk, calls and videos are dropped, and so is a sentence Jev couldn't answer for (with a notice). Without a Jev key,
+///   only what starts with the name or directly follows an answer runs (`SpokenRouter`). "Stop" or "wait"
 ///   during a task, or while a sentence is still being checked, acts at once without the check (with no task, it only
-///   cancels the checks; the mic stays open). While a task runs, a sentence is a correction and goes in without
-///   pausing; while the user has it paused, the corrected run stays paused until Resume, which brings back the task's
+///   cancels the checks; the mic stays open); "resume" is checked, unless it names Superdive. While a task runs, a
+///   sentence is a correction and goes in without pausing; while the user has it paused, the corrected run stays paused until Resume, which brings back the task's
 ///   app; while a review card waits, a sentence is neither its answer nor a correction (that would decline the step):
 ///   it is dropped with a notice. Just after a task ended on its own (not stopped or declined), one starting "and" or
 ///   "then" (or a correction checked while it ran) carries it on; otherwise it starts a new task. Words that go without
@@ -224,8 +225,6 @@ final class LiveSessionController: SessionController {
     /// Provenance of the current/last task (`RequestOrigin`), downgraded to `.openMic` if any correction came from the
     /// open mic. Kept after the task ends for Try again and continuations.
     @ObservationIgnored private var taskOrigin: RequestOrigin = .typed
-    /// True when the current task started from an open-mic `.continueLast` follow-up (risky steps always explicit).
-    @ObservationIgnored private var isContinuationTask = false
     /// Paused, teach and point steps, and reviews to leave out.
     @ObservationIgnored private var watch = TaskWatch()
     /// The explicit review whose card the HUD shows (or will show again), while it waits.
@@ -428,6 +427,8 @@ final class LiveSessionController: SessionController {
     /// so speaker bleed never triggers a false barge-in or executes Superdive's own reply as a command.
     @ObservationIgnored private var lastSpokenReplyText: String?
     @ObservationIgnored private(set) var lastSpokenReplyEndedAt: ContinuousClock.Instant?
+    /// The answer or question shown last, and when, until a new run begins (`lastAnswer`).
+    @ObservationIgnored private var shownAnswer: VoiceRouting.ShownAnswer?
 
     private struct ShownReview {
         let number: Int
@@ -608,6 +609,7 @@ final class LiveSessionController: SessionController {
             hudFrame.isFocused || NSWorkspace.shared.frontmostApplication?.processIdentifier == ownPID
         }
         monitor.onLeftReview = { [weak self] in Task { @MainActor in self?.leftReview() } }
+        monitor.onStoppedCountdown = { [weak self] in Task { @MainActor in self?.stopCountdown() } }
         monitor.onDoubleEscape = { [weak self] in Task { @MainActor in self?.stop() } }
         observeChanges { [weak self] in
             guard let self else { return }
@@ -1304,7 +1306,6 @@ final class LiveSessionController: SessionController {
         request = original
         self.corrections = corrections
         taskOrigin = origin
-        isContinuationTask = false
         tasksStarted += 1
         relay.taskStarted(done: done)
         begin(Correction.request(original: original, corrections: corrections, done: done),
@@ -1319,7 +1320,6 @@ final class LiveSessionController: SessionController {
         request = followUp
         corrections = []
         taskOrigin = taskOrigin.combined(with: origin)
-        isContinuationTask = true
         tasksStarted += 1
         relay.taskStarted()
         begin(followUp, asked: followUp, origin: taskOrigin, replacing: nil, correcting: false, pointOnly: false,
@@ -1336,6 +1336,7 @@ final class LiveSessionController: SessionController {
         // doesn't, so a correction never finds a run it didn't know to replace.
         previous?.cancel()
         runnerID += 1
+        shownAnswer = nil
         let id = runnerID
         hasTask = true
         stopping = false
@@ -1806,6 +1807,17 @@ final class LiveSessionController: SessionController {
         Task { await pilot.pause() }
     }
 
+    /// The card that counts down doesn't go ahead by itself any more: it stays up as an explicit review, and the task goes
+    /// on waiting for its answer. Neither an approval nor a "no", and no pause. The user's hand on the mouse does this.
+    func stopCountdown() {
+        guard let held = countdownReview, review == nil else { return }
+        countdownReview = nil
+        review = held
+        confirmMode = .explicit
+        updateMonitor()
+        hud?.stopCountdown()
+    }
+
     /// Shows the card of a review still waiting after Resume, with where the step acts read again (`reviewPlace`, set by
     /// the caller). The Pilot stays paused until it is answered, and input before this (while the app came back) doesn't
     /// pause it again after the answer: the card has the user's attention.
@@ -2012,6 +2024,7 @@ final class LiveSessionController: SessionController {
         monitor.passive = watch.teaching
         monitor.pointerFree = watch.pointerFree || watch.thinking
         monitor.reviewing = reviewing != nil
+        monitor.countingDown = reviewing != nil && countdownReview != nil
         monitor.hudFocused = hudFocusHeld
         var ignored: [TakeoverFilter.ShortcutMatch] = []
         if settings.pilot.keepFocus == .automatic {
@@ -2481,6 +2494,7 @@ final class LiveSessionController: SessionController {
              isHUDFocused: @escaping @Sendable () -> Bool,
              onSyntheticPointer: (@Sendable (CGPoint) -> Void)?,
              canMovePointerSpeculatively: (@Sendable () -> Bool)?,
+             onFocusStolen: @escaping @Sendable (FocusTheft) -> Void,
              beforeAction: @escaping @Sendable (Action) async -> Bool,
              afterAction: @escaping @Sendable (Action) async -> Void) {
             self.id = id
@@ -2496,7 +2510,7 @@ final class LiveSessionController: SessionController {
             brain = config.brainOff
                 ? rawBrain
                 : services.wrapFastPlanner(around: rawBrain, sensitiveApps: { readPilotSettings().sensitiveApps })
-            let stage = services.stage(settings: readPilotSettings, eyes: eyes, hands: hands)
+            let stage = services.stage(settings: readPilotSettings, eyes: eyes, hands: hands, onFocusStolen: onFocusStolen)
             pilot = services.pilot(brain: brain, guardian: guardian, settings: settings, overhearing: overhearing,
                                    memory: memory, eyes: eyes, hands: hands, diagnostics: diagnostics, stage: stage,
                                    recipes: RecipeStore.shared,
@@ -2561,6 +2575,11 @@ final class LiveSessionController: SessionController {
                                }
                                return CGEventSource.flagsState(.combinedSessionState)
                                    .intersection(AutoResume.heldModifiers).isEmpty
+                           },
+                           onFocusStolen: { [weak self] theft in
+                               // One an action was stopped by ends the task with its own message (`FocusStolen`).
+                               guard theft.afterAction else { return }
+                               Task { @MainActor in self?.show(theft.message) }
                            },
                            beforeAction: { [weak self] action in await self?.beforeAction(action) ?? true },
                            afterAction: { [weak self] action in await self?.afterAction(action) })
@@ -2986,6 +3005,7 @@ final class LiveSessionController: SessionController {
         }
         lastPresentedReplyRunID = runnerID
         lastPresentedReplyText = sanitized
+        shownAnswer = (sanitized, .now)
 
         let willSpeak = (forceSpeak || shouldSpeakReplies) && canActuallySpeak(sanitized)
         showingListeningSubtitle = false
@@ -3059,6 +3079,7 @@ final class LiveSessionController: SessionController {
         let previous = runner
         previous?.cancel()
         runnerID += 1
+        shownAnswer = nil
         let id = runnerID
         request = requested
         corrections = []
@@ -3437,6 +3458,12 @@ extension LiveSessionController: SpokenRouterHost {
     var speakersMayEcho: Bool { listener.ears.mayHearSpeakers && !listener.computerAudioOn }
     var filtersSideTalk: Bool { settings.app.filterSideTalk }
     var lastRequest: String? { request }
+    /// Read out, it counts from when the voice has finished.
+    var lastAnswer: VoiceRouting.ShownAnswer? {
+        guard let shownAnswer else { return nil }
+        if isSpeakingReply { return (shownAnswer.text, .now) }
+        return (shownAnswer.text, max(shownAnswer.at, lastSpokenReplyEndedAt ?? shownAnswer.at))
+    }
     var wordsShowing: String { listener.partialTranscript }
 
     func recordVoiceGate(result: DiagnosticVoiceGateResult, probability: Double?, context: AddressContext) {

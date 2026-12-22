@@ -218,6 +218,35 @@ private func until(_ condition: () -> Bool) async {
         #expect(!session.calls.contains("answer false"))
     }
 
+    /// The Settings promise: touching the mouse stops the countdown, and the card waits for a click.
+    @Test func aStoppedCountdownLeavesTheCardWaitingAndAnswersNothing() async {
+        session.confirmMode = .countdown(.milliseconds(80))
+        let send = Step(kind: .key, keys: "return", risky: true)
+        apply(.state(.routing), .state(.acting), .confirm(send), .state(.confirming))
+        #expect(hud.countdown != nil)
+        #expect(!hud.countdownStopped)
+        hud.stopCountdown()
+        #expect(hud.countdown == nil)
+        #expect(hud.countdownStopped)
+        #expect(hud.review != nil)
+        try? await Task.sleep(for: .milliseconds(250))
+        #expect(session.calls.isEmpty, "past its end: neither approved nor declined")
+        #expect(hud.review != nil, "the card is still there")
+        hud.answer(true)
+        #expect(session.calls == ["answer true"], "the click still decides")
+        #expect(!hud.countdownStopped)
+
+        // The next card counts down again, and one that never did has nothing to stop.
+        apply(.state(.acting), .confirm(send), .state(.confirming))
+        #expect(hud.countdown != nil)
+        #expect(!hud.countdownStopped)
+        apply(.confirmWithdrawn, .state(.acting))
+        session.confirmMode = .explicit
+        apply(.confirm(send), .state(.confirming))
+        hud.stopCountdown()
+        #expect(!hud.countdownStopped, "it says nothing about a countdown there never was")
+    }
+
     @Test func withdrawingAReviewCardClearsTheReviewAndStopsItsCountdown() {
         session.confirmMode = .countdown(.seconds(5))
         let send = Step(kind: .click, target: "the Send button", risky: true)

@@ -301,6 +301,49 @@ import Testing
         #expect(filter.handle(move(640, 500)) == .takeover)
     }
 
+    /// Audit item 0: a card that counts down stops doing so at the user's first touch of the mouse, and waits for a click.
+    @Test func movingTheMouseStopsACountdownOnceAndNeverPausesOrAnswers() {
+        func counting() -> TakeoverFilter {
+            var filter = TakeoverFilter(excludedRects: [CGRect(x: 1000, y: 800, width: 400, height: 120)])
+            filter.reset(anchor: CGPoint(x: 100, y: 100))
+            filter.reviewing = true
+            filter.countingDown = true
+            return filter
+        }
+        var filter = counting()
+        #expect(filter.handle(move(104, 103, at: 1)) == .ignore, "a bumped desk")
+        #expect(filter.handle(move(300, 250, at: 1.1, synthetic: true)) == .ignore, "Superdive's own pointer")
+        #expect(filter.handle(move(303, 252, at: 1.5)) == .ignore)
+        #expect(filter.countingDown)
+        #expect(filter.handle(move(330, 270, at: 1.6)) == .stoppedCountdown)
+        #expect(!filter.countingDown)
+        #expect(filter.handle(move(700, 600, at: 1.7)) == .ignore, "once: the way to the card is the user's")
+        #expect(filter.handle(.init(kind: .mouseDown, location: CGPoint(x: 1100, y: 850), time: 2)) == .ignore,
+                "the answer on the card")
+        #expect(filter.handle(.init(kind: .mouseDown, location: CGPoint(x: 600, y: 500), time: 3)) == .leftReview)
+
+        // Clicking or scrolling on the HUD without a move first (the pointer rested there) stops it too.
+        filter = counting()
+        #expect(filter.handle(.init(kind: .mouseDown, location: CGPoint(x: 1100, y: 850), time: 1)) == .stoppedCountdown)
+        filter = counting()
+        #expect(filter.handle(.init(kind: .scroll, location: CGPoint(x: 1100, y: 850), time: 1)) == .stoppedCountdown)
+
+        // Everything else is as in any review: elsewhere leaves it, Escape twice stops the task.
+        filter = counting()
+        #expect(filter.handle(.init(kind: .mouseDown, location: CGPoint(x: 600, y: 500), time: 1)) == .leftReview)
+        filter = counting()
+        #expect(filter.handle(key(48, at: 1)) == .leftReview)
+        filter = counting()
+        #expect(filter.handle(.init(kind: .flagsChanged, time: 1)) == .ignore)
+        #expect(filter.handle(key(escape, at: 1.1)) == .ignore)
+        #expect(filter.handle(key(escape, at: 1.3)) == .doubleEscape)
+
+        // Only a review counts down: a flag left over changes nothing.
+        filter = counting()
+        filter.reviewing = false
+        #expect(filter.handle(move(330, 270, at: 1)) == .takeover)
+    }
+
     @Test func pointerGraceLetsTheUserMoveBackButNotClickOrType() {
         var filter = TakeoverFilter()
         filter.reset(anchor: CGPoint(x: 1100, y: 850))
@@ -567,6 +610,25 @@ import Testing
         monitor.reviewing = false
         monitor.handle(type: .mouseMoved, event: moved(to: CGPoint(x: 600, y: 500)))
         #expect(!brake.isEngaged, "no task: nothing to brake")
+    }
+
+    @Test func theFirstMoveDuringACountdownCallsBackOnceAndBrakesNothing() {
+        let monitor = TakeoverMonitor()
+        let brake = ActionBrake()
+        monitor.brake = brake
+        let calls = Mutex<[String]>([])
+        monitor.onStoppedCountdown = { calls.withLock { $0.append("stopped") } }
+        monitor.onTakeover = { calls.withLock { $0.append("takeover") } }
+        monitor.onLeftReview = { calls.withLock { $0.append("left") } }
+        monitor.reviewing = true
+        monitor.countingDown = true
+        monitor.handle(type: .mouseMoved, event: moved(to: CGPoint(x: 100, y: 100)))
+        #expect(monitor.countingDown)
+        monitor.handle(type: .mouseMoved, event: moved(to: CGPoint(x: 300, y: 250)))
+        monitor.handle(type: .mouseMoved, event: moved(to: CGPoint(x: 500, y: 400)))
+        #expect(calls.withLock { $0 } == ["stopped"])
+        #expect(!monitor.countingDown)
+        #expect(!brake.isEngaged)
     }
 
     @Test func monitorAbsorbsSyntheticPointerJitterAndSupportsMultipleIgnoredShortcuts() {

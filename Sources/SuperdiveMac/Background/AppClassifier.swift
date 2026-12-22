@@ -4,18 +4,30 @@ import SuperdiveCore
 
 /// Reads what an app's bundle says about it, for `AppClass.classify` (docs/background-mode.md, "by app class").
 public enum AppClassifier {
+    /// Apps known to run on Electron, for those whose bundle doesn't show it: Discord's only holds an updater, which
+    /// keeps the framework in Application Support.
+    public static let electronBundleIDs: Set<String> = [
+        "com.hnc.Discord", "com.hnc.DiscordPTB", "com.hnc.DiscordCanary", "com.tinyspeck.slackmacgap",
+        "com.microsoft.VSCode", "com.microsoft.VSCodeInsiders", "com.vscodium", "com.todesktop.230313mzl4w4u92",
+        "com.anthropic.claudefordesktop", "notion.id", "md.obsidian", "com.figma.Desktop", "com.linear",
+        "org.whispersystems.signal-desktop", "com.postmanlabs.mac", "com.github.GitHubClient",
+    ]
+
+    static func isKnownElectron(_ bundleID: String?) -> Bool { bundleID.map(electronBundleIDs.contains) ?? false }
+
     /// The traits of the app bundle at `bundleURL`: its category, Catalyst or wrapped iOS app, Electron, Chromium (a
     /// listed browser, or any bundle that ships the Chromium engine: CEF apps like Spotify or OBS, and browsers the list
     /// doesn't know).
     public static func traits(bundleURL: URL?, bundleID: String?) -> AppTraits {
         var traits = AppTraits(bundleID: bundleID)
         if let bundleID { traits.isChromium = AXAccessibility.chromiumBundleIDs.contains(bundleID) }
+        traits.isElectron = isKnownElectron(bundleID)
         guard let bundleURL else { return traits }
         let info = infoPlist(of: bundleURL)
         traits.category = info["LSApplicationCategoryType"] as? String
         traits.isCatalyst = info["UIDeviceFamily"] != nil || info["LSRequiresIPhoneOS"] as? Bool == true
             || isWrappedIOSApp(bundleURL)
-        traits.isElectron = AXAccessibility.isElectron(bundleURL: bundleURL)
+        traits.isElectron = traits.isElectron || AXAccessibility.isElectron(bundleURL: bundleURL)
         // Electron ships the engine too; it keeps its own class.
         if !traits.isElectron, shipsChromium(bundleURL) { traits.isChromium = true }
         return traits

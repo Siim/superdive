@@ -474,6 +474,48 @@ public final class ScopedAccessibility: Accessibility, @unchecked Sendable {
         }
     }
 
+    /// Whether the target window shows Accessibility anything under its chrome. False for one drawn with Metal or on a
+    /// canvas: only title-bar buttons, the title and empty groups. Nil when it can't be read, or not within
+    /// `walkDeadline` and `limit` elements. A normal window answers at its first control.
+    public func hasContent(limit: Int = 60) async -> Bool? {
+        await onQueue {
+            guard let window = self.targetWindow() else { return nil }
+            let deadline = ContinuousClock.now + self.walkDeadline
+            let shown = self.reader.values(window, [AX.role, AX.title])
+            guard AX.string(shown[0]) != nil else { return nil }
+            let title = AX.string(shown[1])
+            // One more than is looked at, so a list cut short never reads as "nothing".
+            var pending = self.reader.children(window, limit: limit + 1).map { (element: $0, inWindow: true) }
+            var looked = 0
+            while !pending.isEmpty {
+                guard looked < limit, ContinuousClock.now < deadline else { return nil }
+                looked += 1
+                let next = pending.removeFirst()
+                let values = self.reader.values(next.element, [AX.role, AX.subrole, AX.value])
+                // Gone, or the app is busy: it says nothing about the window.
+                guard let role = AX.string(values[0]) else { return nil }
+                if Self.emptyRoles.contains(role) {
+                    pending += self.reader.children(next.element, limit: limit + 1).map { ($0, false) }
+                } else if !(next.inWindow && Self.isChrome(role: role, subrole: AX.string(values[1]),
+                                                           value: AX.string(values[2]), windowTitle: title)) {
+                    return true
+                }
+            }
+            return false
+        }
+    }
+
+    /// Roles that only hold others: with nothing inside, there is nothing to read.
+    private static let emptyRoles: Set<String> = [
+        "AXGroup", "AXScrollArea", "AXSplitGroup", "AXLayoutArea", "AXLayoutItem", "AXToolbar", "AXUnknown",
+    ]
+
+    /// Whether a direct child of a window belongs to its frame: the title-bar buttons, the title, the document's icon.
+    private static func isChrome(role: String, subrole: String?, value: String?, windowTitle: String?) -> Bool {
+        if subrole.map(ElementShape.windowControlSubroles.contains) == true { return true }
+        return role == "AXImage" || role == "AXGrowArea" || (role == "AXStaticText" && (value ?? "") == (windowTitle ?? ""))
+    }
+
     /// Whether `element` is inside the target window. Call only on `queue`.
     func isInsideTargetWindowOnQueue(_ element: AXUIElement) -> Bool {
         guard let window = targetWindow() else { return false }

@@ -386,8 +386,8 @@ import Testing
         #expect(guide.contains("Reset memory"))
     }
 
-    /// G11: first-plan risky steps count down for 5 s by default; payments, new recipients, multi-item deletes,
-    /// re-plans, sensitive apps and Settings' "Ask me every time" always wait explicitly.
+    /// G11: risky steps count down for 5 s by default, re-planned ones too; payments, new recipients, multi-item deletes,
+    /// sensitive apps and Settings' "Ask me every time" always wait explicitly.
     @Test func thePagesDocumentTheFiveSecondCountdownDefaultAndAlwaysExplicitRules() throws {
         let seconds = ApprovalMode.defaultCountdownSeconds
         #expect(seconds == 5)

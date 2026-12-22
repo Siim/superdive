@@ -306,6 +306,30 @@ struct OpenMicLiveTests {
         #expect(acted.count <= Self.sideTalk.count / 20)
     }
 
+    /// "Resume" to a paused task, with nothing else said, is the user far more often than not; right after side talk, or
+    /// on a call, it may be meant for the others, and only a certain Jev lets it through.
+    @Test func aBareResumeIsTakenAndOneAmidSideTalkOnlyWhenCertain() async throws {
+        let client = JevClient(apiKey: try keys.require(.jev), model: "jev-1.14.0", transport: URLSessionTransport())
+        await client.prewarm()
+        let reflexes = JevReflexes(client: client)
+        var ignored: [String] = []
+        for words in ["Resume", "Continue", "Go ahead", "Keep going", "Carry on", "Jätka", "Jätka palun"] {
+            for (amidSideTalk, inCall) in [(false, false), (true, false), (false, true)] {
+                let context = AddressContext(utterance: words, frontmostApp: inCall ? "zoom.us" : "Mail",
+                                             frontmostBundleID: inCall ? "us.zoom.xos" : "com.apple.mail",
+                                             activeTask: "reply to Anna's email", secondsSinceLastCommand: 20,
+                                             inCall: inCall, resumesTask: true, amidSideTalk: amidSideTalk)
+                let answer = try await reflexes.addressed(context)
+                let taken = AddressPolicy.isAddressed(answer.probability, context: context)
+                print(String(format: "── resume %@ p=%.2f (bar %.2f) %4.0f ms  %@ \"%@\"", taken ? "taken  " : "ignored",
+                             answer.probability, AddressPolicy.threshold(for: context), Self.ms(answer.latency),
+                             inCall ? "on a call " : amidSideTalk ? "side talk " : "quiet room", words))
+                if !taken, !amidSideTalk, !inCall { ignored.append(words) }
+            }
+        }
+        #expect(ignored.isEmpty, "said in a quiet room to a paused task")
+    }
+
     // MARK: Scribe through the gate
 
     struct Run {
