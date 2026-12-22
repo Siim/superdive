@@ -333,19 +333,66 @@ struct LocalSpeechAndDictationTests {
         #expect(pasteboard.string(forType: .string) == "copied earlier")
     }
 
+    /// Dictation as the real one, with this clipboard and no app that reads it. `press`: what happens instead.
+    @MainActor private func dictates(on pasteboard: NSPasteboard, press: @escaping @MainActor @Sendable () -> Void = {}) -> DictatingField {
+        let notes = StubAccessibility(app: AppInfo(name: "Notes"), target: DictationTarget(isSecure: false, caret: .after("o")))
+        let name = pasteboard.name
+        return DictatingField(accessibility: notes, keys: .init(
+            paste: { @MainActor text in
+                await DictationInserter.paste(text, on: NSPasteboard(name: name), limit: .milliseconds(50)) { press() }
+            }, delete: {}, copy: { @MainActor text in DictationInserter.copy(text, to: NSPasteboard(name: name)) }))
+    }
+
     @Test @MainActor func dictationNoAppTakesStaysOnTheClipboard() async {
         let pasteboard = clipboard(holding: "copied earlier")
         defer { pasteboard.releaseGlobally() }
-        let taken = await DictationInserter.paste("dictated", on: pasteboard, limit: .milliseconds(100)) {}
-        #expect(!taken)
+        #expect(await dictates(on: pasteboard).type("dictated", continues: false) == .notTaken(text: "dictated"))
         #expect(pasteboard.string(forType: .string) == "dictated")
+        // The HUD says it is there to paste, so it is, also when something was copied in that second.
+        let name = pasteboard.name
+        let copying = dictates(on: pasteboard) {
+            NSPasteboard(name: name).clearContents()
+            NSPasteboard(name: name).setString("copied just now", forType: .string)
+        }
+        #expect(await copying.type("again", continues: false) == .notTaken(text: "again"))
+        #expect(pasteboard.string(forType: .string) == "again")
+    }
+
+    /// A second sentence no app takes doesn't push the first off the clipboard, whichever way each came there.
+    @Test @MainActor func wordsKeptForPastingAddUpWhileTheyAreThere() async {
+        let pasteboard = clipboard(holding: "copied earlier")
+        defer { pasteboard.releaseGlobally() }
+        func read() -> String? { pasteboard.string(forType: .string) }
+        DictationInserter.copy("Hello Anna.", to: pasteboard)
+        #expect(read() == "Hello Anna.")
+        DictationInserter.copy("See you.", to: pasteboard)
+        #expect(read() == "Hello Anna. See you.")
+        _ = await dictates(on: pasteboard).type("On Friday", continues: false)
+        #expect(read() == "Hello Anna. See you. On Friday")
+        // One that is typed in between goes through the clipboard, and leaves them there.
+        let taken = await DictationInserter.paste("typed", on: pasteboard, limit: .seconds(10)) {
+            _ = pasteboard.string(forType: .string)
+        }
+        #expect(taken && read() == "Hello Anna. See you. On Friday")
+        DictationInserter.copy("then.", to: pasteboard)
+        #expect(read() == "Hello Anna. See you. On Friday then.")
+        // Something the user copies meanwhile ends it.
+        pasteboard.clearContents()
+        pasteboard.setString("copied just now", forType: .string)
+        DictationInserter.copy("Bye.", to: pasteboard)
+        #expect(read() == "Bye.")
+        // Another clipboard has its own.
+        let other = clipboard(holding: "x")
+        defer { other.releaseGlobally() }
+        DictationInserter.copy("Else.", to: other)
+        #expect(other.string(forType: .string) == "Else.")
     }
 
     /// An edit no app took: nothing of it is left behind.
     @Test @MainActor func aReplacementNoAppTakesGivesTheClipboardBack() async {
         let pasteboard = clipboard(holding: "copied earlier")
         defer { pasteboard.releaseGlobally() }
-        #expect(!(await DictationInserter.paste("shorter", on: pasteboard, limit: .milliseconds(100), keep: false) {}))
+        #expect(!(await DictationInserter.paste("shorter", on: pasteboard, limit: .milliseconds(100)) {}))
         #expect(pasteboard.string(forType: .string) == "copied earlier")
     }
 

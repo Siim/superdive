@@ -250,6 +250,10 @@ public actor Ears: Overhearing {
         var backoff: Duration = .seconds(1)
         /// Words heard since the last commit that had any.
         var pendingSpeech = false
+        /// Those words.
+        var showing = ""
+        /// What was said that no text has come for, whether or not words of it show.
+        var speech = SpeechInFlight()
         /// The idle check has committed those words on this socket, and Scribe hasn't answered yet.
         var idleCommitSent = false
         /// Audio sent on this socket since the last commit, which Scribe may not have shown as words yet.
@@ -267,6 +271,16 @@ public actor Ears: Overhearing {
         var lastSentIndex: Int?
         /// The socket now open has said `.started`: another one on it means it reconnected by itself, losing audio.
         var startedToken: Int?
+        /// The socket now open has given a text: what came before that isn't lost with it.
+        var hasAnswered = false
+        /// Scribe refused a commit on the socket now open, and closes it.
+        var refused = false
+        /// The last error the socket now open gave: why it goes.
+        var trouble: ScribeErrorKind?
+        /// The newest audio sent on the socket now open, and when.
+        var recent: [(pcm: Data, at: ContinuousClock.Instant)] = []
+        /// Audio of a socket that went without losing anything, for the next one: what was being said starts there afresh.
+        var again: [Data] = []
         /// The gate is open (the indicator says streaming while it is, and while chunks it passed wait to be sent).
         var gateOpen = false
         /// Set once `.gateClosed` has fired for this stretch of speech (reset on `.gateOpened`/`.speechStarted`),
@@ -282,7 +296,14 @@ public actor Ears: Overhearing {
         /// What the indicator says now.
         var activity = MicActivity.armed
         var stopping = false
-        var flushWaiter: CheckedContinuation<Void, Never>?
+        /// Reads the gate's events.
+        var voiceReader: Task<Void, Never>?
+        /// A stop waiting for its commit's answer: true once one came.
+        var flushWaiter: CheckedContinuation<Bool, Never>?
+        /// Counts those waits, so one's timeout doesn't end the next.
+        var flushWaits = 0
+        /// More was said after what the last answer was for: another is due.
+        var moreToCome = false
         var turn = TurnCommitTracker()
         var commitCheck: Task<Void, Never>?
         var commitDeadline: ContinuousClock.Instant?
@@ -313,6 +334,12 @@ public actor Ears: Overhearing {
     /// talking, a colleague nearby) can't keep the open mic deaf: a later "stop" gets through.
     static let lostLimitChunks = 125
 
+    /// Sent again from this long before the speech began: its first sound, and not the end of the sentence before it, which
+    /// is at least the gate's 250 ms away.
+    private static let leadIn: Duration = .milliseconds(150)
+    /// As much audio is kept to send again: far more than is said until Scribe's refusal is here.
+    private static let recentChunks = 125
+
     /// Opens the microphone and streams what the user says, for as long as it stays open. A second call replaces the
     /// first. When `preconnect` is false (default), a Scribe socket opens lazily on the first words and after an idle
     /// close (`.started` each time). When `preconnect` is true (Push-to-Talk and initial Open-Mic start), the first
@@ -324,6 +351,7 @@ public actor Ears: Overhearing {
     /// the rest of what was being said when it was lost is dropped, up to a pause where Scribe would end the turn and
     /// for at most 5 s, so a new socket never commits half of it and speech that holds the gate open can't keep the mic
     /// deaf. A key removed meanwhile ends listening, with `listenFailure` saying so.
+    /// What the user pressed a key to say never goes without a word: `.missed` says so, also of speech that showed no words.
     /// `purpose` decides when a sentence ends and what is taken for the speakers' own (`ListenPurpose`).
     /// Throws `SuperdiveError.permission("Microphone")` or `.missingKey`.
     public func listen(keyterms: [String] = [], preconnect: Bool = false,
@@ -425,6 +453,7 @@ public actor Ears: Overhearing {
             Task { await self.stopListening(id: id, flush: false) }
         }
         listening?.sender = sender
+        listening?.voiceReader = voice
         listening?.tasks = [meter, voice, sounds]
         activitySink.yield(.armed)
         return stream
@@ -492,24 +521,21 @@ public actor Ears: Overhearing {
         await microphone.stop()
         if flush {
             if !senderDone { await current.sender?.value } // every chunk the gate passed is sent
+            await current.voiceReader?.value // and all speech in them noted
         } else {
             current.sender?.cancel()
         }
         // Audio sent since the last commit is committed too: a short command may not have shown a partial yet.
         if flush, awaitsText(id), let session = listening?.session {
-            await session.commit()
+            await commit(on: session)
         }
-        // The commit may already be answered; otherwise wait for it, at most `flushTimeout`.
+        // The commit may already be answered; otherwise wait for it, at most `flushTimeout`. So long again when the answer
+        // was to an earlier one, still on its way as this was sent.
         if flush, awaitsText(id) {
-            await withCheckedContinuation { continuation in
-                guard listening?.id == id else { return continuation.resume() }
-                listening?.flushWaiter = continuation
-                Task { [flushTimeout] in
-                    try? await Task.sleep(for: flushTimeout)
-                    self.resumeFlush(id: id)
-                }
-            }
+            while await answerComes(id: id), listening?.id == id, listening?.moreToCome == true {}
         }
+        // What is still without an answer now never gets one.
+        if flush, let left = listening, left.id == id, left.purpose.isAsked { loseWords(left, for: nil) }
         // Nothing when a newer stop has torn this session down meanwhile: that closed its sockets.
         await teardownListening(id: id)
     }
@@ -517,7 +543,28 @@ public actor Ears: Overhearing {
     /// Session `id` is still current, has a socket open, and has words or audio that no commit has answered yet.
     private func awaitsText(_ id: Int) -> Bool {
         guard let listening, listening.id == id, listening.session != nil else { return false }
-        return listening.pendingSpeech || listening.sentSinceCommit
+        return listening.pendingSpeech || listening.sentSinceCommit || (listening.purpose.isAsked && !listening.speech.isEmpty)
+    }
+
+    /// Waits for Scribe's answer, at most `flushTimeout`. False when none came.
+    private func answerComes(id: Int) async -> Bool {
+        await withCheckedContinuation { continuation in
+            guard listening?.id == id else { return continuation.resume(returning: false) }
+            listening?.moreToCome = false
+            listening?.flushWaiter = continuation
+            listening?.flushWaits += 1
+            let wait = listening?.flushWaits
+            Task { [flushTimeout] in
+                try? await Task.sleep(for: flushTimeout)
+                if self.listening?.flushWaits == wait { self.resumeFlush(id: id, answered: false) }
+            }
+        }
+    }
+
+    /// Commits what was sent on `session`.
+    private func commit(on session: any SpeechSession) async {
+        listening?.speech.commitSent(at: .now)
+        await session.commit()
     }
 
     /// Replaces the active microphone session's speech-recognition keyterms: sends `update_keyterms` on the live
@@ -545,6 +592,9 @@ public actor Ears: Overhearing {
         listening?.discardBefore = current.marks.yielded
         let onsets = current.marks.onsetCount
         listening?.discardOnsets = onsets > 0 ? onsets : nil
+        listening?.speech.forget()
+        listening?.recent = []
+        listening?.again = []
         listening?.turn.committed()
         scheduleCommitCheck(id: id)
         cancelGateCommitCheck(id: id)
@@ -556,6 +606,7 @@ public actor Ears: Overhearing {
         listening?.idleWatch?.cancel()
         if current.pendingSpeech {
             listening?.pendingSpeech = false
+            listening?.showing = ""
             listening?.output.yield(.partial(""))
         }
         await session.close()
@@ -571,11 +622,27 @@ public actor Ears: Overhearing {
     /// Sends chunk number `index`, unless it is to be dropped (`drops`), decided again once its socket has opened.
     private func send(_ chunk: Data, index: Int, id: Int) async {
         defer { chunkHandled(index, id: id) }
-        guard let current = listening, current.id == id, !drops(index, current) else { return }
-        guard let session = await micSession(id: id, index: index) else { return }
+        guard let current = listening, current.id == id else { return }
+        guard !drops(index, current) else {
+            // Said in the rest of a lost stretch: lost as well.
+            if lost(index, current), current.purpose.isAsked { loseWords(current, for: .connection) }
+            return
+        }
+        guard let session = await micSession(id: id, index: index) else {
+            // No socket for it.
+            if let left = listening, left.id == id, left.purpose.isAsked { loseWords(left, for: .connection) }
+            return
+        }
         // Discarded or lost while this socket opened: this chunk was part of it.
         guard let after = listening, after.id == id, !drops(index, after) else { return }
-        let token = after.sessionToken
+        listening?.again = []
+        for chunk in after.again { await transmit(chunk, index: index, on: session, id: id) }
+        await transmit(chunk, index: index, on: session, id: id)
+    }
+
+    private func transmit(_ chunk: Data, index: Int, on session: any SpeechSession, id: Int) async {
+        guard let current = listening, current.id == id else { return }
+        let token = current.sessionToken
         let sentBytes = await session.transmit(pcm: chunk)
         if sentBytes > 0 {
             stats.micBytesSent += sentBytes
@@ -586,6 +653,8 @@ public actor Ears: Overhearing {
             if listening?.sessionToken == token {
                 listening?.sentSinceCommit = true
                 listening?.lastSentIndex = index
+                if let sent = listening?.recent.count, sent >= Self.recentChunks { listening?.recent.removeFirst() }
+                listening?.recent.append((chunk, .now))
             }
             listening?.lastSent = now()
             stats.chunksSent += 1
@@ -716,6 +785,10 @@ public actor Ears: Overhearing {
         listening?.session = session
         listening?.sentSinceCommit = false
         listening?.idleCommitSent = false
+        listening?.hasAnswered = false
+        listening?.refused = false
+        listening?.trouble = nil
+        listening?.recent = []
         listening?.lastSentIndex = nil
         listening?.lastSent = now()
         let pump = Task {
@@ -772,6 +845,8 @@ public actor Ears: Overhearing {
         case .partial(let text):
             let hasWords = !text.trimmingCharacters(in: .whitespaces).isEmpty
             listening?.pendingSpeech = hasWords
+            listening?.showing = text
+            listening?.refused = false // it didn't close
             listening?.turn.partial(text)
             scheduleCommitCheck(id: id)
             if hasWords, let current = listening, current.gateClosedAfterSpeech, !current.gateOpen, !current.isSpeaking {
@@ -787,10 +862,13 @@ public actor Ears: Overhearing {
             // still takes them with the socket.
             if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 listening?.pendingSpeech = false
+                listening?.showing = ""
                 listening?.idleCommitSent = false
                 cancelGateCommitCheck(id: id)
             }
             listening?.sentSinceCommit = false
+            listening?.refused = false
+            noteAnswer(text, current)
             listening?.turn.committed()
             scheduleCommitCheck(id: id)
             if isEcho(text, purpose: current.purpose) {
@@ -801,14 +879,43 @@ public actor Ears: Overhearing {
                 resumeFlush(id: id)
                 return
             }
+            if listening?.moreToCome == true {
+                listening?.output.yield(.committedPart(text))
+                resumeFlush(id: id)
+                return
+            }
+        case .error(.commitThrottled, _):
+            listening?.refused = true
+            // Nothing is lost while the microphone is open: the next socket hears what comes after the last text.
+            if !current.stopping { return }
+        case .error(.insufficientAudioActivity, _):
+            // Scribe heard no words in what was sent.
+            noteAnswer("", current)
+        case .error(let kind, _):
+            listening?.trouble = kind
         default:
             break
         }
         listening?.output.yield(event)
         if case .committed = event { resumeFlush(id: id) }
-        // Nothing was said since the last commit: there is nothing more to wait for.
-        if case .error(let kind, _) = event, kind.isNothingToCommit, listening?.pendingSpeech == false { resumeFlush(id: id) }
-        if case .error(let kind, _) = event, kind.needsUser { endListening(id: id) }
+        guard case .error(let kind, _) = event else { return }
+        if kind.isNothingToCommit {
+            // Nothing was said since the last commit, or nothing more comes of what was: there is nothing to wait for.
+            resumeFlush(id: id)
+        } else if kind.needsUser {
+            endListening(id: id)
+        } else if current.purpose.isAsked, current.pendingSpeech || !current.speech.isEmpty {
+            // What is being said may have a hole now, whether or not Scribe closes the socket for it.
+            await dropSocket(id: id, token: token)
+        }
+    }
+
+    /// Scribe answered with `text`. The user may have said more since the commit that is for.
+    private func noteAnswer(_ text: String, _ current: Listening) {
+        listening?.hasAnswered = true
+        listening?.speech.answered(with: text, silence: .seconds(current.config.vadSilenceThresholdSecs))
+        let isLast = listening?.speech.isEmpty ?? true
+        listening?.moreToCome = current.purpose.isAsked && !isLast
     }
 
     /// A mic segment that repeats what the computer said in the last 8 s, while computer audio is transcribed. On
@@ -822,10 +929,9 @@ public actor Ears: Overhearing {
 
     /// The socket ended: dropped by Scribe, or failed. Listening goes on; the next speech opens another. Words in
     /// flight on it are lost, and their partial goes, and so is the rest of the stretch they were in: a new socket gets
-    /// only whole utterances.
+    /// only whole utterances. Unless nothing was cut (`losesNothing`).
     private func socketEnded(id: Int, token: Int) {
         guard let current = listening, current.id == id, current.sessionToken == token else { return }
-        loseStretch(of: current.lastSentIndex)
         forgetSocket(current, id: id)
     }
 
@@ -834,43 +940,81 @@ public actor Ears: Overhearing {
     private func dropSocket(id: Int, token: Int) async {
         guard let current = listening, current.id == id, current.sessionToken == token,
               let session = current.session else { return }
-        loseStretch(of: current.lastSentIndex)
         forgetSocket(current, id: id)
         // Its end, once closed, is no longer this session's.
         listening?.sessionToken += 1
         await session.close()
     }
 
+    /// Whether everything said up to now has its text although the socket went, or can still be heard whole on the next.
+    /// - Scribe refuses a commit only right after another: all that was said since is still here to be sent again.
+    /// - What the user pressed a key to say goes on after a socket that went in the silence after a text.
+    private static func losesNothing(_ current: Listening) -> Bool {
+        guard !current.stopping else { return false }
+        if current.refused {
+            guard let began = current.speech.began else { return !current.pendingSpeech }
+            return current.recent.count < recentChunks || current.recent.contains { $0.at <= began }
+        }
+        return current.purpose.isAsked && current.hasAnswered && !current.pendingSpeech && current.speech.isEmpty
+    }
+
     /// The open socket is gone, with the words in flight on it.
     private func forgetSocket(_ current: Listening, id: Int) {
+        let losesNothing = Self.losesNothing(current)
+        if losesNothing {
+            // Speech is noted a moment after it began, so some silence goes along.
+            let from = (current.speech.began ?? .now) - Self.leadIn
+            listening?.again = current.recent.filter { $0.at >= from }.map(\.pcm)
+            listening?.speech.startsOver()
+        } else {
+            loseStretch(of: current.lastSentIndex)
+        }
+        listening?.recent = []
         listening?.session = nil
         listening?.sentSinceCommit = false
         listening?.idleWatch?.cancel()
         listening?.gateCommitCheck?.cancel()
         listening?.gateCommitCheck = nil
         listening?.turn.committed()
-        loseWords(current)
+        if !losesNothing {
+            loseWords(current, for: current.refused ? nil : current.trouble ?? .connection)
+        } else if current.pendingSpeech {
+            // They show again once the next socket has heard them.
+            listening?.pendingSpeech = false
+            listening?.showing = ""
+            listening?.output.yield(.partial(""))
+        }
         resumeFlush(id: id)
     }
 
-    /// The words showing go without a commit. Words the user pressed a key to say are missed: that is said.
-    private func loseWords(_ current: Listening) {
-        guard current.pendingSpeech else { return }
+    /// The words showing go without a commit, and so does speech that showed none. What the user pressed a key to say is
+    /// missed: that is said, and `kind` is why.
+    private func loseWords(_ current: Listening, for kind: ScribeErrorKind?) {
+        listening?.speech.forget()
+        listening?.again = []
         listening?.pendingSpeech = false
-        if current.purpose.isAsked { listening?.output.yield(.error(.connection, "")) }
-        listening?.output.yield(.partial(""))
+        listening?.showing = ""
+        if current.purpose.isAsked {
+            if current.pendingSpeech || !current.speech.isEmpty { listening?.output.yield(.missed(kind)) }
+        } else if current.pendingSpeech {
+            listening?.output.yield(.partial(""))
+        }
     }
 
     private func voiceActivity(_ event: VoiceActivity, id: Int) {
         guard listening?.id == id else { return }
         voiceSink.yield(event)
         switch event {
-        case .speechStarted:
+        case .speechStarted(let at):
+            let shown = listening?.showing ?? ""
+            listening?.speech.speechStarted(at: at, shown: shown)
+            listening?.idleCommitSent = false
             listening?.isSpeaking = true
             listening?.gateClosedAfterSpeech = false
             cancelGateCommitCheck(id: id)
             listening?.turn.speechStarted()
         case .speechStopped(let at):
+            listening?.speech.speechStopped(at: at)
             listening?.isSpeaking = false
             listening?.lastSpeechStopped = now()
             listening?.turn.speechStopped(at: at)
@@ -926,7 +1070,7 @@ public actor Ears: Overhearing {
         listening?.commitDeadline = nil
         guard listening?.turn.fire(at: .now) == true else { return }
         stats.clientCommits += 1
-        await session.commit()
+        await commit(on: session)
     }
 
     /// Once the local speech gate closes (after 2 s of silence, so no further audio will reach Scribe), commits any
@@ -955,7 +1099,7 @@ public actor Ears: Overhearing {
               current.pendingSpeech, let session = current.session else { return }
         listening?.gateCommitCheck = nil
         stats.clientCommits += 1
-        await session.commit()
+        await commit(on: session)
     }
 
     // MARK: Idle socket
@@ -978,14 +1122,16 @@ public actor Ears: Overhearing {
         let deadline = (current.lastSent ?? now()) + idleSocketTimeout
         let remaining = deadline - now()
         guard remaining <= .zero else { return .now + remaining }
-        if current.pendingSpeech, !current.idleCommitSent {
-            // Words still uncommitted after the gate closed: commit them, and close once they're in (or next time).
+        if current.pendingSpeech || (current.purpose.isAsked && !current.speech.isEmpty), !current.idleCommitSent {
+            // Words still uncommitted after the gate closed: commit them, and close once they're in (or next time). Also
+            // speech of the user's that showed none, which may only have been a noise: Scribe says so then.
             listening?.idleCommitSent = true
-            await session.commit()
+            await commit(on: session)
             return .now + .milliseconds(1500)
         }
         // A commit Scribe never answered: the words showing go with the socket.
-        loseWords(current)
+        loseWords(current, for: nil)
+        listening?.recent = []
         listening?.sessionToken += 1
         listening?.session = nil
         listening?.sentSinceCommit = false
@@ -994,10 +1140,10 @@ public actor Ears: Overhearing {
         return nil
     }
 
-    private func resumeFlush(id: Int) {
+    private func resumeFlush(id: Int, answered: Bool = true) {
         guard listening?.id == id, let waiter = listening?.flushWaiter else { return }
         listening?.flushWaiter = nil
-        waiter.resume()
+        waiter.resume(returning: answered)
     }
 
     /// Listening ends for good (an error only the user can fix): the microphone closes and the stream finishes.

@@ -9,15 +9,15 @@ import Synchronization
 public struct DictatingField: DictationTyping {
     /// How text gets in and out. Tests give their own, so they touch neither the real clipboard nor the keyboard.
     struct Keys: Sendable {
-        /// Pastes, and returns whether an app took it. `keep`: text no app took stays on the clipboard.
-        var paste: @Sendable (_ text: String, _ keep: Bool) async -> Bool
+        /// Pastes, and returns whether an app took it.
+        var paste: @Sendable (_ text: String) async -> Bool
         /// Presses Delete, which takes the selection away.
         var delete: @Sendable () async -> Void
-        /// Puts text on the clipboard for the user.
+        /// Puts text on the clipboard for the user, after what was put there before and is still there.
         var copy: @Sendable (_ text: String) async -> Void
 
-        static let real = Keys(paste: { text, keep in
-            await DictationInserter.paste(text, on: .general, keep: keep, press: DictationInserter.postCommandV)
+        static let real = Keys(paste: { text in
+            await DictationInserter.paste(text, on: .general, press: DictationInserter.postCommandV)
         }, delete: { DictationInserter.postDelete() }, copy: { await DictationInserter.copy($0) })
     }
 
@@ -43,7 +43,9 @@ public struct DictatingField: DictationTyping {
     public func keep(_ text: String) async { await keys.copy(text) }
 
     public func type(_ text: String, continues: Bool) async -> DictationInsertion {
-        await DictationInserter.insert(text, accessibility: accessibility, continues: continues) { await keys.paste($0, true) }
+        let insertion = await DictationInserter.insert(text, accessibility: accessibility, continues: continues) { await keys.paste($0) }
+        if case .notTaken(let text) = insertion { await keys.copy(text) }
+        return insertion
     }
 
     public func breakLine(_ text: String) async -> DictationInsertion {
@@ -53,7 +55,7 @@ public struct DictatingField: DictationTyping {
         let app = await accessibility.frontmostApp()
         let appName = app?.isHiddenApp == true ? nil : app?.name
         // Pasted, not a Return key: that sends the message in a chat.
-        guard await keys.paste(text, false) else { return .notTaken(text: "") }
+        guard await keys.paste(text) else { return .notTaken(text: "") }
         return .inserted(DictatedPiece(text: text, place: target?.place), appName: appName)
     }
 
@@ -80,7 +82,7 @@ public struct DictatingField: DictationTyping {
         }
         if text.isEmpty {
             await keys.delete()
-        } else if !(await keys.paste(text, false)) {
+        } else if !(await keys.paste(text)) {
             await accessibility.deselectDictated(piece)
             return .refused(.unreadable)
         }
@@ -188,12 +190,12 @@ public enum DictationInserter: Sendable {
     }
 
     /// Puts `text` on `pasteboard`, presses `⌘V` and gives the clipboard back once an app has read it. A fixed wait
-    /// pasted the user's old clipboard into apps slower than it. Returns false, with the text left on the clipboard,
-    /// when none has read it within `limit` (with `keep` false, the clipboard comes back then too).
+    /// pasted the user's old clipboard into apps slower than it. Returns false when none has read it within `limit`; the
+    /// clipboard comes back then too.
     @MainActor
-    static func paste(_ text: String, on pasteboard: NSPasteboard, limit: Duration = .seconds(1), keep: Bool = true,
+    static func paste(_ text: String, on pasteboard: NSPasteboard, limit: Duration = .seconds(1),
                       press: () -> Void) async -> Bool {
-        let saved = snapshotPasteboard(pasteboard)
+        let saved = snapshotPasteboard(pasteboard), kept = stillKept(on: pasteboard)
         let promise = PromisedText(text)
         let item = NSPasteboardItem()
         item.setDataProvider(promise, forTypes: [.string])
@@ -213,15 +215,33 @@ public enum DictationInserter: Sendable {
         if taken { try? await Task.sleep(for: max(.milliseconds(60), .milliseconds(140) - start.duration(to: .now))) }
         // Something else was copied meanwhile: that stays.
         guard pasteboard.changeCount == written else { return taken }
-        if taken || !keep { restorePasteboard(saved, to: pasteboard) } else { copy(text, to: pasteboard) }
+        if let kept { put(kept, after: nil, on: pasteboard) } else { restorePasteboard(saved, to: pasteboard) }
         return taken
     }
 
-    /// Puts `text` on the clipboard for the user to paste.
+    /// Each clipboard's change count as words were last put there for the user to paste: as long as it is the same, they are
+    /// still there. Not the words: dictated text is forgotten here in time.
+    @MainActor private static var keptAt: [NSPasteboard.Name: Int] = [:]
+
+    /// Puts `text` on the clipboard for the user to paste. Words put there before are still to be pasted if nothing was
+    /// copied since: it goes after them.
     @MainActor
     public static func copy(_ text: String, to pasteboard: NSPasteboard = .general) {
-        pasteboard.clearContents()
-        pasteboard.setString(text, forType: .string)
+        put(text, after: stillKept(on: pasteboard), on: pasteboard)
+    }
+
+    @MainActor
+    private static func stillKept(on pasteboard: NSPasteboard) -> String? {
+        keptAt[pasteboard.name] == pasteboard.changeCount ? pasteboard.string(forType: .string) : nil
+    }
+
+    @MainActor
+    private static func put(_ text: String, after earlier: String?, on pasteboard: NSPasteboard) {
+        let all = earlier.map { $0 + spaced(text, after: $0.last.map { .after($0) } ?? .start, continues: false) } ?? text
+        // Not to the user's other devices (Universal Clipboard).
+        pasteboard.prepareForNewContents(with: .currentHostOnly)
+        pasteboard.setString(all, forType: .string)
+        keptAt[pasteboard.name] = pasteboard.changeCount
     }
 
     @MainActor
