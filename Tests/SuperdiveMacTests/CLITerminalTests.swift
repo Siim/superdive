@@ -13,6 +13,15 @@ private func eventually(_ condition: @Sendable () async -> Bool) async -> Bool {
 }
 
 @Suite struct CLITerminalTests {
+    /// "superdive bench --help" started the bench, which looks at the screen and clicks.
+    @Test func askingForHelpStartsNothing() {
+        for command in ["point", "run", "listen", "bench", "bgcheck", "mcp"] {
+            #expect(CLI.asksForHelp(command, ["--help"]) && CLI.asksForHelp(command, ["--samples", "2", "-h"]))
+            #expect(!CLI.asksForHelp(command, []) && !CLI.asksForHelp(command, ["open the help menu", "--samples", "2"]))
+        }
+        #expect(!CLI.asksForHelp("eval", ["--help"]), "it lists its own options")
+    }
+
     /// Text to type shows as its length only, as `EventTrace` shows a typing step: in the app's `--trace` line, whose
     /// request may hold it, and in the CLI's plan and step lines.
     @MainActor

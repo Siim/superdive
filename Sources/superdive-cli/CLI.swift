@@ -10,6 +10,7 @@ struct CLI {
         let arguments = Array(CommandLine.arguments.dropFirst())
         guard let command = arguments.first else { usage() }
         let rest = Array(arguments.dropFirst())
+        if asksForHelp(command, rest) { usage(status: 0) }
         // The apps hidden in the app's Settings are hidden here too, for every command that looks at the screen.
         HiddenApps.shared.set(HiddenApps.saved(
             in: UserDefaults(suiteName: "com.haugas.superdive")?.data(forKey: "superdive.appPreferences")))
@@ -31,6 +32,11 @@ struct CLI {
             ProcessEnd.now(1)
         }
         ProcessEnd.now(0)
+    }
+
+    /// "bench --help" only says how: it used to look at the screen and click. `eval` and `benchmark` have help of their own.
+    static func asksForHelp(_ command: String, _ rest: [String]) -> Bool {
+        command != "eval" && command != "benchmark" && rest.contains { $0 == "-h" || $0 == "--help" }
     }
 
     static func usage(status: Int32 = 2) -> Never {
