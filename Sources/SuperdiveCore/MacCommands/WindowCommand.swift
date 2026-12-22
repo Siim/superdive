@@ -161,7 +161,7 @@ extension WindowCommand {
     /// is what the task has in front of the user, whose window can't move now anyway.
     func mayCorrect(_ request: String, taskInFront: Bool) -> Bool {
         let words = Grammar.normalize(request).split { $0 == " " || $0 == "," }
-        if words.contains(where: Phrases.windowNouns.contains) || words.contains(where: ["aknad", "aknaid"].contains) { return false }
+        if words.contains(where: Phrases.windowNouns.contains) || words.contains(where: { $0 == "aknad" || $0 == "aknaid" }) { return false }
         switch self {
         case .swap(let names): return names.isEmpty
         case .restore: return true

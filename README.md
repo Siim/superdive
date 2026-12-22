@@ -127,7 +127,7 @@ Simple commands ("open Safari", "click Compose", "scroll down", "copy", "press c
 
 ## Build it yourself
 
-You need macOS 26 or later on Apple silicon, and an Xcode with Swift 6.2 or later.
+You need macOS 26 or later on Apple silicon, and an Xcode with Swift 6.3 or later.
 
 ```sh
 swift build && swift test
