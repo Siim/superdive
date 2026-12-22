@@ -17,4 +17,9 @@ public struct MacController: MacControl {
         case .calendar(let command): try await CalendarControl.shared.perform(command)
         }
     }
+
+    public func opener(of command: MacCommand) async -> AppInfo? {
+        guard case .web(let command) = command else { return nil }
+        return WebOpener().opener(of: command)
+    }
 }

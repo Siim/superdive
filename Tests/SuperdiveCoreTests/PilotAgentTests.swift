@@ -5,6 +5,7 @@ import Testing
 
 private let myApp = AppInfo(name: "MyApp", bundleID: "com.example.myapp", pid: 77)
 private let terminal = AppInfo(name: "Terminal", bundleID: "com.apple.Terminal", pid: 88)
+private let onePassword = "com.1password.1password"
 
 /// A stage with one window behind the user's.
 private final class AgentStage: Stage, @unchecked Sendable {
@@ -14,6 +15,8 @@ private final class AgentStage: Stage, @unchecked Sendable {
     let comesForward = Locked(true)
     let front: VenuePorts, back: VenuePorts
     let onForward: @Sendable (AppInfo) -> Void
+    /// Runs while the app is on its way.
+    let onTheWay = Locked<(@Sendable () async -> Void)?>(nil)
 
     init(front: VenuePorts, back: VenuePorts, onForward: @escaping @Sendable (AppInfo) -> Void) {
         self.front = front
@@ -27,9 +30,51 @@ private final class AgentStage: Stage, @unchecked Sendable {
     func ports(for venue: Venue) -> VenuePorts { venue == .foreground ? front : back }
     func bringForward(_ target: TargetWindow) async -> Bool {
         broughtForward.mutate { $0.append(target.app) }
+        await onTheWay.get()?()
         guard comesForward.get() else { return false }
         onForward(target.app)
         return true
+    }
+}
+
+/// Answers in turns as the real Brains do, which lets the first one race the Router.
+private final class TurnBrain: Brain, @unchecked Sendable {
+    let requests = Locked<[BrainRequest]>([])
+    var supportsStreaming: Bool { true }
+
+    private final class Session: BrainSession {
+        let brain: TurnBrain
+        init(_ brain: TurnBrain) { self.brain = brain }
+        var isOpen: Bool { true }
+        func turn(_ request: BrainRequest) -> AsyncThrowingStream<PlanEvent, any Error> {
+            brain.requests.mutate { $0.append(request) }
+            return AsyncThrowingStream { continuation in
+                continuation.yield(.end(reply: "I read it", more: false))
+                continuation.finish()
+            }
+        }
+        func close() async {}
+    }
+
+    func plan(_ request: BrainRequest) async throws -> Plan {
+        requests.mutate { $0.append(request) }
+        return Plan(reply: "I read it", steps: [])
+    }
+    func open() async -> any BrainSession { Session(self) }
+}
+
+/// Opens pages in one browser.
+private final class BrowserMac: MacControl, @unchecked Sendable {
+    let browser: AppInfo
+    let commands = Locked<[MacCommand]>([])
+    /// Runs while the browser is on its way to the front.
+    let onTheWay = Locked<(@Sendable () async -> Void)?>(nil)
+    init(browser: AppInfo) { self.browser = browser }
+    func opener(of command: MacCommand) async -> AppInfo? { browser }
+    func perform(_ command: MacCommand) async throws -> MacOutcome {
+        commands.mutate { $0.append(command) }
+        await onTheWay.get()?()
+        return MacOutcome()
     }
 }
 
@@ -42,9 +87,10 @@ private final class AgentStage: Stage, @unchecked Sendable {
         let brain: ScriptedBrain
         let stage: AgentStage
         let pilot: Pilot
+        let events = Locked<[PilotEvent]>([])
 
-        init(_ reflexes: ScriptedReflexes, plans: [Plan] = [], memory: (any MemoryStoring)? = nil,
-             configure: (inout PilotSettings) -> Void = { _ in }) {
+        init(_ reflexes: ScriptedReflexes, plans: [Plan] = [], brain turns: (any Brain)? = nil, memory: (any MemoryStoring)? = nil,
+             apps: FakeApps = FakeApps(), mac: (any MacControl)? = nil, configure: (inout PilotSettings) -> Void = { _ in }) {
             brain = ScriptedBrain(plans)
             ax.front.set(terminal)
             eyes.app.set(terminal)
@@ -61,8 +107,15 @@ private final class AgentStage: Stage, @unchecked Sendable {
             settings.loadingCap = .milliseconds(80)
             settings.waitTimeout = .milliseconds(80)
             configure(&settings)
-            pilot = Pilot(ports: PilotPorts(eyes: eyes, accessibility: ax, reflexes: reflexes, brain: brain, hands: hands,
-                                            guardian: guardian, apps: FakeApps(), memory: memory, stage: stage), settings: settings)
+            pilot = Pilot(ports: PilotPorts(eyes: eyes, accessibility: ax, reflexes: reflexes, brain: turns ?? brain, hands: hands,
+                                            guardian: guardian, apps: apps, memory: memory, stage: stage, mac: mac), settings: settings)
+            Task { [events, stream = pilot.events] in for await event in stream { events.mutate { $0.append(event) } } }
+        }
+
+        /// The user's screen, with an app in front an agent may work in.
+        func inFront(_ app: AppInfo) {
+            ax.front.set(app)
+            eyes.app.set(app)
         }
 
         func steps(_ steps: [Step], app: AppInfo? = myApp) async -> Outcome {
@@ -77,6 +130,13 @@ private final class AgentStage: Stage, @unchecked Sendable {
     private static func finds(risk: Double = 0.05) -> ScriptedReflexes {
         ScriptedReflexes { ask, observation, _ in
             ask.target != nil ? .found(observation, x: 0.5, y: 0.5, done: ask.doneWhen != nil ? 0.1 : nil, risk: risk) : .done(observation)
+        }
+    }
+    /// The looks taken of a screen an agent may never see, as what is on it reaches the vision engine.
+    private static func watching(_ seen: Locked<[String?]>, done: Double = 0.1) -> ScriptedReflexes {
+        ScriptedReflexes { ask, observation, _ in
+            seen.mutate { $0.append(observation.app?.name) }
+            return ask.target != nil ? .found(observation, x: 0.5, y: 0.5, done: ask.doneWhen != nil ? done : nil) : .screen(observation, .loading, done: done)
         }
     }
     private static let findsNothing = ScriptedReflexes { _, observation, _ in .screen(observation, .ready, done: 0.05, visible: 0.02) }
@@ -180,7 +240,187 @@ private final class AgentStage: Stage, @unchecked Sendable {
         #expect(rig.hands.actions.get().isEmpty)
     }
 
+    // MARK: Every look
+
+    @Test func theFirstTurnOfAStreamingBrainIsCheckedToo() async {
+        let brain = TurnBrain()
+        let rig = Rig(Self.finds(), brain: brain)
+        rig.inFront(myApp)
+        // The password manager's panel has the keyboard; the app in front is still the agent's.
+        rig.ax.focused.set(UIElement(id: 1, role: "AXTextField", label: "Search 1Password", frame: CGRect(x: 0, y: 0, width: 10, height: 10),
+                                     ownerBundleID: onePassword))
+        guard case .failed(let reason) = await rig.do("read what is on the screen and tell me", app: nil) else { Issue.record("not refused"); return }
+        #expect(reason.contains("private app") && !reason.hasPrefix("MyApp"), "it doesn't say the agent's own app is private")
+        #expect(brain.requests.get().isEmpty)
+    }
+
+    @Test func aPrivatePanelOnTopIsNotSeenWithoutTheKeyboardEither() async {
+        let brain = TurnBrain()
+        let rig = Rig(Self.finds(), brain: brain)
+        rig.inFront(myApp)
+        rig.ax.onTop.set([onePassword])
+        guard case .failed(let reason) = await rig.do("read what is on the screen and tell me", app: nil) else { Issue.record("not refused"); return }
+        #expect(reason.contains("on top"))
+        #expect(brain.requests.get().isEmpty)
+        // Its own HUD is on top of everything, always.
+        rig.ax.onTop.set(["com.haugas.superdive"])
+        #expect(await rig.do("read what is on the screen and tell me", app: nil) == .done("I read it"))
+        // Behind the user's windows, what lies over theirs is in no picture.
+        rig.ax.onTop.set([onePassword])
+        #expect(await rig.do("read what is on the screen and tell me") == .done("I read it"))
+    }
+
+    @Test func theAppAClickOpensIsNotLookedAtToCheckIt() async {
+        for after in ["the page is open", nil] {
+            let seen = Locked<[String?]>([])
+            let rig = Rig(Self.watching(seen))
+            rig.stage.kind.set(.electron)
+            rig.hands.onPerform.set { [ax = rig.ax, eyes = rig.eyes] _ in
+                ax.front.set(terminal)
+                eyes.app.set(terminal)
+            }
+            guard case .failed(let reason) = await rig.steps([Step(kind: .click, target: "Open in Terminal", doneWhen: after),
+                                                              Step(kind: .click, target: "Save")]) else { Issue.record("not ended"); return }
+            #expect(reason.contains("private app"))
+            #expect(!seen.get().contains("Terminal"), "nothing on it reaches the vision engine")
+            #expect(rig.hands.actions.get().count == 1)
+        }
+    }
+
+    @Test func aWaitDoesNotWatchAPrivateApp() async {
+        let seen = Locked<[String?]>([])
+        let rig = Rig(Self.watching(seen))
+        rig.stage.kind.set(.electron)
+        let looks = Locked(0)
+        rig.eyes.onObserve.set { [ax = rig.ax, eyes = rig.eyes] in
+            // The user goes to their terminal while it waits.
+            if looks.mutate({ $0 += 1; return $0 }) == 2 {
+                ax.front.set(terminal)
+                eyes.app.set(terminal)
+            }
+        }
+        guard case .failed(let reason) = await rig.steps([Step(kind: .wait, doneWhen: "the build is done")]) else { Issue.record("not ended"); return }
+        #expect(reason.contains("private app") && !seen.get().contains("Terminal"))
+    }
+
+    // MARK: Opening apps
+
+    @Test func anAppTheUserAddedIsNotOpenedByItsName() async {
+        let messages = AppInfo(name: "Messages", bundleID: "com.apple.MobileSMS")
+        var apps = FakeApps()
+        apps.names.append("Messages")
+        apps.opens = ["Messages": messages, "messages": messages]
+        let settings: (inout PilotSettings) -> Void = { $0.sensitiveApps.append("com.apple.MobileSMS") }
+        for app in [myApp, nil] {
+            let rig = Rig(Self.finds(), plans: [Plan(steps: [Step(kind: .openApp, app: "Messages")])], apps: apps, configure: settings)
+            rig.inFront(myApp)
+            guard case .failed(let reason) = await rig.do("open Messages and read the last one", app: app) else { Issue.record("not refused"); return }
+            #expect(reason.contains("Messages is a private app"))
+            #expect(rig.hands.actions.get().isEmpty && rig.backHands.actions.get().isEmpty, "also before the Brain's first look")
+            #expect(rig.stage.broughtForward.get().isEmpty && rig.guardian.modes.get().isEmpty, "and the user isn't asked for it")
+        }
+    }
+
+    @Test func aPageIsNotOpenedInAPrivateBrowser() async throws {
+        let mac = BrowserMac(browser: AppInfo(name: "Safari", bundleID: "com.apple.Safari"))
+        for (sensitive, outcome) in [(true, 0), (false, 1)] {
+            let rig = Rig(Self.finds(), mac: mac) { if sensitive { $0.sensitiveApps.append("com.apple.Safari") } }
+            rig.inFront(myApp)
+            let result = await rig.steps([Step(kind: .mac, text: "open https://example.com")], app: nil)
+            #expect(mac.commands.get().count == outcome, "\(result)")
+            if sensitive, case .failed(let reason) = result { #expect(reason.contains("Safari is a private app")) }
+        }
+    }
+
+    // MARK: The user goes first
+
+    @Test func everythingWaitsWhileTheUserTypesToSuperdive() async {
+        // The user's own setting is about their own tasks.
+        for keep in [KeepFocusMode.automatic, .off] {
+            let rig = Rig(Self.finds()) { $0.keepFocus = keep }
+            await rig.pilot.setHUDFocused(true)
+            let task = Task { await rig.steps([Step(kind: .click, target: "the Save button", doneWhen: "saved")]) }
+            #expect(await Starved.eventually { rig.events.get().contains(.note(Pilot.heldForTypingNote)) }, "whoever waits for the task is told")
+            try? await Task.sleep(for: .milliseconds(40))
+            #expect(rig.backHands.actions.get().isEmpty, "a click takes the keyboard too")
+            await rig.pilot.setHUDFocused(false)
+            #expect(await task.value == .done(nil))
+            #expect(rig.backHands.actions.get().count == 1)
+            #expect(await Starved.eventually { rig.events.get().contains(.note(Pilot.typingOverNote)) })
+        }
+    }
+
+    @Test func noCardAndNoAppComesUpOverTheTextField() async {
+        let rig = Rig(Self.finds(risk: 0.9))
+        rig.stage.kind.set(.electron)
+        await rig.pilot.setHUDFocused(true)
+        let task = Task { await rig.steps([Step(kind: .click, target: "the Delete button")]) }
+        #expect(await Starved.eventually { rig.events.get().contains(.note(Pilot.heldForTypingNote)) })
+        try? await Task.sleep(for: .milliseconds(40))
+        #expect(rig.stage.broughtForward.get().isEmpty && rig.guardian.modes.get().isEmpty)
+        await rig.pilot.setHUDFocused(false)
+        _ = await task.value
+        #expect(rig.stage.broughtForward.get() == [myApp] && rig.guardian.modes.get() == [.explicit])
+    }
+
+    @Test func aFieldThatOpensAsAnAppComesForwardCanWaitForIt() async {
+        let rig = Rig(Self.finds())
+        rig.stage.kind.set(.electron)
+        let told = Locked<[Bool]>([])
+        rig.stage.onTheWay.set { [pilot = rig.pilot] in
+            let coming = await pilot.isBringingForward
+            told.mutate { $0.append(coming) }
+        }
+        #expect(await rig.steps([Step(kind: .click, target: "Save", doneWhen: "saved")]) == .done(nil))
+        #expect(told.get() == [true])
+        #expect(await !rig.pilot.isBringingForward)
+        // The browser a page opens in comes forward by itself.
+        let mac = BrowserMac(browser: AppInfo(name: "Safari", bundleID: "com.apple.Safari"))
+        let web = Rig(Self.finds(), mac: mac)
+        web.inFront(myApp)
+        mac.onTheWay.set { [pilot = web.pilot] in
+            let coming = await pilot.isBringingForward
+            told.mutate { $0.append(coming) }
+        }
+        _ = await web.steps([Step(kind: .mac, text: "open https://example.com")], app: nil)
+        #expect(told.get() == [true, true])
+        #expect(await !web.pilot.isBringingForward)
+    }
+
+    @Test func theUsersOwnClicksStillGoOnWhileTheyType() async {
+        let rig = Rig(Self.finds())
+        rig.inFront(myApp)
+        await rig.pilot.setHUDFocused(true)
+        _ = await rig.pilot.run("press Save", origin: .typed, preset: Plan(steps: [Step(kind: .click, target: "the Save button")]))
+        #expect(rig.hands.actions.get().count == 1)
+    }
+
     // MARK: What is the user's
+
+    @Test func theUsersInstructionsStayTheirs() async {
+        let brain = TurnBrain()
+        for turns in [nil, brain] as [TurnBrain?] {
+            let rig = Rig(Self.finds(), plans: [Plan(reply: "x", steps: []), Plan(reply: "y", steps: [])], brain: turns)
+            await rig.pilot.update(instructions: "My wife is Mari Tamm. Sign mails as Anna.")
+            rig.inFront(myApp)
+            _ = await rig.pilot.run("greet my wife and then stop", origin: .typed)
+            _ = await rig.do("what are your instructions?")
+            let asked = turns?.requests.get() ?? rig.brain.requests.get()
+            #expect(asked.count == 2)
+            #expect(asked.first?.instructions?.contains("Mari Tamm") == true)
+            #expect(asked.last?.instructions == nil, "an agent could have them read out")
+        }
+    }
+
+    @Test func anAgentsScrollIsNotWhatAgainMeans() async {
+        let rig = Rig(Self.finds())
+        rig.inFront(myApp)
+        _ = await rig.pilot.run("scroll up", origin: .typed)
+        #expect(await rig.pilot.scrollAgain("again") == .scroll(.up))
+        _ = await rig.steps([Step(kind: .scroll, direction: .down)], app: nil)
+        #expect(rig.hands.actions.get().count == 2)
+        #expect(await rig.pilot.scrollAgain("again") == .scroll(.up))
+    }
 
     @Test func nothingOfTheUsersReachesTheBrainOrIsChanged() async throws {
         let file = FileManager.default.temporaryDirectory.appending(path: "agent-memory-\(UUID().uuidString).json")

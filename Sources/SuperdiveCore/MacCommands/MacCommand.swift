@@ -104,4 +104,10 @@ public struct MacOutcome: Sendable, Equatable {
 /// the event back) and throws a `SuperdiveError` a user can read when it couldn't.
 public protocol MacControl: Sendable {
     func perform(_ command: MacCommand) async throws -> MacOutcome
+    /// The app `command` would open something in (a page's browser). Nil when it opens nothing, or can't say which.
+    func opener(of command: MacCommand) async -> AppInfo?
+}
+
+extension MacControl {
+    public func opener(of command: MacCommand) async -> AppInfo? { nil }
 }

@@ -154,6 +154,14 @@ public final class InstalledApps: AppCatalog, Sendable {
         return AppInfo(name: matched, bundleID: app.bundleIdentifier, pid: app.processIdentifier)
     }
 
+    /// As `CGEventHands.openApp` finds it, so what is asked about is what would open.
+    public func app(toOpen name: String) async -> AppInfo? {
+        guard let url = await CGEventHands(apps: self).resolveApp(name) else { return nil }
+        let bundleIDs = ProcessOwner.bundleIDs(own: Bundle(url: url)?.bundleIdentifier, at: url)
+        return AppInfo(name: url.deletingPathExtension().lastPathComponent, bundleID: bundleIDs.first,
+                       ownerBundleID: bundleIDs.last)
+    }
+
     /// What the apps with these bundle IDs are called, for those on this Mac.
     public static func names(ofApps bundleIDs: [String]) -> [String: String] {
         var names: [String: String] = [:]

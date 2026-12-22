@@ -231,7 +231,8 @@ import Testing
 
     @Test func aUserWhoWalkedAwayIsNotWaitedForForEver() async throws {
         for (event, words) in [(PilotEvent.confirm(Step(kind: .click, target: "Delete")), "Nobody answered the review card for this step in time: Click Delete"),
-                               (.state(.paused), "didn't press Resume in time")] {
+                               (.state(.paused), "didn't press Resume in time"),
+                               (.note(Pilot.heldForTypingNote), "text field open")] {
             host.onRun.set { _, send in
                 send(event)
                 while !Task.isCancelled { try? await Task.sleep(for: .milliseconds(3)) }
@@ -255,6 +256,37 @@ import Testing
         #expect(await soon { client.messages.filter { $0["method"] == "notifications/progress" }.count >= 3 })
         host.released.set(true)
         #expect(await client.answer(to: 1) != nil)
+    }
+
+    @Test func aUserWhoTypedForAWhileHasNotUsedUpTheTime() async throws {
+        host.onRun.set { _, send in
+            send(.note(Pilot.heldForTypingNote))
+            try? await Task.sleep(for: .milliseconds(20))
+            send(.note(Pilot.typingOverNote))
+            // Longer than a user is waited for.
+            for _ in 0..<100 where !Task.isCancelled { try? await Task.sleep(for: .milliseconds(3)) }
+            return Task.isCancelled ? .cancelled : .ended(.done(nil))
+        }
+        let client = await connect()
+        await client.call("do", ["task": "x"], id: 1)
+        #expect(await client.answer(to: 1)?.toolFields?["outcome"] == "done")
+    }
+
+    /// The field is still open after a pause that came and went: nobody waits for that for ever either.
+    @Test func aPauseWhileTheUserTypesDoesNotEndTheWait() {
+        var log = AgentRunLog()
+        #expect(log.note(.note(Pilot.heldForTypingNote)) != nil && log.waiting == .typing)
+        for event in [PilotEvent.state(.acting), .state(.planning), .confirmWithdrawn] {
+            _ = log.note(.state(.paused))
+            #expect(log.waiting == .paused)
+            #expect(log.note(event) == AgentRunLog.Waiting.typing.message && log.waiting == .typing, "\(event)")
+        }
+        // Done typing while it is paused: the pause goes on.
+        _ = log.note(.state(.paused))
+        _ = log.note(.note(Pilot.typingOverNote))
+        #expect(log.waiting == .paused)
+        _ = log.note(.state(.acting))
+        #expect(log.waiting == nil)
     }
 
     // MARK: What is missing

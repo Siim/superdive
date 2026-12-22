@@ -321,6 +321,13 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
         return Self.windowOwnerPID(at: point, inCFWindows: windows, excluding: AX.ownPID).flatMap { self.ownerBundleID(pid: $0) }
     }
 
+    public func ownersOnTop() async -> [String] {
+        let server = LiveWindowServer(hidden: hidden)
+        guard let front = server.frontmostPID() else { return [] }
+        return WindowsOnTop.pids(in: server.onScreenWindows(), front: front, own: AX.ownPID)
+            .compactMap { ownerBundleID(pid: $0) }
+    }
+
     public func isSecureInputActive() -> Bool {
         IsSecureEventInputEnabled()
     }

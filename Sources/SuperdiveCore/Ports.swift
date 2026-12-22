@@ -64,6 +64,9 @@ public protocol Accessibility: Sendable {
     /// Accessibility: what a synthetic click there lands on, whichever app is in front and whether or not an element
     /// was found there. Superdive's own windows don't count. Nil when unknown. About 1 ms, no message to any app.
     func windowOwner(at point: CGPoint) async -> String?
+    /// The bundle IDs of the apps with a window over the frontmost app's own (a panel that floats there), whoever has
+    /// the keyboard: a picture of the display shows them too. Menu-bar items and Superdive's own windows don't count.
+    func ownersOnTop() async -> [String]
     /// The title of the frontmost app's focused window, nil when unknown. With `focusedElement`, where keys and typing
     /// go: two drafts or two conversations often differ only in it.
     func focusedWindowTitle() async -> String?
@@ -131,6 +134,7 @@ public struct DictationTarget: Sendable, Equatable {
 extension Accessibility {
     public func labelled(_ target: String, near: CGPoint?) async -> [UIElement] { [] }
     public func windowOwner(at point: CGPoint) async -> String? { nil }
+    public func ownersOnTop() async -> [String] { [] }
     public func focusedWindowTitle() async -> String? { nil }
     public func focusedWindowFrame() async -> CGRect? { nil }
     public func pointerLocation() async -> CGPoint? { nil }
@@ -477,10 +481,14 @@ public protocol AppCatalog: Sendable {
     func appNames() async -> [String]
     /// Running app metadata (pid and bundle ID) for `name`, nil when not running or unknown.
     func runningApp(named name: String) async -> AppInfo?
+    /// The app that opening `name` would open, running or not (`pid` 0), with its bundle ID: what a name means is only
+    /// known from the app itself ("Messages" is com.apple.MobileSMS). Nil when there is none.
+    func app(toOpen name: String) async -> AppInfo?
 }
 
 extension AppCatalog {
     public func runningApp(named name: String) async -> AppInfo? { nil }
+    public func app(toOpen name: String) async -> AppInfo? { await runningApp(named: name) }
 }
 
 /// Recent computer audio, for the Brain.

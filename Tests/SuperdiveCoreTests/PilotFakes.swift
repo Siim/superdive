@@ -165,6 +165,10 @@ final class FakeAccessibility: Accessibility, @unchecked Sendable {
         return windowOwnerAnswer.get()(point)
     }
 
+    /// Answers `ownersOnTop()`: whose windows lie over the front app's.
+    let onTop = Locked<[String]>([])
+    func ownersOnTop() async -> [String] { onTop.get() }
+
     /// Runs on every read of the frontmost app.
     let onFrontmost = Locked<@Sendable () async -> Void>({})
     func frontmostApp() async -> AppInfo? {
@@ -327,7 +331,10 @@ final class FakeGuard: ActionGuard, @unchecked Sendable {
 
 struct FakeApps: AppCatalog {
     var names = ["Notes", "Numbers", "Safari", "Mail", "Calculator", "Google Chrome"]
+    /// The app each name opens, where a test cares.
+    var opens: [String: AppInfo] = [:]
     func appNames() async -> [String] { names }
+    func app(toOpen name: String) async -> AppInfo? { opens[name] }
 }
 
 /// Builds a Pilot over fakes with fast timeouts.

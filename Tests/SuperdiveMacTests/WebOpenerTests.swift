@@ -154,6 +154,19 @@ private final class FakeDesk: WebDesk {
         #expect(clock.now - began < .seconds(40), "the fake takes 60 s")
     }
 
+    /// Asked before a coding agent's page opens: the app that would get it, without opening anything.
+    @Test func itSaysWhoWouldOpenIt() async throws {
+        for spec in ["open https://example.com", "open https://example.com | in Safari", "open folder Downloads"] {
+            let desk = FakeDesk()
+            let command = try #require(WebCommand(spec: spec))
+            let app = try #require(WebOpener(desk: desk).opener(of: command), "\(spec)")
+            #expect(desk.opened.isEmpty)
+            let outcome = try await WebOpener(desk: desk, openTimeout: .seconds(60), frontTimeout: .seconds(60)).perform(command)
+            #expect(outcome == MacOutcome())
+            #expect(app.bundleID == (command.folder == nil ? "com.apple.Safari" : "com.apple.finder"))
+        }
+    }
+
     @Test func stoppingTheTaskEndsTheWait() async {
         let desk = FakeDesk()
         desk.state.withLock { $0.looksUntilFront = nil }
