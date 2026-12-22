@@ -243,6 +243,16 @@ import Testing
         #expect(!VoiceRouting.holdsCard(after: .cutOff, mode: .openMic) && !VoiceRouting.holdsCard(after: .cutOff, mode: .wakePhrase))
     }
 
+    @Test func theEndOfADictationSaysWhatWasKeptAndWhatIsMissing() {
+        let moved = VoiceRouting.dictationMovedNotice, cut = VoiceRouting.dictationCutNotice
+        let missed = VoiceRouting.dictationMissedNotice(VoiceProblem(.connection, detail: ""))
+        #expect(VoiceRouting.dictationEndNotice(kept: nil, missed: nil) == nil)
+        #expect(VoiceRouting.dictationEndNotice(kept: nil, missed: missed) == missed)
+        #expect(VoiceRouting.dictationEndNotice(kept: moved, missed: nil) == moved)
+        #expect(VoiceRouting.dictationEndNotice(kept: moved, missed: missed) == moved + " Some of what you said is missing.")
+        #expect(VoiceRouting.dictationEndNotice(kept: cut, missed: missed) == cut, "it says so itself")
+    }
+
     @Test func lostDictationIsHandedOverAndGoesOn() {
         func dictating() -> ListenState {
             var state = ListenState()

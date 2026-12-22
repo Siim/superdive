@@ -273,7 +273,7 @@ public actor Ears: Overhearing {
         var startedToken: Int?
         /// The socket now open has given a text: what came before that isn't lost with it.
         var hasAnswered = false
-        /// Scribe refused a commit on the socket now open, and closes it.
+        /// Scribe refused a commit on the socket now open, or found no words in what it was for, and may close it for that.
         var refused = false
         /// The last error the socket now open gave: why it goes.
         var trouble: ScribeErrorKind?
@@ -532,7 +532,7 @@ public actor Ears: Overhearing {
         // The commit may already be answered; otherwise wait for it, at most `flushTimeout`. So long again when the answer
         // was to an earlier one, still on its way as this was sent.
         if flush, awaitsText(id) {
-            while await answerComes(id: id), listening?.id == id, listening?.moreToCome == true {}
+            while await answerComes(id: id), listening?.moreToCome == true, awaitsText(id) {}
         }
         // What is still without an answer now never gets one.
         if flush, let left = listening, left.id == id, left.purpose.isAsked { loseWords(left, for: nil) }
@@ -888,8 +888,10 @@ public actor Ears: Overhearing {
             listening?.refused = true
             // Nothing is lost while the microphone is open: the next socket hears what comes after the last text.
             if !current.stopping { return }
+            listening?.speech.refused()
         case .error(.insufficientAudioActivity, _):
-            // Scribe heard no words in what was sent.
+            // Scribe heard no words in what was sent. Should it close the socket too, what was said since is still here.
+            listening?.refused = true
             noteAnswer("", current)
         case .error(let kind, _):
             listening?.trouble = kind
@@ -903,6 +905,8 @@ public actor Ears: Overhearing {
             // Nothing was said since the last commit, or nothing more comes of what was: there is nothing to wait for.
             resumeFlush(id: id)
         } else if kind.needsUser {
+            // Listening ends with it, and so does what is being said.
+            if current.purpose.isAsked { loseWords(current, for: kind) }
             endListening(id: id)
         } else if current.purpose.isAsked, current.pendingSpeech || !current.speech.isEmpty {
             // What is being said may have a hole now, whether or not Scribe closes the socket for it.
@@ -913,7 +917,7 @@ public actor Ears: Overhearing {
     /// Scribe answered with `text`. The user may have said more since the commit that is for.
     private func noteAnswer(_ text: String, _ current: Listening) {
         listening?.hasAnswered = true
-        listening?.speech.answered(with: text, silence: .seconds(current.config.vadSilenceThresholdSecs))
+        listening?.speech.answered(with: text, silence: .seconds(current.config.vadSilenceThresholdSecs), at: .now)
         let isLast = listening?.speech.isEmpty ?? true
         listening?.moreToCome = current.purpose.isAsked && !isLast
     }
@@ -947,7 +951,7 @@ public actor Ears: Overhearing {
     }
 
     /// Whether everything said up to now has its text although the socket went, or can still be heard whole on the next.
-    /// - Scribe refuses a commit only right after another: all that was said since is still here to be sent again.
+    /// - Scribe refuses a commit only when no words are in it: all that was said since is still here to be sent again.
     /// - What the user pressed a key to say goes on after a socket that went in the silence after a text.
     private static func losesNothing(_ current: Listening) -> Bool {
         guard !current.stopping else { return false }

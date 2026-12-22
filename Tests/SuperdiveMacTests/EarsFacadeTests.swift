@@ -694,6 +694,48 @@ extension Array where Element: Sendable {
         }
     }
 
+    /// The key is refused, or the quota is used up, in the middle of what is said: that ends listening, and takes it along.
+    @Test(arguments: [ListenPurpose.request, .dictation, .openMic]) func whatAFinalErrorTakesIsMissedToo(_ purpose: ListenPurpose) async throws {
+        let mic = FakeAudioSource()
+        let factory = SessionFactory()
+        let ears = makeEars(factory, mic: mic)
+        let collector = collect(try await ears.listen(purpose: purpose))
+        await mic.signal(.speechStarted(at: .now))
+        await mic.feed(loud)
+        let session = try #require(factory.sessions.first)
+        #expect(await eventually { await session.sent.count == 1 })
+        try await Task.sleep(for: .milliseconds(20))
+        await session.emit(.error(.quotaExceeded, ""))
+        #expect(await collector.value == [.started, .error(.quotaExceeded, "")] + (purpose.isAsked ? [.missed(.quotaExceeded)] : []))
+    }
+
+    /// The first of two answers comes, and with it the connection goes: nobody waits for the second.
+    @Test func aConnectionThatGoesBetweenTwoAnswersIsNotWaitedFor() async throws {
+        let mic = FakeAudioSource()
+        let factory = SessionFactory()
+        let ears = makeEars(factory, mic: mic)
+        await ears.setFlushTimeout(Starved.patience)
+        let collector = collect(try await ears.listen(purpose: .request))
+        let start = ContinuousClock.now - .seconds(4)
+        await mic.signal(.speechStarted(at: start))
+        await mic.signal(.speechStopped(at: start + .seconds(1)))
+        await mic.feed(loud)
+        let session = try #require(factory.sessions.first)
+        #expect(await eventually { await session.sent.count == 1 })
+        await session.emit(.partial("delete the old drafts"))
+        #expect(await eventually { await ears.hasPendingSpeech })
+        await mic.signal(.speechStarted(at: start + .seconds(3)))
+        try await Task.sleep(for: .milliseconds(20))
+        let stopping = Task { await ears.stopListening() }
+        #expect(await eventually { await session.commits == 1 })
+        let asked = ContinuousClock.now
+        await session.emit(.committed("Delete the old drafts."))
+        await session.end()
+        await stopping.value
+        #expect(ContinuousClock.now - asked < Starved.lag)
+        #expect(await collector.value.suffix(2) == [.committedPart("Delete the old drafts."), .missed(.connection)])
+    }
+
     /// A chair creaks while the user thinks with the key held. Scribe is asked before the socket idles out: it heard no
     /// words, so none are missing.
     @Test(arguments: [true, false]) func anIdleSocketIsAskedAboutSpeechThatShowedNothing(_ answers: Bool) async throws {

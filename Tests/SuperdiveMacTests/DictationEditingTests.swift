@@ -738,6 +738,34 @@ private struct NoSecrets: SecretStore {
         }
     }
 
+    /// One sentence is on the clipboard, and the last never came: the end says both, not only where the first went.
+    @Test func aMissingSentenceIsSaidAlsoWhenAnotherWasKept() async throws {
+        try await run { controller, _, box in
+            let recogniser = try await dictate(controller, box)
+            recogniser.hear(.echo("Can we meet on Thursday?"))
+            #expect(await waitUntil { controller.notice == VoiceRouting.dictationEchoNotice })
+            await box.mic.speak()
+            try await Task.sleep(for: .milliseconds(50))
+            recogniser.stall()
+            controller.stopDictation()
+            #expect(await waitUntil { !controller.isDictating && !controller.isFinishingDictation })
+            let notice = controller.notice ?? ""
+            #expect(notice.hasPrefix(VoiceRouting.dictationEchoNotice) && notice.contains("missing"), "\(notice)")
+        }
+    }
+
+    /// The quota runs out while words show: they are on the clipboard, once, and the HUD says both.
+    @Test func whatTheQuotaCutsOffIsKeptOnce() async throws {
+        try await run { controller, _, box in
+            let recogniser = try await dictate(controller, box)
+            recogniser.hear(.partial("see you on"))
+            #expect(await waitUntil { controller.partialTranscript == "see you on" })
+            recogniser.hear(.error(.quotaExceeded, ""))
+            #expect(await waitUntil { !controller.isDictating && !controller.isFinishingDictation })
+            #expect(box.app.now.copies == ["see you on"])
+        }
+    }
+
     /// A push-to-talk request that wasn't heard to its end is in the text field.
     @Test func aRequestCutOffIsInTheTextField() async throws {
         try await run { controller, settings, box in

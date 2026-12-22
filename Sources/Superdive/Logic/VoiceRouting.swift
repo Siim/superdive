@@ -474,6 +474,12 @@ extension VoiceRouting {
     static func dictationMissedNotice(_ problem: VoiceProblem?) -> String {
         [problem?.message, "Some of what you said is missing."].compactMap(\.self).joined(separator: " ")
     }
+    /// What the end of a dictation says of words that weren't typed. `kept`: why some are on the clipboard. `missed`: that
+    /// others never showed, which only `dictationCutNotice` says already.
+    static func dictationEndNotice(kept: String?, missed: String?) -> String? {
+        guard let kept else { return missed }
+        return missed == nil || kept == dictationCutNotice ? kept : kept + " " + dictationMissedNotice(nil)
+    }
     /// Added to why a dictation ended, when words of it went on the clipboard.
     static let alsoCopied = " What was heard is copied: press ⌘V to paste."
     /// Said when Dictate was pressed in the middle of a request.

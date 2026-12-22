@@ -445,6 +445,70 @@ private func soon(_ condition: () async -> Bool) async -> Bool {
         }
     }
 
+    /// Scribe is often sure before the gate is: its text is here while the gate still waits out the last word. All of it was
+    /// heard, whenever the key comes up then and whatever happens to the connection.
+    @Test func aTextThatIsHereBeforeTheGateSaysTheyStoppedIsAllOfIt() async throws {
+        store.app.voiceMode = .pushToTalk
+        await ears.setFlushTimeout(.milliseconds(150))
+        let cases: [(Bool, Loss?)] = [(false, nil), (true, nil), (true, .noAnswer), (true, .dropped), (true, .reconnected)]
+        for (index, (gateTells, loss)) in cases.enumerated() {
+            let socket = index == 0 ? try await openAndConnect() : try await openAndConnectAgain()
+            listener.holdTalk(true)
+            await speak(stops: false)
+            let stopped = ContinuousClock.now
+            await socket.say(.committed("Open Notes."))
+            #expect(await soon { listener.partialTranscript == "Open Notes." })
+            if gateTells {
+                await mic.signal(.speechStopped(at: stopped))
+                try await Task.sleep(for: .milliseconds(30))
+            }
+            // Within 0.3 s of its text, Scribe refuses the commit as the key comes up.
+            if let loss { await lose(socket, loss) } else { await socket.refuseCommits() }
+            let handled = await ears.chunksHandled
+            await mic.feed()
+            #expect(await soon { await ears.chunksHandled > handled })
+            listener.finish()
+            #expect(await soon { heard.sentences.count == index + 1 || heard.ends > 0 })
+            #expect(heard.sentences.last?.0 == "Open Notes." && heard.ends == 0, "gate \(gateTells), \(String(describing: loss))")
+            heard.ends = 0
+            while heard.sentences.count <= index { heard.sentences.append(("", false)) }
+        }
+    }
+
+    /// The same for Dictate: nothing is missing, and nothing is said to be.
+    @Test func dictationThatWasAllHeardIsNotSaidToBeMissing() async throws {
+        #expect(listener.startDictation() == nil)
+        #expect(await soon { await ears.isListening })
+        let socket = try #require(sockets.all.first)
+        #expect(await soon { await socket.connected })
+        await speak(stops: false)
+        await socket.say(.committed("Hello Anna."))
+        #expect(await soon { heard.dictated.count == 1 })
+        await socket.refuseCommits()
+        listener.finishDictation()
+        #expect(await soon { heard.ends == 1 })
+        #expect(heard.missed.isEmpty && heard.problems == [nil])
+    }
+
+    /// But a text can also come in the middle of what is said without a pause: the rest of it is still due.
+    @Test func theRestOfWhatATextCutInTwoIsMissing() async throws {
+        store.app.voiceMode = .pushToTalk
+        await ears.setFlushTimeout(.milliseconds(150))
+        for (index, gateTells) in [false, true].enumerated() {
+            let socket = index == 0 ? try await openAndConnect() : try await openAndConnectAgain()
+            listener.holdTalk(true)
+            await speak(stops: false)
+            await socket.say(.committed("Delete the old drafts."))
+            #expect(await soon { listener.partialTranscript == "Delete the old drafts." })
+            try await Task.sleep(for: .milliseconds(30))
+            await mic.feed(20)
+            if gateTells { await mic.signal(.speechStopped(at: .now)) }
+            listener.finish()
+            #expect(await soon { heard.ends == index + 1 })
+            #expect(heard.sentences.isEmpty && heard.unsent.last == "Delete the old drafts.")
+        }
+    }
+
     /// The words that showed as the connection went, however Talk was pressed and whether or not it is over.
     @Test func wordsShowingAsTheConnectionGoesComeBack() async throws {
         store.app.voiceMode = .pushToTalk
@@ -549,7 +613,9 @@ private func soon(_ condition: () async -> Bool) async -> Bool {
     // MARK: A commit Scribe refuses
 
     /// Superdive's early commit crosses Scribe's own: it is refused, and the socket closes. The user goes straight on.
-    @Test(arguments: [false, true]) func afterARefusedCommitTheNextSentenceIsHeard(_ dictates: Bool) async throws {
+    /// With a slower connection there is 0.3 s of silence to commit by then, and Scribe says that no words were in it.
+    @Test(arguments: [false, true], [ScribeErrorKind.commitThrottled, .insufficientAudioActivity])
+    func afterARefusedCommitTheNextSentenceIsHeard(_ dictates: Bool, _ refusal: ScribeErrorKind) async throws {
         for begins in ["after the socket closed", "before it did"] {
             let made = sockets.all.count
             #expect((dictates ? listener.startDictation() : listener.start()) == nil)
@@ -567,7 +633,7 @@ private func soon(_ condition: () async -> Bool) async -> Bool {
                 #expect(await soon { await first.sent.filter { $0 == 7 }.count == 5 })
                 try await Task.sleep(for: .milliseconds(30))
             }
-            await first.say(.error(.commitThrottled, "only 0.12s of uncommitted audio"))
+            await first.say(.error(refusal, "only 0.12s of uncommitted audio"))
             await first.drop()
             // What the microphone hears next, silence too, opens another at once.
             #expect(await soon { await !ears.isMicSocketOpen || sockets.all.count == made + 2 })
@@ -614,22 +680,25 @@ private func soon(_ condition: () async -> Bool) async -> Bool {
 
     /// The same for a held request on a slow connection: Scribe ended the turn at the pause, and its text comes only after
     /// the key is up. The first half alone must not run.
-    @Test func theTurnScribeEndedAtAPauseIsNotTheWholeRequest() async throws {
+    @Test(arguments: [("delete the old drafts", "Delete the old drafts."), ("delete the old draft", "Delete the old drafts."),
+                      ("kustuta vanad mustandit", "Kustuta vanad mustandid."), ("move it to half past five", "Move it to 5:30."),
+                      ("call her at 10 am", "Call her at 10 a.m.")])
+    func theTurnScribeEndedAtAPauseIsNotTheWholeRequest(_ shown: String, _ text: String) async throws {
         store.app.voiceMode = .pushToTalk
         let socket = try await openAndConnect(held: true)
         let start = ContinuousClock.now - .seconds(3)
         await mic.signal(.speechStarted(at: start))
         await mic.signal(.speechStopped(at: start + .seconds(1)))
-        await socket.say(.partial("delete the old drafts"))
+        await socket.say(.partial(shown))
         #expect(await soon { await ears.hasPendingSpeech })
         try await Task.sleep(for: .milliseconds(30))
         await speak(20, stops: false) // two seconds after the first part
         listener.finish()
         #expect(await soon { await socket.commits == 1 })
-        await socket.say(.committed("Delete the old drafts."))
+        await socket.say(.committed(text))
         await socket.say(.committed("But keep the one about the budget."))
         #expect(await soon { heard.sentences.count == 1 })
-        #expect(heard.sentences.first?.0 == "Delete the old drafts. But keep the one about the budget.")
+        #expect(heard.sentences.first?.0 == "\(text) But keep the one about the budget.")
         #expect(heard.ends == 0)
     }
 

@@ -3516,10 +3516,8 @@ final class LiveSessionController: SessionController {
                 self.voiceFailed(problem)
                 return
             }
-            if tally.isKept {
-                self.show(tally.notTakenNotice)
-            } else if let missed = tally.missed {
-                self.show(missed)
+            if let notice = VoiceRouting.dictationEndNotice(kept: tally.isKept ? tally.notTakenNotice : nil, missed: tally.missed) {
+                self.show(notice)
             } else if let notice = tally.notice {
                 self.show(notice, for: Self.confirmationDuration)
             } else if tally.blockedSecure && tally.inserted == 0 {
