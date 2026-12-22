@@ -575,8 +575,13 @@ extension PilotSettings {
 
 /// Model and service choices.
 public struct ServiceSettings: Sendable, Equatable, Codable {
-    /// Pinned because Box questions need Jev 1.14 and the alias can move.
+    /// The Jev that looks at the screen and reads requests. By its number, because an alias can move to one that answers
+    /// differently, and the limits in `PilotSettings` are set for this one. Not 1.16: of 52 controls whose places are known it
+    /// found 32 and 33 where 1.14 found 42 and 43, and it was sure of a wrong place twice as often (`JevSightLiveTests`).
     public var jevModel: String = "jev-1.14.0"
+    /// The Jev that judges whether a sentence was said to Superdive; `AddressPolicy` has the limits for it. 1.16 tells
+    /// commands and side talk further apart than 1.14 does (`OpenMicLiveTests`).
+    public var jevVoiceModel: String = "jev-1.16.0"
     public var brain: HarnessKind = .claudeCode
     /// Speed preset governing effective Brain model/effort, frame sizing, and settle timings.
     public var speedPreset: SpeedPreset = .default
@@ -609,6 +614,7 @@ extension ServiceSettings {
             if let found = try saved.decodeIfPresent(Value.self, forKey: key) { value = found }
         }
         try read(.jevModel, &jevModel)
+        try read(.jevVoiceModel, &jevVoiceModel)
         try read(.brain, &brain)
         let savedModel = try saved.decodeIfPresent(String.self, forKey: .brainModel)
         if let savedModel {

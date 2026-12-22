@@ -171,23 +171,24 @@ public struct AddressContext: Sendable, Equatable {
     }
 }
 
-/// When an utterance counts as said to Superdive: the Jev `addressed` Noul at 0.50, or 0.85 while a dedicated call or
-/// meeting app is in front or any call/chat/browser app actively holds the microphone (the user is far more likely to
-/// be talking to someone else). Reading or chatting in Slack/Discord/WhatsApp/Telegram without an active call keeps
-/// the standard bar so questions about messages aren't dropped. While a task is under way and no call is on, the
-/// bar is 0.45: corrections and "keep going" said then scored 0.49–0.52 live and were dropped as side talk, so the user
-/// had to say them again (2026-12-18), while side talk said mid-task scores 0.06–0.14 on the live fixtures
-/// (`OpenMicLiveTests`). Only while the task runs: just after one, side talk scored 0.45 there, so the standard bar
-/// stays. It stays too for a bare "resume" or "go ahead" to a paused task, which people say to each other as well; in
-/// the middle of side talk those need the bar of a call.
+/// When an utterance counts as said to Superdive: how sure Jev has to be of it. Set for `ServiceSettings.jevVoiceModel`
+/// (1.16) on 2026-12-23 with `OpenMicLiveTests`: chosen on its older sentences, checked on 219 fresh ones.
 ///
-/// The standard bar was 0.65 until 2026-12-22, when a live session had 37 of 65 sentences dropped, most of them commands
-/// at 0.40–0.64. Jev now also knows the last request, and is told that fragments and follow-ups count: commands and side
-/// talk come out further apart, with 0.50 between them (`OpenMicLiveTests`).
+/// - 0.75 as a rule. Of the fresh ones it ignores none of 57 commands and takes 7 of 61 pieces of side talk.
+/// - 0.75 also on a call, with a call app in front or any call, chat or browser app holding the microphone: side talk there
+///   comes out at 0.64 at most. Jev is told that a call is on. Chatting in Slack or WhatsApp without a call is no call.
+/// - 0.60 while a task is under way: corrections come out at 0.9 and up, side talk below 0.3. A missed one has to be said
+///   again while the task goes the wrong way.
+///
+/// A bare "resume" or "go ahead" to a paused task goes to `ServiceSettings.jevModel` (1.14) with limits of its own: people say
+/// it to each other as well, and 1.16 is as sure of a "go ahead" in the middle of side talk as in a quiet room.
 public enum AddressPolicy {
-    public static let threshold = 0.50
-    public static let callThreshold = 0.85
-    public static let taskUnderWayThreshold = 0.45
+    public static let threshold = 0.75
+    public static let callThreshold = 0.75
+    public static let taskUnderWayThreshold = 0.60
+    public static let resumeThreshold = 0.50
+    /// For a bare "resume" on a call or amid side talk.
+    public static let resumeAmidTalkThreshold = 0.85
     /// How long after clear side talk a bare "go ahead" may still belong to that conversation.
     public static let conversationWindow: Duration = .seconds(20)
 
@@ -226,8 +227,9 @@ public enum AddressPolicy {
     }
 
     public static func threshold(for context: AddressContext) -> Double {
-        if isCallApp(context.frontmostBundleID) || context.inCall { return callThreshold }
-        if context.resumesTask { return context.amidSideTalk ? callThreshold : threshold }
+        let inCall = isCallApp(context.frontmostBundleID) || context.inCall
+        if context.resumesTask { return inCall || context.amidSideTalk ? resumeAmidTalkThreshold : resumeThreshold }
+        if inCall { return callThreshold }
         return context.activeTask != nil ? taskUnderWayThreshold : threshold
     }
 

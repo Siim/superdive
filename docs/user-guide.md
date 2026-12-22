@@ -90,7 +90,7 @@ A sentence that starts with "Superdive" always counts. For any other, Jev reads 
 
 - **Not sure?** The HUD shows `Ignored as side talk. Say "Superdive" to run it.` Say just "Superdive" within 12 seconds and that sentence runs. The same works when Jev didn't answer and the HUD says `Didn't catch whether that was for me.` Talk that clearly wasn't for Superdive is ignored without a notice.
 - **During a task** the check is a little more lenient, as what you say then is mostly about the task.
-- **On a call** it is stricter. A call means that Zoom, Teams, FaceTime, Webex, Skype, RingCentral or Phone is in front, or that one of them, Slack, Discord, WhatsApp, Telegram or a web browser is using the microphone.
+- **On a call** Jev is told that you are on one, so you may well be talking to someone else. The check is then no more lenient during a task. A call means that Zoom, Teams, FaceTime, Webex, Skype, RingCentral or Phone is in front, or that one of them, Slack, Discord, WhatsApp, Telegram or a web browser is using the microphone.
 - **While a task is paused**, "resume", "continue" or "go ahead" on its own is checked first, so a colleague's words don't restart it. "Superdive, continue" works at once, unless a review card waits.
 - **While your Mac plays something through its speakers**, Superdive may not tell that sound from your voice. Start with "Superdive" then. During a task, "stop" and "wait" still work without the name. Other sentences are dropped, and the HUD says that the speakers are playing. This doesn't apply while **Listen to computer audio** is on.
 

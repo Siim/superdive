@@ -97,6 +97,7 @@ struct LocalVisionSettingsSection: View {
 
     @Binding var localVision: LocalVisionSettings
     @Binding var jevModel: String
+    @Binding var jevVoiceModel: String
     @Binding var framesPerSecond: Int
     let visionState: LocalVisionUIState
     let keys: KeyCenter?
@@ -114,6 +115,7 @@ struct LocalVisionSettingsSection: View {
     init(
         localVision: Binding<LocalVisionSettings>,
         jevModel: Binding<String>,
+        jevVoiceModel: Binding<String>,
         framesPerSecond: Binding<Int>,
         visionState: LocalVisionUIState,
         keys: KeyCenter? = nil,
@@ -127,6 +129,7 @@ struct LocalVisionSettingsSection: View {
     ) {
         _localVision = localVision
         _jevModel = jevModel
+        _jevVoiceModel = jevVoiceModel
         _framesPerSecond = framesPerSecond
         self.visionState = visionState
         self.keys = keys
@@ -666,9 +669,11 @@ struct LocalVisionSettingsSection: View {
 
     // MARK: - Jev Backend
 
-    private var jevContent: some View {
-        SuggestedField(title: "Model", text: $jevModel, suggestions: ["jev-1.14.0"])
-            .help("Pinned, so an alias update can't change behaviour silently")
+    @ViewBuilder private var jevContent: some View {
+        SuggestedField(title: "Model", text: $jevModel, suggestions: ["jev-1.14.0", "jev-1.16.0"])
+            .help("Finds controls, checks steps and reads requests. In our tests 1.14 finds more controls than 1.16.")
+        SuggestedField(title: "Model for the open mic", text: $jevVoiceModel, suggestions: ["jev-1.16.0", "jev-1.14.0"])
+            .help("Judges whether a sentence was meant for Superdive. In our tests 1.16 is better at that than 1.14.")
     }
 
     // MARK: - Shared Helpers

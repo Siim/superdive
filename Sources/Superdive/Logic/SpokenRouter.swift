@@ -395,11 +395,11 @@ final class SpokenRouter {
     }
 
     /// Minimum cached probability required to reuse an earlier prefix addressee check for a longer extending sentence.
-    static let strongPrefixReuseFloor = 0.75
+    static let strongPrefixReuseFloor = 0.90
 
     /// The open mic: runs `text` only when it was said to Superdive. One asked ahead on the steady partial is reused
     /// when the words match OR (outside a call) when the committed sentence extends the checked prefix without
-    /// contradiction and scored strongly (`>= max(threshold, 0.75)`), avoiding a duplicate Jev HTTP round-trip.
+    /// contradiction and scored strongly (`>= max(threshold, 0.90)`), avoiding a duplicate Jev HTTP round-trip.
     /// A sentence Jev couldn't answer for is dropped with a notice. A check cancelled meanwhile (Stop, mute, the screen
     /// locking, typing) runs nothing.
     private func check(_ text: String, origin: RequestOrigin,

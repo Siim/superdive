@@ -3064,8 +3064,9 @@ final class LiveSessionController: SessionController {
     }
 
     /// Minimum Jev addressee probability required for a single non-control word to interrupt an actively running task
-    /// (live logs showed trailing 1-word noise scoring `p=520/450` and cancelling Brain Turn 1).
-    nonisolated static let activeTaskSingleWordThreshold = 0.85
+    /// (live logs showed trailing 1-word noise scoring `p=520/450` and cancelling Brain Turn 1). With 1.16, "exactly" and
+    /// "what" come out at up to 0.89, and "bigger", "undo" and "suuremaks" at 0.97 and up.
+    nonisolated static let activeTaskSingleWordThreshold = 0.90
 
     /// Backchannels and filler words that must never cancel an in-flight Brain turn by themselves.
     nonisolated private static let activeTaskNoiseWords: Set<String> = [
@@ -3139,8 +3140,9 @@ final class LiveSessionController: SessionController {
         if let engine, engine.config.jevKey != nil {
             reflexes = engine.services.jevReflexes
         } else if let key = keys.key(.jev) {
-            reflexes = JevReflexes(client: JevClient(apiKey: key, model: settings.service.jevModel,
-                                                     transport: jevTransport))
+            let service = settings.service
+            reflexes = JevReflexes(client: JevClient(apiKey: key, model: service.jevModel, transport: jevTransport),
+                                   listener: JevClient(apiKey: key, model: service.jevVoiceModel, transport: jevTransport))
         } else {
             return nil
         }

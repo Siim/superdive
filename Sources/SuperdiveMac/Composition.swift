@@ -60,7 +60,7 @@ public final class Services: Sendable {
         hands = CGEventHands(accessibility: .shared, apps: InstalledApps.shared, actionSpeed: actionSpeed, brake: brake,
                              onSyntheticPointer: onSyntheticPointer)
         jev = JevClient(apiKey: jevKey, model: service.jevModel, transport: jevTransport)
-        let jevRef = JevReflexes(client: jev)
+        let jevRef = JevReflexes(client: jev, listener: JevClient(apiKey: jevKey, model: service.jevVoiceModel, transport: jevTransport))
         self.jevReflexes = jevRef
         ocr = AppleVisionOCR()
         let localVision = service.localVision

@@ -554,18 +554,18 @@ enum Noise: String, CaseIterable, Sendable {
         #expect(WakePhrase.request(in: "Superdive.") == nil, "nothing after the name")
     }
 
-    @Test func callAppsRaiseTheBar() {
+    @Test func callAppsHaveTheirOwnBar() {
         let zoom = AddressContext(utterance: "can you share the deck", frontmostApp: "zoom.us", frontmostBundleID: "us.zoom.xos")
         let notes = AddressContext(utterance: "open Safari", frontmostApp: "Notes", frontmostBundleID: "com.apple.Notes")
         let slack = AddressContext(utterance: "what did he say", frontmostApp: "Slack", frontmostBundleID: "com.tinyspeck.slackmacgap")
         let telegram = AddressContext(utterance: "summarize this chat", frontmostApp: "Telegram", frontmostBundleID: "ru.keepcoder.Telegram")
-        #expect(AddressPolicy.threshold(for: zoom) == 0.85)
-        #expect(AddressPolicy.threshold(for: notes) == 0.50)
-        #expect(AddressPolicy.threshold(for: slack) == 0.50, "reading chat without an active call keeps the standard bar")
-        #expect(AddressPolicy.threshold(for: telegram) == 0.50)
-        #expect(AddressPolicy.isAddressed(0.7, context: notes))
-        #expect(AddressPolicy.isAddressed(0.7, context: slack))
-        #expect(!AddressPolicy.isAddressed(0.7, context: zoom))
+        #expect(AddressPolicy.threshold(for: zoom) == AddressPolicy.callThreshold)
+        #expect(AddressPolicy.threshold(for: notes) == AddressPolicy.threshold)
+        #expect(AddressPolicy.threshold(for: slack) == AddressPolicy.threshold, "reading chat without an active call keeps the standard bar")
+        #expect(AddressPolicy.threshold(for: telegram) == AddressPolicy.threshold)
+        // Where 1.16 puts commands and side talk (`OpenMicLiveTests`).
+        #expect(AddressPolicy.isAddressed(0.78, context: notes) && !AddressPolicy.isAddressed(0.7, context: notes))
+        #expect(AddressPolicy.isAddressed(0.78, context: zoom) && !AddressPolicy.isAddressed(0.64, context: zoom))
         #expect(AddressPolicy.isCallApp("com.microsoft.teams2"))
         #expect(!AddressPolicy.isCallApp("com.tinyspeck.slackmacgap"))
         #expect(AddressPolicy.isChatCallApp("com.tinyspeck.slackmacgap"))
@@ -575,13 +575,12 @@ enum Noise: String, CaseIterable, Sendable {
         #expect(!AddressPolicy.isCallApp(nil))
     }
 
-    @Test func aCallBehindTheFrontAppRaisesTheBarToo() {
+    @Test func aCallBehindTheFrontAppCountsToo() {
         // Zoom holds the mic while Keynote is in front for screen sharing.
         let sharing = AddressContext(utterance: "ok, open the budget spreadsheet and scroll to Q3", frontmostApp: "Keynote",
                                      frontmostBundleID: "com.apple.iWork.Keynote",
                                      inCall: AddressPolicy.inCall(micHolders: ["us.zoom.xos"]))
-        #expect(AddressPolicy.threshold(for: sharing) == 0.85)
-        #expect(!AddressPolicy.isAddressed(0.7, context: sharing))
+        #expect(AddressPolicy.threshold(for: sharing) == AddressPolicy.callThreshold)
         #expect(AddressPolicy.inCall(micHolders: ["com.google.Chrome.helper"]), "Meet in Chrome")
         #expect(AddressPolicy.inCall(micHolders: ["com.apple.WebKit.GPU"]), "Teams in Safari")
         #expect(AddressPolicy.inCall(micHolders: ["us.zoom.CptHost"]), "any of Zoom's processes")
@@ -593,27 +592,26 @@ enum Noise: String, CaseIterable, Sendable {
         #expect(!AddressPolicy.inCall(micHolders: []))
         #expect(!AddressPolicy.inCall(micHolders: ["com.apple.VoiceMemos"]), "a recorder isn't a call")
         let alone = AddressContext(utterance: "open Safari", frontmostApp: "Keynote", frontmostBundleID: "com.apple.iWork.Keynote")
-        #expect(AddressPolicy.threshold(for: alone) == 0.50)
+        #expect(AddressPolicy.threshold(for: alone) == AddressPolicy.threshold)
     }
 
     @Test func followUpsWhileATaskRunsClearALowerBar() {
-        // Live 2026-12-18: follow-ups said during a task scored 0.52 and 0.49 and were dropped as side talk.
+        // A correction that is ignored has to be said again while the task goes the wrong way.
         let midTask = AddressContext(utterance: "click the second one", frontmostApp: "Safari",
                                      frontmostBundleID: "com.apple.Safari", activeTask: "find flights to Rome",
                                      secondsSinceLastCommand: 7)
-        // Just after a task, side talk scored 0.45 live ("Did you feed the cat this morning?"): the standard bar stays.
+        // Just after a task the standard bar is back.
         let justAfter = AddressContext(utterance: "did you feed the cat this morning", frontmostApp: "Notes",
                                        frontmostBundleID: "com.apple.Notes", secondsSinceLastCommand: 12)
         let fresh = AddressContext(utterance: "open Safari", frontmostApp: "Notes", frontmostBundleID: "com.apple.Notes")
         #expect(AddressPolicy.threshold(for: midTask) == AddressPolicy.taskUnderWayThreshold)
         #expect(AddressPolicy.threshold(for: justAfter) == AddressPolicy.threshold)
         #expect(AddressPolicy.threshold(for: fresh) == AddressPolicy.threshold)
-        #expect(AddressPolicy.isAddressed(0.49, context: midTask))
-        #expect(AddressPolicy.isAddressed(0.52, context: midTask))
-        #expect(!AddressPolicy.isAddressed(0.45, context: justAfter))
+        #expect(AddressPolicy.isAddressed(0.65, context: midTask))
+        #expect(!AddressPolicy.isAddressed(0.65, context: justAfter))
         #expect(!AddressPolicy.isAddressed(0.30, context: midTask), "clear side talk mid-task still drops")
 
-        // A call keeps the strict bar even mid-task.
+        // A call keeps its bar even mid-task.
         let midCall = AddressContext(utterance: "click the second one", frontmostApp: "Safari",
                                      frontmostBundleID: "com.apple.Safari", activeTask: "find flights to Rome",
                                      inCall: true)
@@ -652,6 +650,18 @@ enum Noise: String, CaseIterable, Sendable {
         #expect(call["in_call"] == .bool(true), "Jev is told a call is on")
     }
 
+    /// Only this question goes to the open mic's Jev.
+    @Test func theOpenMicMayAskAnotherJevThanTheScreen() async throws {
+        let transport = FakeTransport(body: #"{"answers":{"addressed":{"type":"noul","noul":0.91}},"usage":{}}"#)
+        let listener = JevClient(apiKey: "k", model: "jev-ears", transport: transport)
+        let reflexes = JevReflexes(client: makeClient(transport), listener: listener)
+        _ = try await reflexes.addressed(AddressContext(utterance: "open Notes"))
+        _ = try? await reflexes.route("open Notes", apps: ["Notes"])
+        let models = try transport.requests.map { try #require(requestJSON($0)).prefix(24) }
+        #expect(models.first == #"{"model":"jev-ears","sta"#)
+        #expect(models.count == 2 && models.last?.hasPrefix(#"{"model":"jev-1.14.0""#) == true)
+    }
+
     /// A bare "resume" to a paused task: Jev hears that the task waits for it. Every other question stays word for word as
     /// it was measured.
     @Test func jevHearsThatThePausedTaskWaitsToBeToldToGoOn() throws {
@@ -668,19 +678,27 @@ enum Noise: String, CaseIterable, Sendable {
         #expect(!JevReflexes.resumeInstructions.contains("\n"))
     }
 
-    @Test func aBareResumeNeedsTheStandardBarAndMoreAmidSideTalk() {
+    @Test func aBareResumeHasBarsOfItsOwnAndNeedsMoreAmidSideTalk() async throws {
         var context = AddressContext(utterance: "go ahead", frontmostApp: "Notes", activeTask: "write a poem")
         #expect(AddressPolicy.threshold(for: context) == AddressPolicy.taskUnderWayThreshold)
         context.resumesTask = true
-        #expect(AddressPolicy.threshold(for: context) == AddressPolicy.threshold)
+        #expect(AddressPolicy.threshold(for: context) == AddressPolicy.resumeThreshold)
         context.amidSideTalk = true
-        #expect(AddressPolicy.threshold(for: context) == AddressPolicy.callThreshold)
+        #expect(AddressPolicy.threshold(for: context) == AddressPolicy.resumeAmidTalkThreshold)
+        #expect(!AddressPolicy.isAddressed(0.84, context: context), "a colleague's \"go ahead\"")
         context.resumesTask = false
         #expect(AddressPolicy.threshold(for: context) == AddressPolicy.taskUnderWayThreshold, "corrections as before")
         context.resumesTask = true
         context.amidSideTalk = false
         context.inCall = true
-        #expect(AddressPolicy.threshold(for: context) == AddressPolicy.callThreshold)
+        #expect(AddressPolicy.threshold(for: context) == AddressPolicy.resumeAmidTalkThreshold)
+
+        // Those bars are for the Jev that looks at the screen: the open mic's own is as sure of a "go ahead" to anybody.
+        let transport = FakeTransport(body: #"{"answers":{"addressed":{"type":"noul","noul":0.9}},"usage":{}}"#)
+        let listener = JevClient(apiKey: "k", model: "jev-ears", transport: transport)
+        _ = try await JevReflexes(client: makeClient(transport), listener: listener).addressed(context)
+        let request = try #require(transport.requests.first)
+        #expect(requestJSON(request)?.hasPrefix(#"{"model":"jev-1.14.0""#) == true)
     }
 
     @Test func theNameIsFoundAnywhereInASentence() {

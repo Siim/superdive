@@ -441,6 +441,7 @@ struct SettingsView: View {
         LocalVisionSettingsSection(
             localVision: $settings.service.localVision,
             jevModel: $settings.service.jevModel,
+            jevVoiceModel: $settings.service.jevVoiceModel,
             framesPerSecond: $settings.service.framesPerSecond,
             visionState: localVisionState,
             keys: keys,

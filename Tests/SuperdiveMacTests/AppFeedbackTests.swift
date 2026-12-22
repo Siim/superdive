@@ -168,10 +168,11 @@ import struct SuperdiveCore.Usage
         service.brainModel = "sk-SECRET-1"
         service.brainEffort = "SECRET-2"
         service.jevModel = "SECRET-3"
+        service.jevVoiceModel = "SECRET-4"
         let text = FeedbackReport.settingsLines(pilot: PilotSettings(), service: service, app: AppPreferences())
             .joined(separator: "\n")
         #expect(!text.contains("SECRET"))
-        #expect(text.contains("brain: claude-code, model custom, effort custom\njev: custom, 60 fps"))
+        #expect(text.contains("brain: claude-code, model custom, effort custom\njev: custom, open mic custom, 60 fps"))
         #expect(text.contains("speed preset: custom"))
         #expect(text.contains("action speed: balanced"))
 
@@ -185,7 +186,7 @@ import struct SuperdiveCore.Usage
 
         let suggested = FeedbackReport.settingsLines(pilot: PilotSettings(), service: ServiceSettings(), app: AppPreferences())
         #expect(suggested.contains("brain: claude-code, model claude-sonnet-5-5, effort low"))
-        #expect(suggested.contains("jev: jev-1.14.0, 60 fps"))
+        #expect(suggested.contains("jev: jev-1.14.0, open mic jev-1.16.0, 60 fps"))
         #expect(suggested.contains("speed preset: default"))
         #expect(suggested.contains("action speed: balanced"))
     }

@@ -864,7 +864,7 @@ private func until(_ condition: () async -> Bool) async {
         #expect(host.runs.last == .newTask("open Notes"))
         #expect(await jev.asked.count == askedBefore)
 
-        // Borderline addressee rejection (>= 0.25, < 0.50) surfaces a helpful notice instead of silently vanishing.
+        // Borderline addressee rejection (>= 0.25, below the bar) surfaces a helpful notice instead of silently vanishing.
         let borderlineJev = FakeJev(["scroll down a bit": 0.42, "passing background chat": 0.14])
         let otherHost = FakeHost(jev: borderlineJev)
         let otherRouter = SpokenRouter(now: { [clock] in clock.now })
@@ -1225,10 +1225,10 @@ private func until(_ condition: () async -> Bool) async {
     }
 
     @Test func checkReusesStrongPrefixAddressAheadOutsideCallsAndReasksOnWeakCallOrContradiction() async {
-        // 1. Strong prefix check (>= 0.75) outside a call is reused on growing sentence with zero extra Jev call.
+        // 1. Strong prefix check (>= 0.90) outside a call is reused on growing sentence with zero extra Jev call.
         let localJev = FakeJev([
             "open Numbers": 0.92,
-            "open Safari": 0.70,
+            "open Safari": 0.80,
             "open Safari and search Swift": 0.91,
             "open Numbers and make a table": 0.93,
             "open Numbers, actually open Notes": 0.89,
@@ -1245,7 +1245,7 @@ private func until(_ condition: () async -> Bool) async {
         #expect(localHost.runs == [.newTask("open Numbers and make a table")])
         #expect(await localJev.asked == ["open Numbers"], "reused strong prefix check without a second Jev round-trip")
 
-        // 2. Weak prefix score (< 0.75) is NOT blindly reused: re-asks Jev on the full committed sentence.
+        // 2. Weak prefix score (< 0.90) is NOT blindly reused: re-asks Jev on the full committed sentence.
         localHost.taskDone()
         localHost.wordsShowing = "open Safari"
         localRouter.steady("open Safari", mode: .openMic)

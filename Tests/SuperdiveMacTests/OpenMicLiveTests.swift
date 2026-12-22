@@ -9,6 +9,15 @@ import SuperdiveCore
 /// `SUPERDIVE_LIVE=1`; keys come from the environment or the dev.env file and are never printed.
 @Suite(.enabled(if: ProcessInfo.processInfo.environment["SUPERDIVE_LIVE"] == "1"), .serialized)
 struct OpenMicLiveTests {
+    /// The two a new Superdive asks, or `SUPERDIVE_JEV_MODEL` for both, to compare another.
+    private func reflexes(key: String) async -> JevReflexes {
+        let service = ServiceSettings(), other = ProcessInfo.processInfo.environment["SUPERDIVE_JEV_MODEL"]
+        func client(_ model: String) -> JevClient { JevClient(apiKey: key, model: other ?? model, transport: URLSessionTransport()) }
+        let reflexes = JevReflexes(client: client(service.jevModel), listener: client(service.jevVoiceModel))
+        await reflexes.client.prewarm()
+        return reflexes
+    }
+
     private var keys: KeyStore { KeyStore(secrets: NoKeychain()) }
 
     static func ms(_ duration: Duration) -> Double {
@@ -82,9 +91,7 @@ struct OpenMicLiveTests {
 
     @Test func addressedSpeechOnTheFixtureSet() async throws {
         let key = try keys.require(.jev)
-        let client = JevClient(apiKey: key, model: "jev-1.14.0", transport: URLSessionTransport())
-        await client.prewarm()
-        let reflexes = JevReflexes(client: client)
+        let reflexes = await reflexes(key: key)
         var right = 0
         var latencies: [Double] = []
         for fixture in Self.fixtures {
@@ -277,9 +284,7 @@ struct OpenMicLiveTests {
     ]
 
     @Test func followUpsAndFragmentsAreTakenAndSideTalkIsNot() async throws {
-        let client = JevClient(apiKey: try keys.require(.jev), model: "jev-1.14.0", transport: URLSessionTransport())
-        await client.prewarm()
-        let reflexes = JevReflexes(client: client)
+        let reflexes = await reflexes(key: try keys.require(.jev))
         func taken(_ all: [Said]) async throws -> [(said: Said, probability: Double, taken: Bool)] {
             var answers: [(Said, Double, Bool)] = []
             for start in stride(from: 0, to: all.count, by: 8) {
@@ -298,20 +303,51 @@ struct OpenMicLiveTests {
             }
             return answers
         }
-        let ignored = try await taken(Self.commands).filter { !$0.taken }
-        let acted = try await taken(Self.sideTalk).filter(\.taken)
+        let commands = try await taken(Self.commands), sideTalk = try await taken(Self.sideTalk)
+        // For choosing the bar again when Jev changes.
+        if ProcessInfo.processInfo.environment["SUPERDIVE_JEV_ALL"] == "1" {
+            for (kind, all) in [("command", commands), ("side", sideTalk)] { for one in all { print(String(format: "ALL %@ %.3f %@", kind, one.probability, one.said.words)) } }
+        }
+        let ignored = commands.filter { !$0.taken }, acted = sideTalk.filter(\.taken)
         for miss in ignored + acted { print(String(format: "── BAD p=%.2f \"%@\"", miss.probability, miss.said.words)) }
         print("── commands ignored: \(ignored.count)/\(Self.commands.count), side talk taken: \(acted.count)/\(Self.sideTalk.count)")
         #expect(ignored.count <= Self.commands.count / 12)
         #expect(acted.count <= Self.sideTalk.count / 20)
     }
 
+    /// Sentences that agents wrote and labelled without knowing the limits: at home, at work and on calls. Not for choosing
+    /// limits on: then they no longer tell whether those hold.
+    @Test func freshSentencesAreJudgedAsTheyWereMeant() async throws {
+        let reflexes = await reflexes(key: try keys.require(.jev))
+        // A sentence with the name in front isn't asked about.
+        let asked = OpenMicSentence.fresh.filter { WakePhrase.request(in: $0.words) == nil }
+        var answers: [(OpenMicSentence, Double, Bool)] = []
+        for start in stride(from: 0, to: asked.count, by: 8) {
+            answers += try await withThrowingTaskGroup(of: (Int, Double, Bool).self) { group in
+                for index in start..<min(start + 8, asked.count) {
+                    let said = asked[index]
+                    let context = AddressContext(utterance: said.words, frontmostApp: said.app, activeTask: said.task, lastRequest: said.last,
+                                                 secondsSinceLastCommand: said.since, inCall: said.inCall)
+                    group.addTask {
+                        let probability = try await reflexes.addressed(context).probability
+                        return (index, probability, AddressPolicy.isAddressed(probability, context: context))
+                    }
+                }
+                return try await group.reduce(into: []) { $0.append((asked[$1.0], $1.1, $1.2)) }
+            }
+        }
+        let meant = answers.filter(\.0.isMeant), others = answers.filter { !$0.0.isMeant }
+        let ignored = meant.filter { !$0.2 }, taken = others.filter(\.2)
+        for miss in ignored + taken { print(String(format: "── BAD p=%.2f \"%@\"%@", miss.1, miss.0.words, miss.0.inCall ? " (call)" : miss.0.task == nil ? "" : " (task)")) }
+        print("── fresh: commands ignored \(ignored.count)/\(meant.count), side talk taken \(taken.count)/\(others.count)")
+        #expect(ignored.count * 20 <= meant.count)
+        #expect(taken.count * 8 <= others.count)
+    }
+
     /// "Resume" to a paused task, with nothing else said, is the user far more often than not; right after side talk, or
     /// on a call, it may be meant for the others, and only a certain Jev lets it through.
     @Test func aBareResumeIsTakenAndOneAmidSideTalkOnlyWhenCertain() async throws {
-        let client = JevClient(apiKey: try keys.require(.jev), model: "jev-1.14.0", transport: URLSessionTransport())
-        await client.prewarm()
-        let reflexes = JevReflexes(client: client)
+        let reflexes = await reflexes(key: try keys.require(.jev))
         var ignored: [String] = []
         for words in ["Resume", "Continue", "Go ahead", "Keep going", "Carry on", "Jätka", "Jätka palun"] {
             for (amidSideTalk, inCall) in [(false, false), (true, false), (false, true)] {

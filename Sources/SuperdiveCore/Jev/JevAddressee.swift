@@ -5,7 +5,8 @@ extension JevReflexes {
     /// a video or podcast. One text-only Noul (no screenshot): about 160 ms, 350 tokens in.
     public func addressed(_ context: AddressContext) async throws -> (probability: Double, latency: Duration) {
         let (state, questions) = Self.addressedRequest(context)
-        let reply = try await client.ask(state: state, questions: questions)
+        // A bare "resume" stays with the Jev its limits are set for (`AddressPolicy`).
+        let reply = try await (context.resumesTask ? client : listener).ask(state: state, questions: questions)
         guard let probability = reply["addressed"]?.noul else {
             throw SuperdiveError.invalidOutput("Jev did not answer addressed")
         }

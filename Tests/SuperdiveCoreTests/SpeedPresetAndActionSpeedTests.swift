@@ -265,6 +265,16 @@ import Testing
         #expect(defaultDetails.values.contains(.glance))
     }
 
+    /// Settings saved before the open mic had a Jev of its own get the one its limits are set for.
+    @Test func theOpenMicsJevReachesSavedSettings() throws {
+        func read(_ json: String) throws -> ServiceSettings { try JSONDecoder().decode(ServiceSettings.self, from: Data(json.utf8)) }
+        let saved = try read(#"{"jevModel":"jev-1.14.0"}"#)
+        #expect(saved.jevModel == "jev-1.14.0" && saved.jevVoiceModel == ServiceSettings().jevVoiceModel)
+        var chosen = ServiceSettings()
+        chosen.jevVoiceModel = "jev-1.14.0"
+        #expect(try JSONDecoder().decode(ServiceSettings.self, from: JSONEncoder().encode(chosen)) == chosen)
+    }
+
     @Test func serviceSettingsBackwardCompatibleDecoding() throws {
         // Empty JSON -> defaults with `.default` preset.
         let empty = try JSONDecoder().decode(ServiceSettings.self, from: Data("{}".utf8))

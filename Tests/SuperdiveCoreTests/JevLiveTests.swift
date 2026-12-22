@@ -5,6 +5,8 @@ import Testing
 @testable import SuperdiveCore
 
 private let isLive = ProcessInfo.processInfo.environment["SUPERDIVE_LIVE"] == "1"
+/// The Jev a new Superdive asks, or `SUPERDIVE_JEV_MODEL` to compare another.
+private let jevModel = ProcessInfo.processInfo.environment["SUPERDIVE_JEV_MODEL"] ?? ServiceSettings().jevModel
 
 /// Real Jev calls. Run with `SUPERDIVE_LIVE=1` and `JEV_API_KEY` (or `TYPESAFE_API_KEY`) set.
 @Suite(.enabled(if: isLive, "set SUPERDIVE_LIVE=1 to call the real Jev API"), .serialized)
@@ -27,13 +29,16 @@ struct JevLiveTests {
         let key = try key()
         let transport = URLSessionTransport()
         print("[live] models:", try await JevClient(apiKey: key, model: "jev-latest", transport: transport).models())
-        // The one a new Superdive asks, and the newest.
-        for model in [ServiceSettings().jevModel, "jev-latest"] {
+        // `jev-latest` can stay behind a release for weeks: 1.16 was out as `jev-preview` alone.
+        for model in [jevModel, ServiceSettings().jevVoiceModel, "jev-latest", "jev-preview"] {
             let client = JevClient(apiKey: key, model: model, transport: transport)
             let reply = try await client.ask(state: ["request": "open safari"],
                                              questions: [JevNamedQuestion("single", .noul(instructions: "Does `request` ask for one action?"))])
             print("[live] model \(model) resolved to \(reply.model ?? "?"), \(ms(reply.latency))")
             #expect(reply.answers["single"] != nil, "\(model) didn't answer")
+            if model == "jev-preview" {
+                #expect(reply.model == "jev-1.16.0", "another Jev is out: run OpenMicLiveTests, JevSightLiveTests and JevRequestsLiveTests with SUPERDIVE_JEV_MODEL set to it, and move what it is better at")
+            }
         }
     }
 
@@ -59,7 +64,7 @@ struct JevLiveTests {
 
         let frame = Frame(sequence: 1, capturedAt: .now, image: data, format: .jpeg,
                           pixelSize: CGSize(width: width, height: height), displayFrame: CGRect(x: 0, y: 0, width: width, height: height))
-        let client = JevClient(apiKey: key, model: ServiceSettings().jevModel, transport: URLSessionTransport())
+        let client = JevClient(apiKey: key, model: jevModel, transport: URLSessionTransport())
         await client.prewarm()
         let reflexes = JevReflexes(client: client)
         let ask = ReflexAsk(target: "the Apple logo menu at the top-left corner of the screen", screen: true)
@@ -74,7 +79,7 @@ struct JevLiveTests {
     }
 
     @Test func routes() async throws {
-        let client = JevClient(apiKey: try key(), model: ServiceSettings().jevModel, transport: URLSessionTransport())
+        let client = JevClient(apiKey: try key(), model: jevModel, transport: URLSessionTransport())
         await client.prewarm()
         let reflexes = JevReflexes(client: client)
         let apps = ["Safari", "Mail", "Messages", "Notes", "Finder", "Google Chrome", "Slack", "Calendar", "Music", "Terminal"]
