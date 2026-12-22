@@ -156,6 +156,23 @@ extension WindowCommand {
         return arranging(read.compactMap { $0 })
     }
 
+    /// Whether `request`, said while a task works, may be about what the task makes rather than about windows: "center it" the
+    /// title it just wrote, "swap them" its two pictures, "Mail on the left" the answer to which Mail. `taskInFront`: "it"
+    /// is what the task has in front of the user, whose window can't move now anyway.
+    func mayCorrect(_ request: String, taskInFront: Bool) -> Bool {
+        let words = Grammar.normalize(request).split { $0 == " " || $0 == "," }
+        if words.contains(where: Phrases.windowNouns.contains) || words.contains(where: ["aknad", "aknaid"].contains) { return false }
+        switch self {
+        case .swap(let names): return names.isEmpty
+        case .restore: return true
+        case .arrange(let placements):
+            if placements.contains(where: { $0.window == .front }) { return taskInFront }
+            // One app without a verb ("Mail on the left"), or centred, as a title of that name may be.
+            guard placements.count == 1, let first = words.first, !Phrases.verbs.contains(first) else { return false }
+            return Phrases.placeVerbs[first].map { $0 == .center } ?? true
+        }
+    }
+
     /// The same window twice is a sentence about something else. A middle one between a left and a right one makes thirds.
     private static func arranging(_ placements: [WindowPlacement]) -> WindowCommand? {
         guard !placements.isEmpty,

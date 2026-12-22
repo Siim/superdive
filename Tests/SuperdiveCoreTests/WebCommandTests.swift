@@ -149,6 +149,40 @@ private func spec(_ request: String, apps: [String] = mac) -> String? {
         #expect(spec(request) == nil, "\(request): \(spec(request) ?? "")")
     }
 
+    /// What "this", "it" and "his" stand for is on the screen, wherever they are in the search.
+    @Test(arguments: [
+        "search the web for reviews of this restaurant", "google how to fix this error", "google what this error means", "google how to fix it", "google the address of this place",
+        "search YouTube for videos about that band", "look up reviews of these shoes on Amazon", "google his latest album", "google what they said about Tallinn", "search the web for her phone number",
+        "open Safari and search for the opening hours of this museum", "open YouTube and search for songs like this", "google who sings this",
+        "guugelda kuidas seda viga parandada", "otsi netist selle restorani arvustusi", "otsi Google'ist mida see viga tähendab", "otsi netist arvustusi selle koha kohta", "otsi YouTube'ist videoid sellest bändist",
+        "guugelda kes ta on", "guugelda tema viimane album", "otsi netist nende kingade hind", "otsi Google'ist kus see koht asub", "ava YouTube ja otsi laule nagu see", "otsi netist kes seda laulab",
+    ])
+    func whatPointsAtTheScreenIsTheBrains(request: String) {
+        #expect(spec(request) == nil, "\(request): \(spec(request) ?? "")")
+    }
+
+    /// The second request isn't more to search for.
+    @Test(arguments: [
+        "search YouTube for lo-fi and pause the music", "search YouTube for lo-fi and mute the sound", "search YouTube for lo-fi and maximize the window", "google the weather and turn the volume down",
+        "search YouTube for lo-fi, louder", "google cheap flights and swap the windows", "search YouTube for lo-fi and put Safari on the left", "google the weather and next song",
+        "search the web for tents and lower the volume", "search YouTube for lo-fi and skip this song", "google lo-fi and make it full size",
+        "otsi YouTube'ist lo-fi ja keera heli valjemaks", "otsi YouTube'ist lo-fi ja pane muusika pausile", "otsi netist ilm ja vaigista heli", "otsi YouTube'ist lo-fi ja peata muusika",
+        "guugelda ilm ja liiguta see aken vasakule", "otsi YouTube'ist lo-fi ja vaheta aknad", "otsi netist telgid ja järgmine lugu", "otsi YouTube'ist lo-fi, valjemaks", "guugelda ilm ja lülita heli välja",
+        "otsi YouTube'ist lo-fi ja maksimeeri aken",
+    ])
+    func anotherThingToDoIsNotSearchedFor(request: String) {
+        #expect(spec(request) == nil, "\(request): \(spec(request) ?? "")")
+    }
+
+    @Test(arguments: [
+        ("google cats and dogs", "cats and dogs"), ("google things to see in Rome", "things to see in Rome"), ("google what vitamins do I need", "what vitamins do I need"),
+        ("google rock and roll", "rock and roll"), ("google salt, pepper and vinegar", "salt, pepper and vinegar"), ("guugelda kassid ja koerad", "kassid ja koerad"),
+        ("otsi netist soola ja pipra komplekt", "soola ja pipra komplekt"),
+    ])
+    func oneSearchStaysOne(request: String, words: String) {
+        #expect(spec(request) == "search google: \(words)", "\(request)")
+    }
+
     /// Superdive's other spoken commands are read before these, so they must not take them either.
     @Test func otherCommandsLeaveTheseAlone() {
         for request in ["open youtube", "go to github.com", "visit example.org", "search YouTube for lo-fi", "google the weather in Tartu",

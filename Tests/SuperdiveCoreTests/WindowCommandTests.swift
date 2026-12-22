@@ -111,6 +111,40 @@ import Testing
         }
     }
 
+    /// The words may be about the title it wrote, the two pictures it placed, or which Mail it asked about.
+    @Test(arguments: [
+        "center it", "centre this", "swap them", "swap these", "swap these two", "Mail on the left", "Mail to the right", "Safari in the middle", "center Notes", "make it full size", "maximize",
+        "move this to the right half", "put it in the top left corner", "maximize it",
+        "tsentreeri see", "vaheta need", "vaheta need kaks", "Mail vasakul", "Safari paremal", "pane see keskele", "pane see paremasse serva", "tee see täissuuruseks", "liiguta see ülemisse vasakusse nurka",
+        "tsentreeri Notes",
+    ])
+    func whatMayBeACorrectionGoesToTheTask(said: String) {
+        guard case .mac(.windows)? = Grammar.parse(said, apps: Self.apps) else {
+            // Without a task these are the Brain's already.
+            #expect(["pane see keskele"].contains(said), "\(said) isn't about windows at all")
+            return
+        }
+        #expect(MacCommand.besideTask(said, apps: Self.apps, taskInFront: true) == nil)
+    }
+
+    @Test(arguments: [
+        "put Safari on the left", "Safari left, Notes right", "Safari and Notes side by side", "maximize Slack", "swap Safari and Notes", "swap the windows", "put the Photos window on the left", "center this window",
+        "put the windows back",
+        "pane Safari vasakule", "Safari vasakule, Notes paremale", "Safari ja Notes kõrvuti", "maksimeeri Slack", "vaheta Safari ja Notes ära", "vaheta aknad", "pane see aken keskele", "pane aknad tagasi",
+    ])
+    func whatNamesItsWindowsRunsBesideATask(said: String) {
+        for front in [true, false] {
+            guard case .windows? = MacCommand.besideTask(said, apps: Self.apps, taskInFront: front) else { Issue.record("\(said) goes to the task"); return }
+        }
+    }
+
+    /// Behind the user's windows the task has nothing that "it" could be in front of them. An answer it asked for is still one.
+    @Test func aTaskInTheBackgroundLeavesTheWindowInFrontToTheUser() {
+        func beside(_ said: String) -> MacCommand? { MacCommand.besideTask(said, apps: Self.apps, taskInFront: false) }
+        #expect(beside("move this to the right half") == .windows(Self.front(.right)))
+        #expect(beside("Mail on the left") == nil && beside("swap them") == nil)
+    }
+
     /// `Grammar.parse` runs on every partial transcript.
     @Test func otherSentencesAreRejectedInMicroseconds() {
         let sentences = ["reply to Anna that I'm running late", "open Calculator and compute 12 times 7", "click the Send button",

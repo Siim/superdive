@@ -70,8 +70,9 @@ extension MacCommand {
     /// it: the user's own words for exactly one thing macOS does, which needs no OK first. `apps`: the installed apps.
     /// `taskInFront`: the task clicks and types in the app in front, so nothing else may come there.
     public static func besideTask(_ request: String, apps: [String], taskInFront: Bool) -> MacCommand? {
-        guard case .mac(let command)? = Grammar.parse(request, apps: apps), !(taskInFront && command.takesTheFront),
-              ScopeGuard.checkMac(command, scope: ScopeGuard.scope(for: request), userDirected: true) == nil else { return nil }
+        guard case .mac(let command)? = Grammar.parse(request, apps: apps), !(taskInFront && command.takesTheFront) else { return nil }
+        if case .windows(let windows) = command, windows.mayCorrect(request, taskInFront: taskInFront) { return nil }
+        guard ScopeGuard.checkMac(command, scope: ScopeGuard.scope(for: request), userDirected: true) == nil else { return nil }
         return command
     }
 

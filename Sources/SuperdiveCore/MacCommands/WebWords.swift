@@ -86,7 +86,7 @@ struct WebWords {
     private func find(_ words: Substring, on site: WebSite?, in browser: String? = nil) -> WebCommand? {
         guard let site else { return nil }
         let words = words.trimmingCharacters(in: .whitespaces)
-        guard !words.isEmpty, !Grammar.isDeictic(words), !Self.needsTheScreen(words), !Self.goesOn(words[...]) else { return nil }
+        guard !words.isEmpty, !Grammar.isDeictic(words), !needsTheScreen(words), !goesOn(words[...]) else { return nil }
         // "search Amazon for my orders": the user's own things there, not a search.
         if site.title != "Google", Self.after(["my ", "minu "], words[...]) != nil { return nil }
         // "… in Safari" may be the browser to use or what to look for ("dark mode in Safari").
@@ -232,18 +232,26 @@ struct WebWords {
 
     /// Whether the words after a joining word are another thing to do ("lo-fi and play the first one"), or take the
     /// request back. "salt and pepper" and "Paris, France" are still one search.
-    private static func goesOn(_ words: Substring) -> Bool {
-        if takesBack.contains(where: (" " + words + " ").contains) { return true }
+    private func goesOn(_ words: Substring) -> Bool {
+        if Self.takesBack.contains(where: (" " + words + " ").contains) { return true }
         guard let joiner = Grammar.firstCompoundJoinerIndex(in: words) else { return false }
-        let joined = words[joiner...], rest = afterJoiner(joined)
+        let joined = words[joiner...], rest = Self.afterJoiner(joined)
         guard !joined.hasPrefix(" then "), !joined.contains(" then "), !joined.contains(" siis ") else { return true }
         let next = rest.split(separator: " ")
         guard let first = next.first, next.count <= 4 else { return true }
-        return actions.contains(String(first)) || goesOn(rest)
+        // What macOS does itself has its own words: "and mute the sound", "ja keera heli valjemaks".
+        return Self.actions.contains(String(first)) || SoundCommand.phrase(String(rest)) != nil || WindowCommand.phrase(String(rest), apps: apps) != nil || goesOn(rest)
     }
 
-    private static func needsTheScreen(_ words: String) -> Bool {
-        onScreen.contains(where: words.contains) || pointing.contains(words.prefix { $0 != " " })
+    /// Whether a word in the search stands for something only a look at the screen can tell: "reviews of this restaurant",
+    /// "how to fix it", "kuidas seda viga parandada". A few titles have such a word too, and take the Brain a second longer.
+    private func needsTheScreen(_ words: String) -> Bool {
+        if Self.onScreen.contains(where: words.contains) { return true }
+        // English has other words that look like these: "things to see in Rome", "do I need a visa".
+        let isEstonian = ["otsi", "googelda", "guugelda", "ava", "mine"].contains(text.prefix { $0 != " " }) || words.contains { "õäöü".contains($0) }
+        return words.split { !$0.isLetter && $0 != "'" }.contains {
+            Self.pointing.contains($0) || isEstonian && Self.estonianPointing.contains($0)
+        }
     }
 
     private static let verbs: [(verb: String, sure: Bool, estonian: Bool)] = [
@@ -308,8 +316,12 @@ struct WebWords {
         "valitud tekst",
     ]
 
-    /// "otsi selle toote hinda": this product, seen on screen. (`Grammar.isDeictic` has the rest.)
-    private static let pointing: Set<Substring> = ["see", "selles", "sellest", "sellelt", "need", "nende", "nendest"]
+    /// "this error", "his address", "selle toote hind". (`Grammar.isDeictic` has them alone.)
+    private static let pointing: Set<Substring> = [
+        "this", "that", "these", "those", "it", "its", "it's", "that's", "he", "him", "his", "she", "her", "hers", "they", "them", "their",
+        "selle", "seda", "selles", "sellest", "sellele", "sellel", "sellelt", "sellega", "selleks", "neid", "nende", "nendest", "nendes", "nendele", "nendel",
+    ]
+    private static let estonianPointing: Set<Substring> = ["see", "need", "ta", "tema", "teda", "talle", "temast", "nad", "siin", "siit"]
 
     private static let takesBack = [" actually ", " never mind ", " nevermind ", " no wait ", " wait no ", " scratch that ",
                                     " cancel that ", " tegelikult ", " unusta ära ", " ei oota "]
@@ -322,8 +334,11 @@ struct WebWords {
         "post", "press", "print", "put", "read", "remind", "reply", "return", "save", "say", "scroll", "search", "see",
         "select", "send", "share", "show", "sort", "start", "stop", "subscribe", "summarise", "summarize", "switch", "take",
         "tell", "translate", "turn", "type", "use", "wait", "watch", "write",
+        "center", "centre", "continue", "decrease", "hide", "increase", "lock", "lower", "maximise", "maximize", "minimise", "minimize", "mute", "pause",
+        "quit", "raise", "restart", "resume", "schedule", "set", "skip", "swap", "unmute",
         "anna", "ava", "ei", "helista", "kirjuta", "kleebi", "kliki", "klõpsa", "kopeeri", "kuula", "leia", "lisa", "loe",
         "mine", "mängi", "näita", "oota", "osta", "otsi", "pane", "räägi", "saada", "salvesta", "sulge", "tee", "telli",
         "tõlgi", "vaata", "vajuta", "vali", "võrdle", "võta", "ütle",
+        "jäta", "jätka", "keera", "keri", "käivita", "liiguta", "lukusta", "lülita", "peata", "peida", "tuleta", "tõsta", "vaheta", "vaigista", "vii",
     ]
 }
