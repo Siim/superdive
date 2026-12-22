@@ -302,6 +302,24 @@ final class MinimizedAnswers: Sendable {
         await eyes.stop()
     }
 
+    /// On a busy Mac one capture can take longer than the quiet time. The one that shows a change is no proof that the window
+    /// is quiet since.
+    @Test func aCaptureSlowerThanTheQuietTimeDoesNotSettleAMovingWindow() async throws {
+        let source = FakeWindowSource()
+        source.set {
+            $0.shotDelay = .milliseconds(60)
+            $0.beforeShot = { index, script in
+                if (1...3).contains(index) { script.luma = UInt8(100 + index * 30) }
+            }
+        }
+        let eyes = eyes(source, quiet: .milliseconds(40))
+        try await eyes.start()
+        try await eyes.settle(after: .now, timeout: Starved.patience)
+        // The first look, the three that show a change, and one that shows none.
+        #expect(source.shots.load(ordering: .relaxed) == 5)
+        await eyes.stop()
+    }
+
     @Test func aStillWindowSettlesAfterOneQuietPeriodWithAtLeastOneNewCapture() async throws {
         let source = FakeWindowSource()
         let eyes = eyes(source, quiet: .milliseconds(30))
