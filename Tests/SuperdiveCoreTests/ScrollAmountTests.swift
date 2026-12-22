@@ -101,9 +101,8 @@ import Testing
         let rig = PilotRig(reflexes: ScriptedReflexes { _, obs, _ in .done(obs) }, plans: [])
         rig.ax.windowFrame.set(CGRect(x: 100, y: 100, width: 800, height: 600))
         #expect(await rig.run("scroll down") == .done(nil))
-        rig.advance(by: .seconds(12))
         #expect(await rig.pilot.scrollAgain("again") == .scroll(.down))
-        rig.advance(by: .seconds(5))
+        rig.advance(by: ScrollAmount.againWindow)
         #expect(await rig.pilot.scrollAgain("again") == nil)
     }
 }
