@@ -20,11 +20,14 @@ public final class LocalSpeechModelManager: Sendable {
         var progress: [String: Double] = [:]
         var lastError: String?
         var tasks: [String: Task<Void, Never>] = [:]
+        /// The server's own list has replaced the built-in one.
+        var listLoaded = false
         var observers: [UUID: @Sendable () -> Void] = [:]
     }
 
     private let root: URL
     private let fallbackRoots: [URL]
+    private let loadList: @Sendable () async throws -> Data
     private let state = Mutex(State())
 
     /// Creates a manager storing downloaded models under `root` and optionally checking read-only
@@ -35,7 +38,12 @@ public final class LocalSpeechModelManager: Sendable {
     /// `~/Library/Application Support/Superscribe/models/` as a read-only fallback unless
     /// `fallbackRoots` overrides it. When a custom `root` is provided (e.g. isolated unit tests),
     /// `fallbackRoots` defaults to empty so tests stay hermetic.
-    public init(root: URL? = nil, fallbackRoots: [URL]? = nil) {
+    ///
+    /// Making one, and everything it says about models, stays on this Mac: only `refreshManifest()` and `download(_:)`
+    /// ask a server, `loadList` for the list of models.
+    public init(root: URL? = nil, fallbackRoots: [URL]? = nil,
+                loadList: @escaping @Sendable () async throws -> Data = LocalSpeechModelManager.loadListFromServer) {
+        self.loadList = loadList
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support", isDirectory: true)
 
@@ -186,19 +194,28 @@ public final class LocalSpeechModelManager: Sendable {
         }
     }
 
+    public static func loadListFromServer() async throws -> Data {
+        var request = URLRequest(url: manifestURL)
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.timeoutInterval = 15
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else { throw URLError(.badServerResponse) }
+        return data
+    }
+
+    /// Asks the download server for the current list of models. The server sees this Mac's IP address, so this runs only
+    /// after the user did something that needs the list: chose On-Device speech, opened the list, or downloads a model.
+    /// Never because a window is showing.
     public func refreshManifest() async {
         do {
-            var request = URLRequest(url: Self.manifestURL)
-            request.cachePolicy = .reloadIgnoringLocalCacheData
-            request.timeoutInterval = 15
-            let (data, response) = try await URLSession.shared.data(for: request)
-            guard let http = response as? HTTPURLResponse, http.statusCode == 200 else { return }
+            let data = try await loadList()
             let manifest = try JSONDecoder().decode(LocalSpeechModelManifest.self, from: data)
             guard !manifest.models.isEmpty else { return }
 
             let ordered = Self.orderCatalog(manifest.models)
             state.withLock { state in
                 state.catalog = ordered
+                state.listLoaded = true
             }
             refreshInstalled()
             notifyObservers()
@@ -229,7 +246,7 @@ public final class LocalSpeechModelManager: Sendable {
         let task = Task { [weak self] in
             guard let self else { return }
             do {
-                try await self.performDownload(descriptor)
+                try await self.performDownload(self.asListed(descriptor))
                 self.refreshInstalled()
             } catch is CancellationError {
                 // Cancelled or removed while downloading.
@@ -251,6 +268,12 @@ public final class LocalSpeechModelManager: Sendable {
             }
         }
         notifyObservers()
+    }
+
+    /// `descriptor` as the server lists it now: the built-in list may name files that have been replaced since.
+    private func asListed(_ descriptor: LocalSpeechModelDescriptor) async -> LocalSpeechModelDescriptor {
+        if !state.withLock({ $0.listLoaded }) { await refreshManifest() }
+        return state.withLock { $0.catalog.first { $0.id == descriptor.id } } ?? descriptor
     }
 
     public func cancelDownload(_ id: String) {
