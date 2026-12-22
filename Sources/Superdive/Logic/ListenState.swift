@@ -68,8 +68,8 @@ struct ListenState: Equatable {
     private var saying = ""
     /// What was committed while the Talk key was held, and the words of a part that is missing.
     private var kept = ""
-    /// Part of the request is missing.
-    private var missing = false
+    /// Part of the request is missing: it won't run, so nothing is made ready for it either.
+    private(set) var missing = false
     /// The words of this sentence so far, or of the whole request while Talk is held. Shown, never acted on.
     var partial: String { VoiceRouting.join(kept, saying) }
     /// The Talk key is held down, or was until what was said is sent: only letting it go ends the request.

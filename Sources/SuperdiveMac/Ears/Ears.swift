@@ -250,7 +250,7 @@ public actor Ears: Overhearing {
         var backoff: Duration = .seconds(1)
         /// Words heard since the last commit that had any.
         var pendingSpeech = false
-        /// Those words.
+        /// Those words, as many as showed: Scribe often shows fewer again right before its final text.
         var showing = ""
         /// What was said that no text has come for, whether or not words of it show.
         var speech = SpeechInFlight()
@@ -845,7 +845,7 @@ public actor Ears: Overhearing {
         case .partial(let text):
             let hasWords = !text.trimmingCharacters(in: .whitespaces).isEmpty
             listening?.pendingSpeech = hasWords
-            listening?.showing = text
+            if !hasWords || text.count > current.showing.count { listening?.showing = hasWords ? text : "" }
             listening?.refused = false // it didn't close
             listening?.turn.partial(text)
             scheduleCommitCheck(id: id)

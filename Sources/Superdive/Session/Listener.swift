@@ -25,8 +25,8 @@ import enum SuperdiveCore.VoiceMode
 ///   the HUD's mic button (`finish`), commits what is still in flight first, and so does silence once nothing has been
 ///   heard for `ListenState.idleTimeout`. While the Talk key is held (`holdTalk`), only letting go ends it. Only Stop
 ///   drops it (`stop`). With a part missing it doesn't run: what was heard comes back (`unsentWords`).
-/// - Partials are shown, and handed to `onSteady` to plan ahead once they hold still. They never run. Microphone access
-///   and the ElevenLabs key are asked for here, the first time voice is used.
+/// - Partials are shown, and handed to `onSteady` to plan ahead once they hold still, unless part of the request is
+///   missing. They never run. Microphone access and the ElevenLabs key are asked for here, the first time voice is used.
 /// - Computer audio follows its Settings toggle. The same `Ears` is the Pilot's `Overhearing` port, so the Brain gets
 ///   the last five minutes as `heard`. Turning it off stops capture and clears that transcript.
 @MainActor
@@ -415,8 +415,14 @@ final class Listener {
         case .close: break
         }
         for await event in stream {
-            let showing = state.partial
+            let showing = state.partial, wasMissing = state.missing
             let heard = state.take(event, from: id)
+            if state.session == id, state.missing, !wasMissing {
+                // It won't run, and some of its words may be the computer's: a plan made ahead for them goes.
+                cancelSteadyCheck()
+                timer.reset()
+                onSpeculationContradicted()
+            }
             if heard == .cut {
                 // The rest alone may say something else: the mic closes, and what was heard comes back.
                 finish(flush: false)
@@ -483,6 +489,7 @@ final class Listener {
                 onProblem(VoiceProblem(kind, detail: detail))
             } else if event.changesWords(held: state.held), state.session == id, state.phase == .live {
                 if !state.partial.isEmpty { lastWords = .now }
+                if state.missing { continue }
                 if !isDictation {
                     if !heardWords, !state.partial.isEmpty {
                         heardWords = true

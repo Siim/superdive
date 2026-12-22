@@ -585,6 +585,39 @@ private func soon(_ condition: () async -> Bool) async -> Bool {
         #expect(heard.sentences.isEmpty && heard.unsent.last == "Can we meet on Thursday?" && !listener.micLive)
     }
 
+    /// Planning ahead may open the app that is named. Not for a request that won't run any more, and never for words that
+    /// were the computer's.
+    @Test func nothingIsPlannedAheadOnceAPartIsMissing() async throws {
+        store.app.voiceMode = .pushToTalk
+        var steady: [String] = [], dropped = 0
+        listener.onSteady = { steady.append($0) }
+        listener.onSpeculationContradicted = { dropped += 1 }
+        let first = try await openAndConnect(held: true)
+        await first.say(.echo("Open Safari and search for flights."))
+        #expect(await soon { !listener.partialTranscript.isEmpty })
+        await first.say(.partial("open notes and make a note"))
+        #expect(await soon { listener.partialTranscript.hasSuffix("make a note") })
+        try await Task.sleep(for: SpeculationTimer.window * 2)
+        #expect(steady.isEmpty, "\(steady)")
+        _ = listener.stop()
+        #expect(await soon { await !ears.isListening })
+
+        let second = try await openAndConnectAgain()
+        listener.holdTalk(true)
+        await second.say(.partial("open notes and make a note"))
+        #expect(await soon { !steady.isEmpty })
+        try await Task.sleep(for: SpeculationTimer.window * 2)
+        let planned = steady.count
+        dropped = 0
+        await second.say(.partial("open notes and make a note called groceries"))
+        #expect(await soon { listener.partialTranscript.hasSuffix("groceries") })
+        await second.drop()
+        #expect(await soon { dropped == 1 }, "the plan made for it goes")
+        try await Task.sleep(for: SpeculationTimer.window * 2)
+        #expect(steady.count == planned, "\(steady)")
+        #expect(listener.micLive && listener.partialTranscript.hasSuffix("groceries"))
+    }
+
     /// A lock, much later, is no reason to give the words back once more.
     @Test func wordsGivenBackOnceAreNotGivenBackAgain() async throws {
         #expect(listener.startDictation() == nil)
@@ -690,7 +723,9 @@ private func soon(_ condition: () async -> Bool) async -> Bool {
         await mic.signal(.speechStarted(at: start))
         await mic.signal(.speechStopped(at: start + .seconds(1)))
         await socket.say(.partial(shown))
-        #expect(await soon { await ears.hasPendingSpeech })
+        // Scribe often shows less again right before its text: "Open Safari and", then all of it.
+        await socket.say(.partial(String(shown.prefix(7))))
+        #expect(await soon { listener.partialTranscript == shown.prefix(7).trimmingCharacters(in: .whitespaces) })
         try await Task.sleep(for: .milliseconds(30))
         await speak(20, stops: false) // two seconds after the first part
         listener.finish()
