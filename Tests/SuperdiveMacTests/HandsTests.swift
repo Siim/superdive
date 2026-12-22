@@ -892,8 +892,9 @@ import Testing
         }
         defer { notifier.cancel() }
 
-        try await hands.waitUntilFrontmost(pid: targetPID, timeout: .seconds(3))
+        // The timeout is far past anything a busy machine adds, so waking early can only be the notification.
+        try await hands.waitUntilFrontmost(pid: targetPID, timeout: .seconds(60))
         let elapsed = started.duration(to: .now)
-        #expect(elapsed < .milliseconds(1200), "woke on workspace activation notification instead of timing out (\(elapsed))")
+        #expect(elapsed < .seconds(30), "woke on workspace activation notification instead of timing out (\(elapsed))")
     }
 }

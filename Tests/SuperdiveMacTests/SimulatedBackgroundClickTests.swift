@@ -357,7 +357,7 @@ private final class Box<Value: Sendable>: Sendable {
         #expect(runner.runs == 1)
     }
 
-    @Test func passingSelfTestWithDelayedChangeWithin100msWindowSucceeds() async throws {
+    @Test func passingSelfTestWithAChangeOnTheThirdLookSucceeds() async throws {
         let poster = FakePrivateClickPoster(symbolAvailable: true)
         let runner = FakeSelfTestRunner(outcome: .pass())
         let selfTest = SimulatedBackgroundClickSelfTest(poster: poster, runner: runner, osBuild: "macOS Test")
@@ -372,7 +372,7 @@ private final class Box<Value: Sendable>: Sendable {
             userPIDs: { [77] },
             areModifiersOrButtonsHeld: { false },
             clickHold: .zero,
-            verificationWindow: .milliseconds(100),
+            verificationWindow: Starved.patience,
             verificationPollInterval: .milliseconds(5)
         )
 

@@ -900,7 +900,7 @@ private struct Harness: @unchecked Sendable {
     }
 
     @Test func focusSkipsPostActionFocusWindowWhenAlreadyFocused() async throws {
-        let h = Harness(config: Harness.fastConfig(postActionFocusWindow: .milliseconds(250)))
+        let h = Harness(config: Harness.fastConfig(postActionFocusWindow: Starved.lag * 4))
         let field = h.calculator.tree.add("AXTextField", parent: h.calculator.window,
                                           frame: CGRect(x: 170, y: 470, width: 150, height: 24), identifier: "already")
         h.calculator.tree.set(h.calculator.tree.app, AX.focusedUIElement, field)
@@ -910,7 +910,7 @@ private struct Harness: @unchecked Sendable {
         let started = ContinuousClock.now
         try await h.hands.focus(uiField)
         let elapsed = started.duration(to: .now)
-        #expect(elapsed < .milliseconds(180), "already-focused field skips postActionFocusWindow sleep (\(elapsed))")
+        #expect(elapsed < Starved.lag, "already-focused field skips postActionFocusWindow sleep (\(elapsed))")
         #expect(h.calculator.tree.writtenAttributes.isEmpty)
     }
 

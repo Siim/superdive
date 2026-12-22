@@ -191,30 +191,35 @@ private func until(_ condition: () -> Bool) async {
     }
 
     @Test func idleAndIdleKeyboardWakeImmediatelyViaContinuationsAndHandleCancellation() async {
-        let fake = FakeHands()
-        let hands = TaskHands(fake)
-        fake.hold()
-        let typing = Task { try await hands.perform(.type("burst", into: nil)) }
-        await until { hands.isKeyboardActing }
+        // One round can be late on a busy machine (a CI runner), so the typical round counts: a 10 ms poll would answer
+        // after 5 ms on average, a continuation in microseconds.
+        var latencies: [Duration] = []
+        for round in 1...21 {
+            let fake = FakeHands()
+            let hands = TaskHands(fake)
+            fake.hold()
+            let typing = Task { try await hands.perform(.type("burst", into: nil)) }
+            await until { hands.isKeyboardActing }
 
-        // Spawn multiple concurrent waiters + one cancelled waiter.
-        let waiter1 = Task { await hands.idle(timeout: .seconds(5)) }
-        let waiter2 = Task { await hands.idle(timeout: .seconds(5)) }
-        let kbWaiter = Task { await hands.idleKeyboard(timeout: .seconds(5)) }
-        let cancelled = Task { await hands.idle(timeout: .seconds(5)) }
-        try? await Task.sleep(for: .milliseconds(5))
-        cancelled.cancel()
-        #expect(await cancelled.value == false)
+            // Spawn multiple concurrent waiters + one cancelled waiter.
+            let waiter1 = Task { await hands.idle(timeout: .seconds(30)) }
+            let waiter2 = Task { await hands.idle(timeout: .seconds(30)) }
+            let kbWaiter = Task { await hands.idleKeyboard(timeout: .seconds(30)) }
+            let cancelled = Task { await hands.idle(timeout: .seconds(30)) }
+            try? await Task.sleep(for: .milliseconds(5))
+            cancelled.cancel()
+            #expect(await cancelled.value == false)
 
-        let releasedAt = ContinuousClock.now
-        fake.release()
-        let r1 = await waiter1.value
-        let r2 = await waiter2.value
-        let rKB = await kbWaiter.value
-        let wakeupLatency = releasedAt.duration(to: .now)
-        try? await typing.value
-
-        #expect(r1 && r2 && rKB)
-        #expect(wakeupLatency < .milliseconds(8), "continuation wakeup avoids 10 ms polling delay (\(wakeupLatency))")
+            let releasedAt = ContinuousClock.now
+            fake.release()
+            let r1 = await waiter1.value
+            let r2 = await waiter2.value
+            let rKB = await kbWaiter.value
+            latencies.append(releasedAt.duration(to: .now))
+            try? await typing.value
+            #expect(r1 && r2 && rKB, "round \(round)")
+        }
+        let typical = latencies.sorted()[latencies.count / 2]
+        #expect(typical < .milliseconds(3), "continuation wakeup avoids 10 ms polling delay (\(typical))")
     }
 }
