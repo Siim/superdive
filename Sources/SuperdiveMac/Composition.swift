@@ -235,9 +235,11 @@ public final class Services: Sendable {
     /// A macOS `Stage` over these foreground adapters for background mode (BG5 `BackgroundHands` + opt-in BG6
     /// `SimulatedBackgroundClick` + BG7 `MacStage`). Background mode stays off unless `PilotSettings.backgroundModeEnabled`
     /// is turned on, and private background clicks stay off unless `PilotSettings.allowPrivateBackgroundClicks` is on.
+    /// `onFocusStolen` hears of a background app that took the keyboard.
     public func stage(settings: @escaping @Sendable () -> PilotSettings = { PilotSettings() },
                       sensitiveApps: [String]? = nil,
                       eyes: (any Eyes)? = nil, hands: (any Hands)? = nil,
+                      onFocusStolen: (@Sendable (FocusTheft) -> Void)? = nil,
                       backgroundHands: MacStage.BackgroundHandsFactory? = nil) -> MacStage {
         let initialSensitive = sensitiveApps ?? settings().sensitiveApps
         let targetFinder = TargetFinder()
@@ -262,7 +264,8 @@ public final class Services: Sendable {
                 brake: brake,
                 config: BackgroundHands.Config(sensitiveApps: liveSensitive),
                 simulatedClick: simulatedClick,
-                userPIDs: userPIDs
+                userPIDs: userPIDs,
+                onFocusStolen: onFocusStolen
             )
         }
         return MacStage(foregroundEyes: eyes ?? self.eyes, foregroundAccessibility: accessibility,

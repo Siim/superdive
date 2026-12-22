@@ -174,6 +174,13 @@ public struct OutcomeUnknown: Error, Sendable, Equatable, CustomStringConvertibl
     public var description: String { "Fired with \(technique.rawValue); the outcome is unknown." }
 }
 
+/// Thrown when an action has to end the task there and then, for a reason the user should read as it is (a background app
+/// took the keyboard: `FocusStolen`). It may have happened, so the step is never tried again.
+public protocol TaskEnding: Error {
+    /// Whole sentences for the user, naming the app.
+    var endingMessage: String { get }
+}
+
 /// What the drawn agent cursor shows at its point before a background action.
 public enum AgentGesture: String, Sendable, Equatable, CaseIterable {
     case move, press, type, menu

@@ -2296,6 +2296,9 @@ public actor Pilot {
         } catch let error as PlanError {
             recordPendingSendBlocked()
             return .failed("The plan wasn't usable (\(error)).")
+        } catch let ending as any TaskEnding {
+            recordPendingSendBlocked()
+            return Task.isCancelled ? stopped() : .failed(ending.endingMessage)
         } catch {
             recordPendingSendBlocked()
             return Task.isCancelled ? stopped() : .failed("Something went wrong: \(error.localizedDescription)")
@@ -7547,6 +7550,11 @@ public actor Pilot {
             }
             selectedAll = false
             throw unknown
+        } catch let ending as any TaskEnding {
+            // It may well have landed: what it was sending counts as sent, never as held back.
+            if let pending = sendInFlight { recordSendFired(pending) }
+            if riskyInFlight { firedRisky = true }
+            throw ending
         } catch is ActionHeld {
             // Nothing happened. What the step was decided on is stale, as after a pause: it looks again first.
             markStale()

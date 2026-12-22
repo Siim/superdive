@@ -425,6 +425,34 @@ private func clickAndDoneReflexes(risk: Double = 0.05) -> ScriptedReflexes {
         #expect(rig.fgHands.actions.get().count == 1)
     }
 
+    /// The app took the keyboard during a step (`FocusStolen`): the step may have landed, so it is neither tried again nor
+    /// asked about, and the user reads what happened as it is.
+    @Test func anErrorThatEndsTheTaskShowsItsOwnMessageAndNothingIsTriedAgain() async {
+        struct KeyboardTaken: TaskEnding {
+            var endingMessage: String { "Calculator took your keyboard. The task stopped there." }
+        }
+        let key7 = UIElement(id: 7, role: "AXButton", label: "7", frame: CGRect(x: 340, y: 310, width: 40, height: 40),
+                             actions: ["AXPress"], ownerBundleID: calcApp.bundleID)
+        let rig = BackgroundRig(reflexes: clickAndDoneReflexes(), plans: [
+            Plan(steps: [Step(kind: .click, target: "the 7 key", doneWhen: "7 is shown")]),
+            Plan(steps: [Step(kind: .click, target: "the 7 key", doneWhen: "7 is shown")]),
+        ])
+        rig.bgAx.elements.set([key7])
+        rig.bgHands.errors.set([KeyboardTaken()])
+        #expect(await rig.run("in Calculator press 7") == .failed("Calculator took your keyboard. The task stopped there."))
+        #expect(rig.bgHands.actions.get().count == 1)
+        #expect(rig.guardian.foregroundAsks.get().isEmpty)
+        #expect(rig.brain.requests.get().count == 1)
+    }
+
+    /// The class is asked for with the window: one that shows nothing readable stays in front.
+    @Test func anAppWhoseWindowShowsNothingReadableStaysInFront() async {
+        let rig = BackgroundRig(reflexes: clickAndDoneReflexes(), plans: [Plan(reply: "Done.", steps: [])])
+        rig.stage.windowClasses.set([calcWindow.windowID: .opaque])
+        _ = await rig.run("in Calculator press 7")
+        #expect(rig.venues == [.foreground])
+    }
+
     @Test func declineAllowForegroundReplansOnceWithAlternativeAndSucceedsInBackground() async {
         let key7 = UIElement(id: 7, role: "AXButton", label: "7",
                              frame: CGRect(x: 340, y: 310, width: 40, height: 40),

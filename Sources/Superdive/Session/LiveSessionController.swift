@@ -2498,6 +2498,7 @@ final class LiveSessionController: SessionController {
              isHUDFocused: @escaping @Sendable () -> Bool,
              onSyntheticPointer: (@Sendable (CGPoint) -> Void)?,
              canMovePointerSpeculatively: (@Sendable () -> Bool)?,
+             onFocusStolen: @escaping @Sendable (FocusTheft) -> Void,
              beforeAction: @escaping @Sendable (Action) async -> Bool,
              afterAction: @escaping @Sendable (Action) async -> Void) {
             self.id = id
@@ -2513,7 +2514,7 @@ final class LiveSessionController: SessionController {
             brain = config.brainOff
                 ? rawBrain
                 : services.wrapFastPlanner(around: rawBrain, sensitiveApps: { readPilotSettings().sensitiveApps })
-            let stage = services.stage(settings: readPilotSettings, eyes: eyes, hands: hands)
+            let stage = services.stage(settings: readPilotSettings, eyes: eyes, hands: hands, onFocusStolen: onFocusStolen)
             pilot = services.pilot(brain: brain, guardian: guardian, settings: settings, overhearing: overhearing,
                                    memory: memory, eyes: eyes, hands: hands, diagnostics: diagnostics, stage: stage,
                                    recipes: RecipeStore.shared,
@@ -2578,6 +2579,11 @@ final class LiveSessionController: SessionController {
                                }
                                return CGEventSource.flagsState(.combinedSessionState)
                                    .intersection(AutoResume.heldModifiers).isEmpty
+                           },
+                           onFocusStolen: { [weak self] theft in
+                               // One an action was stopped by ends the task with its own message (`FocusStolen`).
+                               guard theft.afterAction else { return }
+                               Task { @MainActor in self?.show(theft.message) }
                            },
                            beforeAction: { [weak self] action in await self?.beforeAction(action) ?? true },
                            afterAction: { [weak self] action in await self?.afterAction(action) })

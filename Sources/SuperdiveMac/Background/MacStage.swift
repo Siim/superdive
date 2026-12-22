@@ -82,6 +82,7 @@ public final class MacStage: Stage, Sendable {
         switch venue {
         case .foreground:
             stopBackgroundCapture()
+            activeSentinel.withLock { $0 = nil }
             return VenuePorts(eyes: foregroundEyes, accessibility: foregroundAccessibility, hands: foregroundHands)
         case .background(let target):
             stopBackgroundCapture()
@@ -91,6 +92,7 @@ public final class MacStage: Stage, Sendable {
             taskEyes.beginEarly()
             activeBackgroundEyes.withLock { $0 = taskEyes }
             let bgHands = makeBackgroundHands(target, scoped, windowEyes)
+            activeSentinel.withLock { $0 = (bgHands as? BackgroundHands)?.sentinel }
             return VenuePorts(eyes: taskEyes, accessibility: scoped, hands: bgHands)
         }
     }
@@ -100,6 +102,8 @@ public final class MacStage: Stage, Sendable {
               !running.isTerminated else {
             return false
         }
+        // From here the keyboard is rightly the target's.
+        activeSentinel.withLock { $0 }?.stopWatching()
         running.activate()
         let clock = ContinuousClock()
         let deadline = clock.now + .seconds(2)

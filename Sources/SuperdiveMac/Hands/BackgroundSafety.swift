@@ -245,44 +245,56 @@ public struct FocusTheft: Sendable, Equatable {
     public var frontmostPID: Int32?
     public var cancelSent: Bool
     public var dismissed: Bool
+    /// Seen by the watch that goes on after an action (`FocusSentinel.keepWatching`), not while one was under way: no
+    /// action fails with it, so someone else has to tell the user.
+    public var afterAction: Bool
     public var detectedAt: ContinuousClock.Instant
 
     public init(targetPID: Int32, appName: String, frontmostPID: Int32?, cancelSent: Bool, dismissed: Bool,
-                detectedAt: ContinuousClock.Instant = .now) {
+                afterAction: Bool = false, detectedAt: ContinuousClock.Instant = .now) {
         self.targetPID = targetPID
         self.appName = appName
         self.frontmostPID = frontmostPID
         self.cancelSent = cancelSent
         self.dismissed = dismissed
+        self.afterAction = afterAction
         self.detectedAt = detectedAt
+    }
+
+    /// What happened, for the user.
+    public var message: String {
+        dismissed
+            ? "\(appName) opened a menu that took your keyboard. Superdive closed it."
+            : "\(appName) took your keyboard while Superdive worked in it in the background."
     }
 }
 
 /// Thrown when the focus sentinel catches the target app taking system keyboard focus while not frontmost. The
-/// sentinel has already attempted `AXCancel` on its open menu and ended background mode for the task.
-public struct FocusStolen: Error, Sendable, Equatable, CustomStringConvertible {
+/// sentinel has already attempted `AXCancel` on its open menu and ended background mode for the task. The task ends with
+/// `endingMessage`: the action may have landed, so it isn't tried again in front.
+public struct FocusStolen: TaskEnding, Equatable, CustomStringConvertible {
     public var theft: FocusTheft
 
     public init(theft: FocusTheft) {
         self.theft = theft
     }
 
-    public var description: String {
-        if theft.dismissed {
-            return "\(theft.appName) opened a menu that took keyboard focus; Superdive dismissed it and ended background mode."
-        }
-        return "\(theft.appName) took keyboard focus while in the background; Superdive ended background mode."
-    }
+    public var endingMessage: String { theft.message + " The task stopped there." }
+
+    public var description: String { endingMessage }
 }
 
 /// Watches the system-wide `AXFocusedApplication` after background actions and during asynchronous effect windows
 /// (safety rule 3). When the target app holds system keyboard focus while it is not the frontmost app (a menu or sheet
 /// popped over the user's work), the sentinel sends `AXCancel` immediately, latches background mode ended, and notifies
-/// the caller.
+/// the caller. A menu can open long after the press behind it (about 300 ms, measured), so the watch goes on after every
+/// action (`keepWatching`) while the next step gets under way.
 public final class FocusSentinel: Sendable {
     private struct State {
         var theft: FocusTheft?
-        var monitorTask: Task<Void, Never>?
+        /// The watch that goes on after an action, and until when.
+        var watching: Task<Void, Never>?
+        var watchUntil: ContinuousClock.Instant?
     }
 
     public let target: TargetWindow
@@ -305,10 +317,6 @@ public final class FocusSentinel: Sendable {
         self.onTheft = onTheft
     }
 
-    deinit {
-        state.withLock { $0.monitorTask?.cancel() }
-    }
-
     /// The first focus theft detected, if any. Once set, background mode is ended for this task.
     public var detectedTheft: FocusTheft? {
         state.withLock { $0.theft }
@@ -322,7 +330,9 @@ public final class FocusSentinel: Sendable {
     /// Reads the system-wide `AXFocusedApplication` once. If it is the target while the target isn't frontmost,
     /// immediately sends `AXCancel` to the target's open menu, records the theft, notifies `onTheft`, and returns it.
     @discardableResult
-    public func checkOnce() async -> FocusTheft? {
+    public func checkOnce() async -> FocusTheft? { await check(afterAction: false) }
+
+    private func check(afterAction: Bool) async -> FocusTheft? {
         if let existing = state.withLock({ $0.theft }) { return existing }
         let targetPID = target.app.pid
         guard targetPID > 0, targetPID != AX.ownPID else { return nil }
@@ -341,7 +351,8 @@ public final class FocusSentinel: Sendable {
         }
         guard stolen else { return nil }
         let theft = FocusTheft(targetPID: targetPID, appName: target.app.name, frontmostPID: front,
-                               cancelSent: cancelSent, dismissed: dismissed, detectedAt: .now)
+                               cancelSent: cancelSent, dismissed: dismissed, afterAction: afterAction,
+                               detectedAt: .now)
         let shouldNotify = state.withLock { state -> Bool in
             guard state.theft == nil else { return false }
             state.theft = theft
@@ -369,32 +380,57 @@ public final class FocusSentinel: Sendable {
         }
     }
 
-    /// Starts continuous background monitoring every `pollInterval` (≤ 50 ms) until `stop()` or a theft is caught.
-    public func start() {
+    /// Watches on for `duration` from now, every `pollInterval`, and returns at once: the next step never waits for it.
+    /// Another action meanwhile starts the time over. The watch keeps the sentinel alive, so it also outlasts a task that
+    /// ended right after its last action.
+    public func keepWatching(for duration: Duration) {
+        guard duration > .zero else { return }
         state.withLock { state in
-            guard state.monitorTask == nil, state.theft == nil else { return }
-            state.monitorTask = Task { [weak self] in
-                while !Task.isCancelled {
-                    guard let self else { return }
-                    if await self.checkOnce() != nil { return }
-                    do {
-                        try await Task.sleep(for: self.pollInterval, clock: .continuous)
-                    } catch {
-                        return
-                    }
-                }
-            }
+            guard state.theft == nil else { return }
+            state.watchUntil = ContinuousClock.now + duration
+            guard state.watching == nil else { return }
+            state.watching = Task { [self] in await watchOn() }
         }
     }
 
-    /// Stops continuous monitoring.
-    public func stop() {
+    /// Ends the watch: the app is about to come to the front, where the keyboard is rightly its.
+    public func stopWatching() {
         let task = state.withLock { state -> Task<Void, Never>? in
-            let current = state.monitorTask
-            state.monitorTask = nil
-            return current
+            defer {
+                state.watching = nil
+                state.watchUntil = nil
+            }
+            return state.watching
         }
         task?.cancel()
+    }
+
+    private func watchOn() async {
+        while (try? await Task.sleep(for: pollInterval, clock: .continuous)) != nil {
+            if await targetHasKeyboard() {
+                // For a moment, the user clicking into the app looks the same: the keyboard is there before the system
+                // says that the app came to the front. A menu still has it one look later.
+                guard (try? await Task.sleep(for: pollInterval, clock: .continuous)) != nil else { return }
+                _ = await check(afterAction: true)
+            }
+            let goesOn = state.withLock { state -> Bool in
+                // Stopped meanwhile (and maybe started again): `watching` isn't this task's any more.
+                guard !Task.isCancelled else { return false }
+                if state.theft == nil, let until = state.watchUntil, until > .now { return true }
+                state.watching = nil
+                state.watchUntil = nil
+                return false
+            }
+            guard goesOn else { return }
+        }
+    }
+
+    /// The target has the keyboard without being in front. Only looks.
+    private func targetHasKeyboard() async -> Bool {
+        let targetPID = target.app.pid
+        guard targetPID > 0, targetPID != AX.ownPID, frontmostPID() != targetPID else { return false }
+        let reader = accessibility.reader
+        return await accessibility.onQueue { reader.focusedApplicationPID() == targetPID }
     }
 
     /// Finds the target app's open menu (or cancelable sheet) and sends `AXCancel`. Runs on `accessibility.queue`.
