@@ -4141,7 +4141,7 @@ public actor Pilot {
         do {
             try await fire(action, pauseMark: pauseMark, begun: begun, cursorHint: cursorHint)
         } catch {
-            let isUnpressed = error is Interrupted || error is StepChanged || error is StepDropped || error is TurnDied || error is NeedsForeground || error is HiddenAppInTheWay
+            let isUnpressed = error is Interrupted || error is Steered || error is StepChanged || error is StepDropped || error is TurnDied || error is NeedsForeground || error is HiddenAppInTheWay
             if isUnpressed { (approvedEnd, sessionDialogMayBeUp) = before }
             throw error
         }
@@ -8088,6 +8088,9 @@ public actor Pilot {
             }
         }
         if pauseMark != pauseCount { throw Interrupted() }
+        // The user has just said something else (`steer`): what it corrects never happens, whatever kind of action it is and
+        // however far it got. On a busy Mac there is time for a sentence between finding a button and pressing it.
+        if !begun, !pendingSteers.isEmpty { throw Steered() }
         if !begun, let feed {
             if let stepRef = currentStepRef {
                 switch feed.stepStatus(at: stepRef.index, id: stepRef.id) {
