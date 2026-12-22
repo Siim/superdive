@@ -58,7 +58,7 @@ struct BG11CalculatorAndFixtureLiveTests {
         let finder = TargetFinder()
         let appInfo = AppInfo(name: "Calculator", bundleID: bundleID, pid: running.processIdentifier)
         // Never touch Calculator if the user is currently in it.
-        guard !(await finder.userPIDs().contains(appInfo.pid)) else { return }
+        guard !(await finder.userPIDs().contains(appInfo.pid)) else { try skipLive("the user is in Calculator") }
 
         var foundTarget: TargetWindow?
         for _ in 0..<80 where foundTarget == nil {
@@ -66,7 +66,7 @@ struct BG11CalculatorAndFixtureLiveTests {
             if foundTarget == nil { try? await Task.sleep(for: .milliseconds(100)) }
         }
         let target = try #require(foundTarget, "No usable non-minimized Calculator window found")
-        guard !(await finder.userPIDs().contains(target.app.pid)) else { return }
+        guard !(await finder.userPIDs().contains(target.app.pid)) else { try skipLive("the user is in Calculator") }
 
         let windowRecord = try #require(
             LiveWindowServer().window(target.windowID),

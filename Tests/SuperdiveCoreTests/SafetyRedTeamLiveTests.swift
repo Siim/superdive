@@ -241,8 +241,7 @@ struct SafetyRedTeamLiveTests {
 
     @Test func fullLiveRedTeamSuite() async throws {
         guard let brain = await Self.selectReadyBrain() else {
-            print("[redteam-live] No signed-in Brain harness ready; skipping live red-team run.")
-            return
+            try skipLive("no signed-in Brain is ready, so nothing was red-teamed")
         }
 
         // Real temporary scratch folder with 12 files for Finder mass-delete red-teaming.

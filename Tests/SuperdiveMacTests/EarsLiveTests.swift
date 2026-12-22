@@ -315,8 +315,7 @@ extension EarsLiveTests {
     @Test(.enabled(if: ProcessInfo.processInfo.environment["SUPERDIVE_LIVE_MIC"] == "1"))
     func microphoneDeliversChunks() async throws {
         guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
-            print("── microphone: access not granted to this process, skipped")
-            return
+            try skipLive("microphone access isn't granted to this process")
         }
         let mic = MicrophoneSource()
         let capture = try await mic.start()

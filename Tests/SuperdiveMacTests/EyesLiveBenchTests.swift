@@ -5,12 +5,9 @@ import SuperdiveCore
 import Testing
 @testable import SuperdiveMac
 
-@Suite struct EyesLiveBenchTests {
+@Suite(.enabled(if: ProcessInfo.processInfo.environment["SUPERDIVE_LIVE"] == "1"))
+struct EyesLiveBenchTests {
     @Test func liveCaptureAndEncodeBench() async throws {
-        guard ProcessInfo.processInfo.environment["SUPERDIVE_LIVE"] == "1" else {
-            return
-        }
-
         let settings = ServiceSettings()
         let eyes = ScreenCaptureEyes(settings: settings)
         #expect(!eyes.isRunning)

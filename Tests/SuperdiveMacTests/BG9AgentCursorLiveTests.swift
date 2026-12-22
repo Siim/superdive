@@ -136,13 +136,11 @@ struct BG9AgentCursorLiveTests {
     @MainActor
     @Test func bg9_liveCalculatorHalfCoveredCursorClippedAndFollowsDraggedWindowWithin100ms() async throws {
         guard CheckEnvironment.screenBlocker() == nil, AXIsProcessTrusted() else {
-            print("[BG9] skipped: screen blocker active or Accessibility not trusted")
-            return
+            try skipLive("the screen is locked or off, or Accessibility isn't granted")
         }
         _ = NSApplication.shared.setActivationPolicy(.accessory)
         guard let primaryScreen = NSScreen.screens.first else {
-            print("[BG9] skipped: no active NSScreen")
-            return
+            try skipLive("no active screen")
         }
         let primaryHeight = primaryScreen.frame.height
         let expectedPanels = NSScreen.screens.count
@@ -157,8 +155,7 @@ struct BG9AgentCursorLiveTests {
             launchedByTest = false
         } else {
             guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else {
-                print("[BG9] skipped: Calculator app not found")
-                return
+                try skipLive("Calculator isn't installed")
             }
             let launched = try await LiveBackgroundAppLauncher().launch(at: url, opening: [])
             guard let app = NSRunningApplication(processIdentifier: launched.pid) else {
@@ -184,15 +181,13 @@ struct BG9AgentCursorLiveTests {
         guard let target = foundTarget else {
             if launchedByTest {
                 Issue.record("Launched Calculator produced no usable TargetWindow within 6 s")
-            } else {
-                print("[BG9] skipped: running Calculator has no usable on-screen window")
+                return
             }
-            return
+            try skipLive("the running Calculator has no usable window on screen")
         }
         // Never interfere if the user is actively using Calculator.
         guard !(await finder.userPIDs().contains(target.app.pid)) else {
-            print("[BG9] skipped: user is currently in Calculator")
-            return
+            try skipLive("the user is in Calculator")
         }
 
         // 2. Read Calculator's live global CG frame from LiveWindowServer.
@@ -435,13 +430,11 @@ struct BG9AgentCursorLiveTests {
     @MainActor
     @Test func bg9_reduceMotionAndIncreaseContrastLiveVariants() async throws {
         guard CheckEnvironment.screenBlocker() == nil else {
-            print("[BG9] skipped: screen blocker active")
-            return
+            try skipLive("the screen is locked or off")
         }
         _ = NSApplication.shared.setActivationPolicy(.accessory)
         guard let primaryScreen = NSScreen.screens.first else {
-            print("[BG9] skipped: no active NSScreen")
-            return
+            try skipLive("no active screen")
         }
         let primaryHeight = primaryScreen.frame.height
         let allGlobals = NSScreen.screens.map {

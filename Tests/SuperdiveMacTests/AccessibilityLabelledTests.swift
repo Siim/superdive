@@ -118,8 +118,7 @@ struct LabelledLiveTests {
         }
         log("Wi-Fi latencies: \(times.map { $0.formatted(.units(allowed: [.milliseconds], fractionalPart: .show(length: 1))) })")
         guard let wifi = found.first else {
-            log("no Wi-Fi item: it isn't in the menu bar on this Mac")
-            return
+            try skipLive("no Wi-Fi item in this Mac's menu bar")
         }
         #expect(wifi.role == "AXMenuBarItem")
         #expect(wifi.frame.minY < 10)

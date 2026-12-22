@@ -5,6 +5,10 @@ import Synchronization
 import Testing
 @testable import SuperdiveMac
 
+/// A speech model on this Mac, for the one check that decodes with a real one.
+private let realInstalledModel = LocalSpeechModelManager.shared.installedModel(forLanguage: "en")
+    ?? LocalSpeechModelManager.shared.installedModel(forLanguage: "et")
+
 @Suite("Local Speech Model Manager, Streaming Session & Dictation Inserter")
 struct LocalSpeechAndDictationTests {
     private func makeTempDirectory(_ name: String) throws -> URL {
@@ -315,14 +319,11 @@ struct LocalSpeechAndDictationTests {
                 == .notTaken(text: "lost?"))
     }
 
-    @Test func realInstalledSherpaOnnxModelConnectsDecodesAndCommitsWithoutHanging() async throws {
-        // Runs against any real installed model (e.g., Superscribe Lite's cached Kroko or TalTech model)
-        // when present on disk; skips cleanly on bare CI runners with no downloaded models.
-        let manager = LocalSpeechModelManager.shared
-        guard let installed = manager.installedModel(forLanguage: "en")
-            ?? manager.installedModel(forLanguage: "et") else {
-            return
-        }
+    /// Runs against any real installed model (e.g., Superscribe Lite's cached Kroko or TalTech model); skipped where none
+    /// is on disk, as on bare CI runners.
+    @Test(.enabled(if: realInstalledModel != nil, "no speech model is installed"))
+    func realInstalledSherpaOnnxModelConnectsDecodesAndCommitsWithoutHanging() async throws {
+        let installed = try #require(realInstalledModel)
 
         let session = LocalStreamingSpeechSession(model: installed)
         let collector = Task<[TranscriptEvent], Never> {
