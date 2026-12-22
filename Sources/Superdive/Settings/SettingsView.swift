@@ -54,6 +54,7 @@ struct SettingsView: View {
             speedSection
             jevSection
             controlSection
+            VoiceReviewSettingsSection(settings: settings)
             backgroundSection
             listeningSection
             voiceRepliesSection

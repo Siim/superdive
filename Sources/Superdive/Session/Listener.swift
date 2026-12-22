@@ -52,6 +52,13 @@ final class Listener {
     /// The voice mode the next Talk opens, or the live session's.
     var mode: VoiceMode { state.micLive ? sessionMode : settings.app.voiceMode }
 
+    /// When the sentence being said began.
+    @ObservationIgnored private var clock = SentenceClock()
+    /// When the sentence last handed to `onSentence` was said. Read in that callback.
+    @ObservationIgnored private(set) var said = SentenceClock.Said()
+    /// The words `onWordsLost` is about. Read in that callback.
+    @ObservationIgnored private(set) var lostWords = ""
+
     @ObservationIgnored let ears: Ears
     /// A committed sentence: the request, or the correction, to run. `explicit`: Talk again or "Stop listening and send"
     /// committed it (`ListenState.Heard`). `mode`: the voice mode of the session that heard it, which a sentence committed
@@ -144,6 +151,12 @@ final class Listener {
             }
         }
         Task { [weak self, ears] in
+            for await event in ears.voice {
+                guard let self else { return }
+                self.clock.heard(event, wordsShowing: !self.state.partial.isEmpty)
+            }
+        }
+        Task { [weak self, ears] in
             for await event in ears.soundEvents {
                 guard let self else { return }
                 self.handleSoundEvent(event)
@@ -222,6 +235,7 @@ final class Listener {
         if let problem = speechAvailabilityProblem() { return problem }
         sessionMode = settings.app.voiceMode
         guard let id = state.open(staysOpen: sessionMode.staysOpen) else { return nil }
+        clock = SentenceClock()
         dictating = false
         timer.reset()
         heardWords = false
@@ -362,9 +376,11 @@ final class Listener {
         case .close: break
         }
         for await event in stream {
+            let showing = state.partial
             let heard = state.take(event, from: id)
             if case .sentence(let sentence, let explicit) = heard {
                 cancelSteadyCheck()
+                said = clock.finished()
                 if isDictation {
                     let isFinal = !(state.session == id && state.micLive)
                     if isFinal {
@@ -397,6 +413,8 @@ final class Listener {
                 continue
             }
             if heard == .wordsLost {
+                _ = clock.finished()
+                lostWords = showing
                 // Words said again are planned again: the plan made for these goes (`onWordsLost`).
                 cancelSteadyCheck()
                 timer.reset()

@@ -11,20 +11,27 @@ import SuperdiveCore
 /// A microphone the test feeds; nothing is captured.
 private actor FedMicrophone: AudioCaptureSource {
     private var chunks: AsyncStream<Data>.Continuation?
+    private var voice: AsyncStream<VoiceActivity>.Continuation?
 
     func start() async throws -> AudioCapture {
         stop()
         let (chunkStream, chunks) = AsyncStream.makeStream(of: Data.self)
         let (levels, levelSink) = AsyncStream.makeStream(of: Float.self, bufferingPolicy: .bufferingNewest(1))
+        let (voiceStream, voice) = AsyncStream.makeStream(of: VoiceActivity.self)
         levelSink.finish()
         self.chunks = chunks
-        return AudioCapture(chunks: chunkStream, levels: levels)
+        self.voice = voice
+        return AudioCapture(chunks: chunkStream, levels: levels, voice: voiceStream)
     }
 
     func stop() {
         chunks?.finish()
         chunks = nil
+        voice?.finish()
+        voice = nil
     }
+
+    func signal(_ event: VoiceActivity) { voice?.yield(event) }
 
     func feed() { chunks?.yield(Data(repeating: 1, count: 1280)) }
 }
@@ -96,6 +103,8 @@ private final class Heard {
     var ends = 0
     var systemStops = 0
     var wordsLost = 0
+    var said: [SentenceClock.Said] = []
+    var lost: [String] = []
 }
 
 @MainActor
@@ -125,7 +134,8 @@ private func soon(_ condition: () async -> Bool) async -> Bool {
         // A made-up key from the environment the store is given; nothing reaches ElevenLabs.
         let keys = KeyStore(secrets: MemorySecrets(), environment: ["ELEVENLABS_API_KEY": "test-only"], devFiles: [])
         listener = Listener(ears: ears, keys: keys, settings: store, apps: NoApps())
-        listener.onSentence = { [heard] in
+        listener.onSentence = { [heard, listener] in
+            heard.said.append(listener.said)
             heard.sentences.append(($0, $1))
             heard.modes.append($2)
         }
@@ -134,7 +144,10 @@ private func soon(_ condition: () async -> Bool) async -> Bool {
             heard.problems.append($0)
         }
         listener.onSystemStop = { [heard] in heard.systemStops += 1 }
-        listener.onWordsLost = { [heard] in heard.wordsLost += 1 }
+        listener.onWordsLost = { [heard, listener] in
+            heard.lost.append(listener.lostWords)
+            heard.wordsLost += 1
+        }
     }
 
     /// Talk, then the first speech opens the socket.
@@ -159,6 +172,34 @@ private func soon(_ condition: () async -> Bool) async -> Bool {
         #expect(await soon { heard.sentences.count == 2 }, "a follow-up is heard, not dropped")
         #expect(heard.sentences.map(\.1) == [false, false], "heard on its own: checked before it runs")
         #expect(heard.ends == 0)
+        _ = listener.stop()
+    }
+
+    @Test func aSentenceComesWithWhenItWasBegun() async throws {
+        // What makes a sentence an answer to the review card on screen, and not to one before it.
+        let socket = try await openAndConnect()
+        let first = ContinuousClock.now
+        await mic.signal(.speechStarted(at: first))
+        await mic.signal(.speechStopped(at: first + .milliseconds(600)))
+        // The voice and the words come by different ways: the voice is long there when the words are.
+        try await Task.sleep(for: Starved.lag)
+        await socket.say(.committed("Send it."))
+        #expect(await soon { heard.said.count == 1 })
+        #expect(heard.said == [.init(began: first, alone: true)])
+        // Words with no voice heard for them: nobody knows when they were said, so they answer no card.
+        await socket.say(.committed("Send it."))
+        #expect(await soon { heard.said.count == 2 })
+        #expect(heard.said.last?.began == nil)
+        _ = listener.stop()
+    }
+
+    @Test func wordsThatAreLostAreStillReadForANo() async throws {
+        let socket = try await openAndConnect()
+        await socket.say(.partial("no don't"))
+        #expect(await soon { listener.partialTranscript == "no don't" })
+        await socket.drop()
+        #expect(await soon { heard.wordsLost > 0 })
+        #expect(heard.lost.first == "no don't")
         _ = listener.stop()
     }
 

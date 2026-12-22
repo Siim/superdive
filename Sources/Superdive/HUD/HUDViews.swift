@@ -591,11 +591,12 @@ struct StripLine: View {
             case .needsYou:
                 Text("Needs you").font(.system(size: 13, weight: .semibold)).foregroundStyle(HUDColor.warn)
             case .paused:
-                // U3: "Paused · You're in control"
-                HStack(spacing: 5) {
-                    Text(HUDCopy.pill(.paused)).font(.system(size: 13, weight: .semibold)).foregroundStyle(HUDColor.foreground)
+                // U3: "Paused · You're in control", or "Paused: you clicked in Mail"
+                HStack(spacing: model.showsPauseReason ? 4 : 5) {
+                    Text(HUDCopy.pill(.paused) + (model.showsPauseReason ? ":" : ""))
+                        .font(.system(size: 13, weight: .semibold)).foregroundStyle(HUDColor.foreground)
                         .fixedSize()
-                    Text("·").foregroundStyle(HUDColor.faint)
+                    if !model.showsPauseReason { Text("·").foregroundStyle(HUDColor.faint) }
                     // A notice or held review stands out from the usual line.
                     Text(model.stripText)
                         .foregroundStyle((model.session.notice != nil || model.hasHeldReview) ? HUDColor.warn : HUDColor.secondary)
@@ -929,7 +930,21 @@ struct ReviewCard: View {
                     )
                 )
                 if let countdown = model.countdown {
-                    CountdownBar(verb: review.countdownVerb, deadline: countdown.deadline, total: countdown.total)
+                    if model.countdownLeft != nil {
+                        Text(HUDCopy.countdownHeld)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(HUDColor.warn)
+                    } else {
+                        CountdownBar(verb: review.countdownVerb, deadline: countdown.deadline, total: countdown.total)
+                    }
+                }
+                if let line = model.reviewVoiceLine {
+                    Text(line)
+                        .font(.system(size: 12))
+                        .foregroundStyle(HUDColor.secondary)
+                        .lineLimit(2)
+                        .truncationMode(.head)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 if let notice = model.session.notice, !notice.isEmpty {
                     Text(notice)

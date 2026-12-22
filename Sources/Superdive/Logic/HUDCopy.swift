@@ -23,6 +23,71 @@ enum HUDCopy {
     static let paused = "You're in control."
     static let pausedDetail = "Superdive will look at the screen again before it continues."
     static let pausedReviewWaiting = "Review waiting — Resume to answer"
+
+    /// What paused the task, after "Paused: ". Nil when there is nothing to say beyond "You're in control.". `app`: where
+    /// the user clicked, scrolled or typed, when known.
+    static func pauseReason(_ cause: DiagnosticPauseCause, app: String? = nil) -> String? {
+        let place = nonEmpty(app).map { " in \($0)" } ?? ""
+        return switch cause {
+        case .moved: "you moved the mouse"
+        case .clicked: "you clicked\(place)"
+        case .dragged: "you dragged something\(place)"
+        case .scrolled: "you scrolled\(place)"
+        case .key: place.isEmpty ? "you pressed a key" : "you typed\(place)"
+        case .modifier: "you pressed a key\(place)"
+        case .appActivated: nonEmpty(app).map { "you went to \($0)" } ?? "you went to the app it works in"
+        case .asked: "you asked it to wait"
+        case .passwordField: "a password field is open"
+        case .correcting, .locked, .other: nil
+        }
+    }
+
+    /// "Paused: you clicked in Mail", as announced.
+    static func paused(_ reason: String?) -> String {
+        reason.map { "Paused: \($0)." } ?? "Paused. \(paused)"
+    }
+
+    // MARK: Review cards by voice
+
+    /// The line on a review card that says how to answer it by voice. Nil when voice can't answer now: the open mic is
+    /// muted, so Talk opens it first and the line comes with it.
+    static func reviewHint(_ card: SpokenReview, mode: VoiceMode, micLive: Bool, estonian: Bool) -> String? {
+        guard micLive || mode == .pushToTalk else { return nil }
+        let words = card.words(estonian: estonian)
+        let lead = micLive ? "Say" : "Press Talk and say"
+        if let hand = card.hand { return "\(needsClick(hand)) \(lead) “\(words.decline)” to cancel." }
+        let approve = mode == .wakePhrase ? "Superdive, \(words.approve)" : words.approve
+        return "\(lead) “\(approve)” or “\(words.decline)”"
+    }
+
+    /// Why voice can't approve a card.
+    static func needsClick(_ hand: ReviewHand) -> String {
+        switch hand {
+        case .payment: "Paying needs a click."
+        case .severalItems: "Deleting several items needs a click."
+        case .sensitiveApp: "This app needs a click for every step."
+        case .offScope: "You didn't ask for this step, so it needs a click."
+        case .secret: "This holds sensitive data, so it needs a click."
+        case .call: "Calling someone needs a click."
+        case .askedForYou: "This task wasn't started by you just now, so it needs a click."
+        }
+    }
+
+    static let answerOnCall = "You're on a call, so that may not have been for Superdive. Click to approve."
+    static let listeningForAnswer = "Listening…"
+    /// The countdown, while someone is talking.
+    static let countdownHeld = "Waiting while you talk"
+
+    static func sayAgain(_ words: String) -> String { "Didn't count that one. Say just “\(words)” again, or click." }
+    static func sayToApprove(_ words: String) -> String { "Say just “\(words)” to go ahead." }
+
+    /// Said when something else was said while a card that voice can answer waited.
+    static func answerFirst(_ card: SpokenReview) -> String {
+        guard card.hand == nil else { return VoiceRouting.reviewWaitingNotice }
+        let words = card.words(estonian: false)
+        return "Answer the card first: say “\(words.approve)” or “\(words.decline)”, or click. Then say that again."
+    }
+
     static let showReview = "Show review"
     static let correctionPrompt = "What should change?"
     static let correctionPlaceholder = "Type a correction…"

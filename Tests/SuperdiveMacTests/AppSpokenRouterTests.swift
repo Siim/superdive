@@ -57,6 +57,12 @@ private final class FakeHost: SpokenRouterHost {
     var origins: [RequestOrigin] = []
     var calls: [String] = []
     var gateEvents: [(result: DiagnosticVoiceGateResult, probability: Double?)] = []
+    /// The card on screen, when voice can answer it.
+    var spokenReview: SpokenReview? { didSet { reviewWaiting = spokenReview != nil } }
+    var speakersUnprotected = false
+    /// When Superdive last stopped talking.
+    var spokeUntil: ContinuousClock.Instant?
+    var answers: [String] = []
 
     init(jev: FakeJev?) {
         if let jev { addressee = { context in await jev.answer(context) } }
@@ -66,6 +72,13 @@ private final class FakeHost: SpokenRouterHost {
     func recordVoiceGate(result: DiagnosticVoiceGateResult, probability: Double?, context: AddressContext) {
         gateEvents.append((result, probability))
     }
+
+    func superdiveSpoke(since began: ContinuousClock.Instant) -> Bool { spokeUntil.map { $0 >= began } ?? false }
+    func answerReview(_ approved: Bool, request: Int) {
+        answers.append("\(approved) \(request)")
+        spokenReview = nil
+    }
+    func stopCountdown() { calls.append("stopCountdown") }
 
     func stopTask() { calls.append("stopTask") }
     func pauseTask() { calls.append("pauseTask") }
@@ -849,5 +862,201 @@ private func until(_ condition: () async -> Bool) async {
         await localRouter.settled()
         #expect(localHost.runs.last == .newTask("Kopeeri."))
         #expect(await localJev.asked == ["scroll down", "kopeeri"])
+    }
+}
+
+/// A review card answered by voice, through the router that hears everything else (`SpokenReview`).
+@MainActor
+@Suite struct SpokenReviewRouterTests {
+    private let clock = TestClock()
+    private let jev = FakeJev(["Send it.": 0.9, "Open Notes.": 0.92, "What time is dinner?": 0.12, "Change the subject first.": 0.9])
+    private let host: FakeHost
+    private let router: SpokenRouter
+
+    init() {
+        host = FakeHost(jev: jev)
+        router = SpokenRouter(now: { [clock] in clock.now })
+        router.host = host
+        host.taskRunning = true
+        host.noTask = false
+    }
+
+    private func show(_ request: Int = 1, verb: SpokenReview.Verb = .send, hand: ReviewHand? = nil) {
+        host.spokenReview = SpokenReview(request: request, verb: verb, hand: hand, shownAt: clock.now)
+    }
+
+    /// Says `sentence`, begun `after` the clock's now, committed when it ends.
+    private func say(_ sentence: String, after: Duration = .seconds(2), alone: Bool = true, explicit: Bool = false,
+                     mode: VoiceMode = .openMic) async {
+        let began = clock.now + after
+        clock.advance(after + .milliseconds(600))
+        router.heard(sentence, explicit: explicit, mode: mode, said: .init(began: began, alone: alone))
+        await router.settled()
+    }
+
+    @Test func theCardsWordsAnswerItAtOnce() async {
+        show(7)
+        await say("Send it.")
+        #expect(host.answers == ["true 7"])
+        #expect(await jev.asked.isEmpty, "no check, no wait")
+        #expect(host.runs.isEmpty, "never a correction too")
+        #expect(host.gateEvents.map(\.result) == [.approvedReview])
+        show(8)
+        await say("No.")
+        #expect(host.answers == ["true 7", "false 8"])
+        #expect(host.gateEvents.map(\.result) == [.approvedReview, .declinedReview])
+        #expect(!host.calls.contains("stopTask") && !host.calls.contains { $0.hasPrefix("notice") })
+    }
+
+    @Test func inEstonianToo() async {
+        show(1)
+        await say("Saada ära.")
+        show(2)
+        await say("Ei, ära saada.")
+        #expect(host.answers == ["true 1", "false 2"])
+    }
+
+    @Test func aSentenceBegunBeforeTheCardAnswersNothing() async {
+        // The transcript lands two seconds after the card, of words said before it: to someone, or to the last card.
+        let began = clock.now
+        clock.advance(.seconds(1))
+        show(4)
+        clock.advance(.seconds(2))
+        router.heard("Send it.", explicit: false, mode: .openMic, said: .init(began: began, alone: true))
+        router.heard("No.", explicit: false, mode: .openMic, said: .init(began: began, alone: true))
+        await router.settled()
+        #expect(host.answers.isEmpty)
+        #expect(host.runs.isEmpty)
+        #expect(host.calls.contains("stopCountdown"), "a no, whenever it was said, ends the countdown")
+        // Said again, it counts.
+        await say("Send it.")
+        #expect(host.answers == ["true 4"])
+    }
+
+    @Test func aLateAnswerToTheLastCardNeverAnswersTheNext() async {
+        show(1)
+        let began = clock.now + .seconds(2)
+        clock.advance(.seconds(3))
+        // Clicked meanwhile; the next card is up when the words arrive.
+        host.answerReview(true, request: 1)
+        show(2)
+        clock.advance(.milliseconds(500))
+        router.heard("Send it.", explicit: false, mode: .openMic, said: .init(began: began, alone: true))
+        await router.settled()
+        #expect(host.answers == ["true 1"], "card 2 still waits")
+        #expect(host.spokenReview?.request == 2)
+    }
+
+    @Test func theAnswerGoesToTheCardItWasReadWith() async {
+        show(5)
+        let card = host.spokenReview
+        await say("Approve.")
+        #expect(host.answers == ["true \(card?.request ?? 0)"])
+        // With no card up, the same words are any other sentence.
+        await say("Send it.")
+        #expect(host.answers.count == 1)
+        #expect(host.runs == [.correct("Send it.")])
+    }
+
+    @Test func wordsHeardWhileSuperdiveSpokeAreNotAnAnswer() async {
+        show()
+        host.spokeUntil = clock.now + .seconds(3)
+        await say("Send it.")
+        #expect(host.answers.isEmpty)
+        await say("Send it.", after: .seconds(3))
+        #expect(host.answers == ["true 1"])
+    }
+
+    @Test func theComputersOwnAudioIsNotAnAnswer() async {
+        show()
+        host.speakersUnprotected = true
+        await say("Send it.")
+        await say("No.")
+        #expect(host.answers.isEmpty)
+        #expect(host.runs.isEmpty)
+        #expect(host.calls.filter { $0.hasPrefix("notice") }.count == 2, "each time the card says what to do")
+        #expect(host.calls.contains("stopCountdown"))
+        await say("Send it.", mode: .pushToTalk)
+        #expect(host.answers == ["true 1"], "with Talk pressed it is the user's")
+    }
+
+    @Test func pushToTalkAnswersTheCard() async {
+        show(1)
+        await say("Send it.", mode: .pushToTalk)
+        show(2)
+        await say("Ära saada.", mode: .pushToTalk)
+        #expect(host.answers == ["true 1", "false 2"])
+        show(3)
+        await say("Change the subject first.", mode: .pushToTalk)
+        #expect(host.answers.count == 2)
+        #expect(host.runs == [.correct("Change the subject first.")], "said with Talk, it corrects the task as it did before")
+    }
+
+    @Test func whatNeedsAClickIsOnlyDeclinedByVoice() async {
+        show(1, verb: .other, hand: .payment)
+        await say("Approve.")
+        await say("Approve.", explicit: true)
+        #expect(host.answers.isEmpty)
+        #expect(host.calls.contains("notice Paying needs a click."))
+        await say("No.")
+        #expect(host.answers == ["false 1"])
+    }
+
+    @Test func somethingElseGoesTheWayItDidAndEndsTheCountdown() async {
+        show()
+        await say("What time is dinner?")
+        #expect(host.answers.isEmpty && host.runs.isEmpty)
+        #expect(await jev.asked == ["What time is dinner?"], "checked like any sentence")
+        #expect(!host.calls.contains("stopCountdown"), "said to someone else, it changes nothing")
+        await say("Open Notes.")
+        #expect(host.runs.isEmpty, "a request waits until the card is answered")
+        #expect(host.calls.contains("stopCountdown"), "the user is talking to Superdive: nothing goes ahead by itself")
+        #expect(host.calls.contains("notice Answer the card first: say “send it” or “no”, or click. Then say that again."))
+        #expect(host.spokenReview != nil, "and the card stays")
+    }
+
+    @Test func stopAndCancelKeepWorking() async {
+        show()
+        await say("Stop.")
+        #expect(host.calls.contains("stopTask"))
+        #expect(host.answers.isEmpty)
+        // "Cancel", begun before the card could be read: it still stops the task, as it does with no card.
+        host.calls = []
+        show(2)
+        await say("Cancel.", after: .milliseconds(100))
+        #expect(host.calls.contains("stopTask"))
+        #expect(host.answers.isEmpty)
+    }
+
+    @Test func aSentenceStillBeingCheckedKeepsAnApprovalBack() async {
+        show()
+        await jev.hold()
+        router.heard("What time is dinner?", explicit: false, mode: .openMic, said: .init(began: clock.now + .seconds(1), alone: true))
+        await until { await jev.asked.count == 1 }
+        clock.advance(.seconds(4))
+        router.heard("Send it.", explicit: false, mode: .openMic, said: .init(began: clock.now, alone: true))
+        #expect(host.answers.isEmpty, "what was said before it may change what it means")
+        router.heard("No.", explicit: false, mode: .openMic, said: .init(began: clock.now, alone: true))
+        #expect(host.answers == ["false 1"], "a no doesn't wait")
+        await jev.release()
+        await router.settled()
+    }
+
+    @Test func turnedOffNothingChanges() async {
+        // The host has no card to answer by voice: what was said is what it was before.
+        host.reviewWaiting = true
+        await say("Open Notes.")
+        #expect(host.answers.isEmpty && host.runs.isEmpty)
+        #expect(host.calls.contains("notice \(VoiceRouting.reviewWaitingNotice)"))
+        await say("Send it.")
+        #expect(host.answers.isEmpty && host.runs.isEmpty)
+    }
+
+    @Test func withTheWakePhraseOnlyANamedYesCounts() async {
+        show()
+        await say("Send it.", mode: .wakePhrase)
+        #expect(host.answers.isEmpty)
+        await say("Superdive, send it.", mode: .wakePhrase)
+        #expect(host.answers == ["true 1"])
     }
 }

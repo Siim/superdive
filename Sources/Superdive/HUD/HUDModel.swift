@@ -162,6 +162,11 @@ final class HUDModel {
             }
         }
     }
+    /// Seconds the countdown had left when someone began to talk: it stands still until they have finished. Nil while it
+    /// runs, and with none.
+    private(set) var countdownLeft: Double?
+    /// The card on screen, as voice can answer it. Nil with no card, and with a session that takes no spoken answers.
+    private(set) var spokenReview: SpokenReview?
     /// True while paused after stepping away from a waiting review card, so Resume shows the card again.
     private(set) var hasHeldReview = false
     private(set) var teachLabel: String?
@@ -426,7 +431,8 @@ final class HUDModel {
 
     var phase: HUDPhase {
         if session.isDictating { return .listening }
-        if session.micLive, !session.micStaysOpen { return .listening }
+        // Push to talk during a review is the answer to the card, which stays up to be answered.
+        if session.micLive, !session.micStaysOpen, !(answersByVoice && taskPhase == .needsYou) { return .listening }
         if isComposing, !isTaskActive { return .composing }
         // From the mic closing (or the text field) to the task's first state: Planning, not a blink of nothing.
         if isStartingTask { return .planning }
@@ -593,6 +599,21 @@ final class HUDModel {
         return ReviewSummary.bringForward(step: request.step, app: request.app, reason: request.reason)
     }
 
+    /// The card on screen takes spoken answers.
+    private var answersByVoice: Bool { settings.app.voiceReviews && spokenReview != nil }
+
+    /// The card's line about answering by voice: the words being said, or the words that work ("Say “send it” or “no”").
+    /// Nil when voice can't answer it now.
+    var reviewVoiceLine: String? {
+        guard answersByVoice, let card = spokenReview else { return nil }
+        if session.micLive, !session.partialTranscript.isEmpty { return "“\(session.partialTranscript)”" }
+        let mode: VoiceMode = session.micLive && !session.micStaysOpen ? .pushToTalk : settings.app.voiceMode
+        let hint = HUDCopy.reviewHint(card, mode: mode, micLive: session.micLive,
+                                      estonian: VoiceRouting.languageCode(setting: settings.app.voiceLanguage) == "et")
+        guard session.micLive, !session.micStaysOpen, let hint else { return hint }
+        return "\(HUDCopy.listeningForAnswer) \(hint)"
+    }
+
     var outcomeText: String {
         outcome.map { HUDCopy.outcome($0, backgroundApp: backgroundTarget?.app.name) } ?? ""
     }
@@ -644,7 +665,7 @@ final class HUDModel {
         case .needsYou:
             return activeReview?.title ?? "Needs you"
         case .paused:
-            return session.notice ?? (hasHeldReview ? HUDCopy.pausedReviewWaiting : HUDCopy.paused)
+            return session.notice ?? (hasHeldReview ? HUDCopy.pausedReviewWaiting : session.pauseReason ?? HUDCopy.paused)
         case .teach:
             return teachLabel ?? HUDCopy.yourTurn
         case .done:
@@ -676,6 +697,9 @@ final class HUDModel {
         }
         return (HUDCopy.listening, words, false)
     }
+
+    /// The paused strip says what paused the task ("Paused: you clicked in Mail"), not a notice or that it is the user's.
+    var showsPauseReason: Bool { session.notice == nil && !hasHeldReview && session.pauseReason != nil }
 
     var progressText: String? {
         guard let plan, plan.steps.count > 1, let currentIndex else { return nil }
@@ -868,7 +892,11 @@ final class HUDModel {
         } else if hasHeldReview {
             hasHeldReview = false
         }
-        if state != .confirming, review != nil, state != .paused { clearReview() }
+        if state != .confirming, review != nil || spokenReview != nil, state != .paused { clearReview() }
+        if state == .confirming, review == nil, let request = session.foregroundRequest {
+            let card = ReviewSummary.bringForward(step: request.step, app: request.app, reason: request.reason)
+            showSpokenReview(card, step: request.step, bringsForward: true)
+        }
         // Idle after a finished task keeps the outcome on screen until dismissed.
         if state == .idle, outcome != nil { return }
         let now = ContinuousClock.now
@@ -954,16 +982,66 @@ final class HUDModel {
         if backgroundTarget == nil, case .countdown(let duration) = session.confirmMode,
            nextReview.sensitiveFindings.isEmpty {
             let seconds = Double(duration.components.seconds) + Double(duration.components.attoseconds) / 1e18
-            countdown = (Date().addingTimeInterval(seconds), seconds)
-            countdownTask = Task { [weak self] in
-                try? await Task.sleep(for: duration)
-                guard !Task.isCancelled, let self, self.review != nil else { return }
-                self.answer(true)
-            }
+            countDown(seconds, of: seconds)
+            if session.hearsSpeech { holdCountdown(true) }
         } else {
             countdown = nil
+            countdownLeft = nil
         }
+        showSpokenReview(nextReview, step: step)
         Announcer.announce("Needs you. \(nextReview.title)")
+    }
+
+    /// The card for `summary` is on screen from now on, and takes answers by voice.
+    private func showSpokenReview(_ summary: ReviewSummary, step: Step, bringsForward: Bool = false) {
+        spokenReview = session.reviewRequest.map {
+            SpokenReview(request: $0, summary: summary, step: step, hand: session.reviewHand, bringsForward: bringsForward,
+                         place: session.reviewPlace, shownAt: now())
+        }
+    }
+
+    // MARK: Countdown
+
+    /// How long after a countdown ran out a voice that began before it is waited for: the microphone's gate and its
+    /// buffers take this long to report it, and a "no" is never beaten by the timer.
+    @ObservationIgnored var voiceLag: Duration = .milliseconds(300)
+    /// A countdown that was held while someone talked runs at least this long afterwards.
+    static let countdownAfterSpeech = 2.0
+
+    private func countDown(_ seconds: Double, of total: Double) {
+        countdownTask?.cancel()
+        countdownLeft = nil
+        countdown = (Date().addingTimeInterval(seconds), total)
+        countdownTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(seconds))
+            if !Task.isCancelled, let self, self.session.micLive, self.settings.app.voiceReviews {
+                try? await Task.sleep(for: self.voiceLag)
+            }
+            guard !Task.isCancelled, let self, self.review != nil, self.countdownLeft == nil else { return }
+            self.answer(true)
+        }
+    }
+
+    /// Someone began to talk (`held`), or has finished: the countdown stands still meanwhile, so what they say about the
+    /// step always comes before it.
+    func holdCountdown(_ held: Bool) {
+        if held {
+            guard let countdown, countdownLeft == nil else { return }
+            countdownTask?.cancel()
+            countdownTask = nil
+            countdownLeft = max(0, countdown.deadline.timeIntervalSinceNow)
+        } else if let left = countdownLeft, let total = countdown?.total {
+            let next = max(left, Self.countdownAfterSpeech)
+            countDown(next, of: max(total, next))
+        }
+    }
+
+    /// What was said makes going ahead by itself wrong: the card stays, and waits for an answer.
+    func stopCountdown() {
+        countdownTask?.cancel()
+        countdownTask = nil
+        countdown = nil
+        countdownLeft = nil
     }
 
     /// Approve or cancel the risky step or bring-forward request. Escape and Cancel decline; nothing approves by keyboard.
@@ -977,10 +1055,9 @@ final class HUDModel {
     }
 
     private func clearReview() {
-        countdownTask?.cancel()
-        countdownTask = nil
-        countdown = nil
+        stopCountdown()
         if review != nil { review = nil }
+        if spokenReview != nil { spokenReview = nil }
         clearPreview()
     }
 
@@ -1641,7 +1718,7 @@ final class HUDModel {
         case .listening: Announcer.announce(isDictating ? "Dictating…" : (isTaskActive ? HUDCopy.correctionPrompt : HUDCopy.listening))
         case .acting: Announcer.announce("Acting. \(stripText(for: phase))")
         case .teach: Announcer.announce(HUDCopy.teach(stripText(for: phase)))
-        case .paused: Announcer.announce("Paused. \(hasHeldReview ? HUDCopy.pausedReviewWaiting : HUDCopy.paused)")
+        case .paused: Announcer.announce(hasHeldReview ? "Paused. \(HUDCopy.pausedReviewWaiting)" : HUDCopy.paused(session.pauseReason))
         case .done: Announcer.announce(reply.map { "Done. \($0)" } ?? outcomeText)
         default: Announcer.announce(stripText(for: phase))
         }

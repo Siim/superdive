@@ -1,6 +1,7 @@
 import Synchronization
 import protocol SuperdiveCore.ActionGuard
 import enum SuperdiveCore.ConfirmMode
+import enum SuperdiveCore.ReviewHand
 import struct SuperdiveCore.Step
 
 /// A background step asking to bring its target app to the front (`ActionGuard.allowForeground`).
@@ -28,6 +29,8 @@ final class ReviewGate: ActionGuard, Sendable {
         var asked = 0
         var mode = ConfirmMode.explicit
         var modes: [Int: ConfirmMode] = [:]
+        /// Why only a click approves a request, by its number. None for a request asked without saying (`ReviewHand`).
+        var hands: [Int: ReviewHand] = [:]
         /// Maps 1-based `confirm(_:mode:)` sequence index to `(requestNumber, mode)` so `allowForeground`
         /// requests (even if pre-cancelled before notifying the session) can never desync future `.confirm` reviews.
         var confirmRequests: [(number: Int, mode: ConfirmMode)] = []
@@ -53,14 +56,18 @@ final class ReviewGate: ActionGuard, Sendable {
     }
 
     func confirm(_ step: Step, mode: ConfirmMode) async -> Bool {
-        await ask(mode: mode, bringForward: nil)
+        await confirm(step, mode: mode, hand: nil)
+    }
+
+    func confirm(_ step: Step, mode: ConfirmMode, hand: ReviewHand?) async -> Bool {
+        await ask(mode: mode, hand: hand, bringForward: nil)
     }
 
     func allowForeground(_ step: Step, app: String, reason: String) async -> Bool {
         await ask(mode: .explicit, bringForward: ForegroundRequest(step: step, app: app, reason: reason))
     }
 
-    private func ask(mode: ConfirmMode, bringForward: ForegroundRequest?) async -> Bool {
+    private func ask(mode: ConfirmMode, hand: ReviewHand? = nil, bringForward: ForegroundRequest?) async -> Bool {
         let number = state.withLock { state in
             state.started += 1
             return state.started
@@ -74,6 +81,7 @@ final class ReviewGate: ActionGuard, Sendable {
                     state.asked = number
                     state.mode = mode
                     state.modes[number] = mode
+                    state.hands[number] = hand
                     if bringForward == nil {
                         state.confirmRequests.append((number: number, mode: mode))
                     }
@@ -111,6 +119,11 @@ final class ReviewGate: ActionGuard, Sendable {
             if let recorded = state.modes[number] { return recorded }
             return state.asked >= number ? state.mode : nil
         }
+    }
+
+    /// Why only a click approves the `number`th request (from 1). Nil when voice may too.
+    func hand(ofRequest number: Int) -> ReviewHand? {
+        state.withLock { $0.hands[number] }
     }
 
     /// The `(number, mode)` of the `confirmNumber`th `confirm(_:mode:)` call (from 1), unaffected by any interleaved

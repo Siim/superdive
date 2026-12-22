@@ -189,6 +189,18 @@ import Testing
         #expect(saved.autoResume && saved.autoResumeSeconds == 5)
     }
 
+    @Test func answeringCardsByVoiceIsOnUnlessTurnedOff() throws {
+        #expect(AppPreferences().voiceReviews)
+        // Preferences saved before the setting existed, or that can't be read, keep the default and lose nothing else.
+        for json in [#"{"showDebugStrip": true}"#, #"{"showDebugStrip": true, "voiceReviews": "maybe"}"#] {
+            let older = try JSONDecoder().decode(AppPreferences.self, from: Data(json.utf8))
+            #expect(older.voiceReviews && older.showDebugStrip)
+        }
+        var off = AppPreferences()
+        off.voiceReviews = false
+        #expect(try JSONDecoder().decode(AppPreferences.self, from: JSONEncoder().encode(off)).voiceReviews == false)
+    }
+
     @Test func thePausedStripCountsDown() {
         #expect(HUDCopy.resuming(in: 3) == "Going on in 3 s. Click or press a key to stay in control.")
         #expect(HUDCopy.resuming(in: 0) == "Going on in 1 s. Click or press a key to stay in control.")
