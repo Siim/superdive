@@ -180,6 +180,9 @@ public final class TakeoverMonitor: Sendable {
     /// The input that last took over from a task that was acting (not input while it was paused already), since `start`.
     public var lastTakeover: Takeover? { state.withLock { $0.lastTakeover } }
 
+    /// What the user's newest takeover was, also one while the task was paused already (`lastTakeover` is what paused it).
+    public var lastCause: DiagnosticPauseCause? { state.withLock { $0.filter.lastCause } }
+
     /// Called as a nudge of the mouse begins, on the tap's thread, once the brake holds: the pointer is the user's until
     /// the hand rests.
     public var onNudge: Callback? {

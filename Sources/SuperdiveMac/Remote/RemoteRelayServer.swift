@@ -327,6 +327,7 @@ public struct RemoteHTTPResponse: Sendable, Equatable {
         case 403: "Forbidden"
         case 404: "Not Found"
         case 405: "Method Not Allowed"
+        case 409: "Conflict"
         case 413: "Payload Too Large"
         case 500: "Internal Server Error"
         case 503: "Service Unavailable"
@@ -341,13 +342,15 @@ public struct RemoteHTTPResponse: Sendable, Equatable {
 public struct RemoteRelayHandlers: Sendable {
     public var status: @Sendable () async -> RemoteMacStatus
     public var command: @Sendable (RemoteCommandRequest) async -> RemoteCommandResponse
-    public var control: @Sendable (RemoteControlAction) async -> RemoteMacStatus
+    /// Throws when the action can't be taken now: the phone gets the error's words instead of a status, so it never says
+    /// that it approved something it didn't.
+    public var control: @Sendable (RemoteControlRequest) async throws -> RemoteMacStatus
     public var allowRemoteApproval: @Sendable () async -> Bool
 
     public init(
         status: @escaping @Sendable () async -> RemoteMacStatus,
         command: @escaping @Sendable (RemoteCommandRequest) async -> RemoteCommandResponse,
-        control: @escaping @Sendable (RemoteControlAction) async -> RemoteMacStatus,
+        control: @escaping @Sendable (RemoteControlRequest) async throws -> RemoteMacStatus,
         allowRemoteApproval: @escaping @Sendable () async -> Bool = { false }
     ) {
         self.status = status
@@ -746,8 +749,11 @@ public actor RemoteRelayServer {
                 return .error("Approving from the phone is off. Turn it on in Superdive's Settings on your Mac, under CarPlay & iPhone Remote.", statusCode: 403)
             }
         }
-        let status = await handlers.control(controlRequest.action)
-        return .json(status, statusCode: 200)
+        do {
+            return .json(try await handlers.control(controlRequest), statusCode: 200)
+        } catch {
+            return .error((error as? SuperdiveError)?.description ?? "The Mac couldn't do that now.", statusCode: 409)
+        }
     }
 
     private func isAuthorized(_ raw: RemoteHTTPRequest) -> Bool {

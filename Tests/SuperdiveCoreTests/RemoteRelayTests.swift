@@ -452,6 +452,31 @@ private func parseJSONObject(_ data: Data?) throws -> [String: Any] {
         #expect(status.state == "idle")
     }
 
+    @Test func anAnswerNamesTheCardAndTheMacsNoIsShownAsItSaidIt() async throws {
+        let taken = MockRemoteHTTPTransport { request in
+            let body = try parseJSONObject(request.httpBody)
+            #expect(body["review"] as? String == "a1-7")
+            return (200, #"{"machineName":"Mac","state":"acting","updatedAt":"2026-12-16T14:32:00Z","t3CodeConnected":false}"#)
+        }
+        _ = try await RemoteRelayClient(transport: taken)
+            .sendControl(.approve, review: "a1-7", serverURL: baseURL, bearerToken: "bearer_ctrl")
+
+        let refused = MockRemoteHTTPTransport { _ in (409, #"{"error":"Your Mac shows another card now."}"#) }
+        await #expect(throws: SuperdiveError.refused("Your Mac shows another card now.")) {
+            try await RemoteRelayClient(transport: refused)
+                .sendControl(.approve, review: "a1-7", serverURL: baseURL, bearerToken: "bearer_ctrl")
+        }
+    }
+
+    /// The Mac and the phone are updated at different times: neither side's older messages stop working.
+    @Test func cardsAndAnswersWithoutANumberStillDecode() throws {
+        let review = try JSONDecoder().decode(RemotePendingReview.self, from: Data(#"{"summary":"Send email"}"#.utf8))
+        #expect(review == RemotePendingReview(summary: "Send email") && review.id == nil)
+        let answer = try JSONDecoder().decode(RemoteControlRequest.self, from: Data(#"{"action":"decline"}"#.utf8))
+        #expect(answer == RemoteControlRequest(action: .decline))
+        #expect(try parseJSONObject(try JSONEncoder().encode(RemoteControlRequest(action: .pause))).count == 1)
+    }
+
     @Test func healthChecksEndpointWithoutAuthAndHandlesHealthyAndUnhealthyResponses() async throws {
         let okTransport = MockRemoteHTTPTransport { request in
             #expect(request.httpMethod == "GET")

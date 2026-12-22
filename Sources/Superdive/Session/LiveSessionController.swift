@@ -49,6 +49,7 @@ import protocol SuperdiveCore.HarnessBrain
 import enum SuperdiveCore.KeepFocusMode
 import enum SuperdiveCore.LaterGrammar
 import enum SuperdiveCore.MacCommand
+import protocol SuperdiveCore.MacControl
 import enum SuperdiveCore.MemoryCommand
 import protocol SuperdiveCore.MemoryStoring
 import struct SuperdiveCore.OnScreenTextStyle
@@ -238,8 +239,13 @@ final class LiveSessionController: SessionController {
     /// The task (`tasksStarted`) that the user last let see a hidden app.
     @ObservationIgnored private var taskShownHiddenApp: Int?
     @ObservationIgnored private let forgetSavedSteps: @Sendable ([HiddenApp]) async -> Void
+    /// What captures the screen instead of the real capture, and what does a `mac` command (beside the task in the app with
+    /// this pid, when there is one): the tests put in ones that do nothing here.
+    @ObservationIgnored private let capture: (any CapturingEyes)?
+    @ObservationIgnored private let makeMac: @Sendable (Int32?) -> any MacControl
     @ObservationIgnored private let gate = ReviewGate()
-    @ObservationIgnored private let monitor = TakeoverMonitor()
+    /// Not private, as the tests feed it: input given on this Mac to test it would be real.
+    @ObservationIgnored let monitor = TakeoverMonitor()
     @ObservationIgnored private var hudFrame: HUDFrameBox?
     @ObservationIgnored private var engine: Engine?
     @ObservationIgnored private var nextEngineID = 0
@@ -296,7 +302,8 @@ final class LiveSessionController: SessionController {
     /// Ensures mid-sentence T3 Code prewarm runs at most once per spoken utterance.
     @ObservationIgnored private var prewarmedT3ThisUtterance = false
     /// Pauses a running task when the screen locks.
-    @ObservationIgnored private let screenLock = ScreenLockMonitor()
+    /// Not private, as the tests lock the Mac through it.
+    @ObservationIgnored let screenLock = ScreenLockMonitor()
     /// Clears recent-task memory on screen lock, system sleep, mic mute, Brain/model/key change, or user request.
     @ObservationIgnored private var recentLifecycle: RecentTasksLifecycle!
     /// Opt-in: going on by itself once the user lets go after taking over.
@@ -401,6 +408,10 @@ final class LiveSessionController: SessionController {
     @ObservationIgnored private var pausedOnRequest = false
     /// The task under way acts on the screen: not a T3 Code command or one macOS carries out itself.
     @ObservationIgnored private var usesScreen = false
+    /// The task under way runs on the Pilot (`begin`). Not a T3 Code command, nor the question whether to show an app again:
+    /// there is nothing of theirs to pause or correct, and no `.state(.paused)` would ever end such a pause.
+    @ObservationIgnored private var drivesPilot = false
+    private var canPause: Bool { runner != nil && !stopping && drivesPilot }
     /// Paused only while the user says or types what should change (`pauseToCorrect`).
     @ObservationIgnored private var pausedToCorrect = false
     /// What committed sentences do to the task (`SpokenRouter`): the addressee checks, typing carried into voice (G16),
@@ -514,6 +525,8 @@ final class LiveSessionController: SessionController {
          t3CodeTokens: T3CodeTokenStore = T3CodeTokenStore(),
          hiddenApps: HiddenApps = .shared,
          forgetSavedSteps: @escaping @Sendable ([HiddenApp]) async -> Void = { await RecipeStore.shared.remove(about: $0) },
+         capture: (any CapturingEyes)? = nil,
+         makeMac: @escaping @Sendable (Int32?) -> any MacControl = { MacController(besideTaskIn: $0) },
          ears customEars: Ears? = nil,
          dictationField: any DictationTyping = DictatingField()) {
         self.settings = settings
@@ -521,6 +534,8 @@ final class LiveSessionController: SessionController {
         hiddenApps.set(settings.app.hiddenApps)
         self.hiddenApps = hiddenApps
         self.forgetSavedSteps = forgetSavedSteps
+        self.capture = capture
+        self.makeMac = makeMac
         self.pilotSettingsBox = PilotSettingsBox(settings.pilot)
         let speechEngineBox = SpeechEngineBox(Self.speechEngineSnapshot(from: settings.app))
         self.speechEngineBox = speechEngineBox
@@ -634,6 +649,7 @@ final class LiveSessionController: SessionController {
             // A draft carried into voice that no sentence took goes back to the text field (Stop, mute and the screen
             // locking have dropped it already).
             if let draft = self.voice.sessionEnded() { self.onDraftReturned?(draft) }
+            self.correctionOver()
             self.listeningEnded()
             if self.dictationRunActive {
                 self.finishDictationRun(problem: problem)
@@ -898,6 +914,8 @@ final class LiveSessionController: SessionController {
         hasTask = true
         stopping = false
         lastStopAt = nil
+        drivesPilot = false
+        forgetPauses()
         let names = apps.map(\.name)
         runner = Task { [weak self, gate] in
             guard let self else { return }
@@ -967,7 +985,7 @@ final class LiveSessionController: SessionController {
     /// is never the user's repeat.
     private func steer(_ text: String, origin: RequestOrigin, checksRepeat: Bool = true) {
         if checksRepeat, handleRepeatIfCurrent(text, origin: origin) { return }
-        guard let engine, runner != nil, !stopping, request != nil else {
+        guard let engine, canPause, request != nil else {
             return correct(text, origin: origin, staysPaused: false, checksRepeat: checksRepeat)
         }
         let currentRunner = runner
@@ -996,6 +1014,13 @@ final class LiveSessionController: SessionController {
     private func correct(_ text: String, origin: RequestOrigin, staysPaused: Bool, checksRepeat: Bool = true) {
         if checksRepeat, handleRepeatIfCurrent(text, origin: origin) { return }
         guard let original = request else { return }
+        guard drivesPilot else {
+            // A T3 Code command, or the question whether to show an app again, isn't what the Pilot could do otherwise: what
+            // is asked meanwhile is a task of its own, and takes its place.
+            makeWay()
+            return startTask(text, corrections: [], origin: origin, replacing: runner,
+                             sessionKind: origin == .typed ? .appTyped : .appVoice)
+        }
         let previous = runner
         let hadReview = review != nil || countdownReview != nil
         corrections.append(text)
@@ -1109,7 +1134,10 @@ final class LiveSessionController: SessionController {
             voice.cutOff()
             recentLifecycle.micMuted()
             clearListeningSubtitle()
-            if listener.stop() { listeningEnded() }
+            if listener.stop() {
+                correctionOver()
+                listeningEnded()
+            }
         } else {
             startListening()
         }
@@ -1135,17 +1163,26 @@ final class LiveSessionController: SessionController {
         listener.finish()
     }
 
+    /// "Wait", or Pause on a paired phone: only the user ends it, also when the task was paused already for them to talk.
     func pause() {
-        guard runner != nil, !stopping else { return }
-        // Asked for on the HUD (a correction): the action in flight stops at its next event too.
-        engine?.services.brake.engage()
-        explainPause(pausedOnRequest ? .asked : .correcting)
-        pauseSoon(pausedOnRequest ? .asked : .correcting)
+        guard canPause else { return }
+        pausedOnRequest = true
+        pausedToCorrect = false
+        cancelAutoResume()
+        pauseNow(.asked)
     }
 
     func pauseToCorrect() {
-        pausedToCorrect = runner != nil && !stopping && !watch.paused && !pausePending
-        pause()
+        guard canPause else { return }
+        pausedToCorrect = !watch.paused && !pausePending
+        pauseNow(pausedOnRequest ? .asked : .correcting)
+    }
+
+    private func pauseNow(_ cause: DiagnosticPauseCause) {
+        // The action in flight stops at its next event too.
+        engine?.services.brake.engage()
+        explainPause(cause)
+        pauseSoon(cause)
     }
 
     func setComposing(_ composing: Bool) {
@@ -1246,17 +1283,20 @@ final class LiveSessionController: SessionController {
                 let place = await Self.place(of: waiting.app, step: waiting.step)
                 guard self.runner == runner, !self.stopping, review?.number == waiting.number,
                       gate.isPending(request: waiting.number) else { return }
+                // "Wait", or the Mac locked, while it was on its way back: it stays away.
+                if pausedOnRequest || pausedByLock { return holdPaused(notice: nil) }
                 engine.eyes.resume()
-                screenObserved = true
+                screenObserved = engine.eyes.isCapturing
                 reviewPlace = place
                 reshow(waiting)
             } else if pausePending {
                 // The user took over again while their app came back: the task stays theirs.
                 holdPaused(notice: nil)
             } else {
-                // Capture starts first; the Pilot's next look waits for it, so it re-observes before acting.
+                // Capture starts first; the Pilot's next look waits for it, so it re-observes before acting. A task that
+                // needs no screen has none to start.
                 engine.eyes.resume()
-                screenObserved = true
+                screenObserved = engine.eyes.isCapturing
                 engine.services.brake.release()
                 await engine.pilot.resume()
             }
@@ -1301,6 +1341,10 @@ final class LiveSessionController: SessionController {
 
     func untilActionsFinish() async {
         guard runner != nil, let engine else { return }
+        guard canPause else {
+            await engine.hands.idle()
+            return
+        }
         // The HUD takes the keyboard for a correction: the typing in flight stops before its next posted event, and the
         // task doesn't go on by itself meanwhile.
         engine.services.brake.engage()
@@ -1344,6 +1388,8 @@ final class LiveSessionController: SessionController {
                 guard generation == self.hudFocusGeneration else { return }
                 self.hudFocusHeld = false
                 self.correcting = false
+                // From typing to voice (Command-D), the user is still at it.
+                if !self.listener.micLive { self.correctionOver() }
                 self.updateMonitor()
                 if let pilot { await pilot.setHUDFocused(false) }
             }
@@ -1545,6 +1591,7 @@ final class LiveSessionController: SessionController {
         agentJob = agent
         asker = agent?.client
         self.corrections = corrections
+        forgetPauses()
         taskOrigin = origin
         tasksStarted += 1
         relay.taskStarted(done: done)
@@ -1561,6 +1608,7 @@ final class LiveSessionController: SessionController {
         agentJob = nil
         asker = nil
         corrections = []
+        forgetPauses()
         taskOrigin = taskOrigin.combined(with: origin)
         tasksStarted += 1
         relay.taskStarted()
@@ -1583,6 +1631,7 @@ final class LiveSessionController: SessionController {
         hasTask = true
         stopping = false
         lastStopAt = nil
+        drivesPilot = true
         // A new run hasn't gone quiet yet; a new task (not a correction of this one) hasn't been nudged.
         lastProgressAt = .now
         if previous == nil { nudgedAt = nil }
@@ -1760,6 +1809,7 @@ final class LiveSessionController: SessionController {
 
     /// Pauses the Pilot; when it can't be yet (its run doesn't exist), the run as soon as it does.
     private func pauseSoon(_ cause: DiagnosticPauseCause) {
+        if putCardAway() { return }
         if !watch.paused { pausePending = true }
         if let pilot = engine?.pilot { Task { await pilot.pause(cause: cause) } }
     }
@@ -1950,13 +2000,9 @@ final class LiveSessionController: SessionController {
         runner = nil
         stopping = false
         hasTask = false
-        resetAutoResume()
-        correcting = false
-        pausedByLock = false
-        pausedOnRequest = false
-        pausedToCorrect = false
+        forgetPauses()
         usesScreen = false
-        forgetPause()
+        drivesPilot = false
         hudFocusGeneration += 1
         hudFocusHeld = false
         pendingSteerTask = nil
@@ -1970,10 +2016,21 @@ final class LiveSessionController: SessionController {
         engine?.hands.refusal = nil
         screenObserved = false
         watch.reset()
-        pausePending = false
         taskApp = nil
         clearNotice()
         endReview()
+    }
+
+    /// What paused a task goes with it, and never holds back the next one: as a task ends, and as a new one starts in place
+    /// of one that is still winding down after Stop (that one's runner no longer gets to `finish`).
+    private func forgetPauses() {
+        pausePending = false
+        pausedByLock = false
+        pausedOnRequest = false
+        pausedToCorrect = false
+        correcting = false
+        resetAutoResume()
+        forgetPause()
     }
 
     /// A short message from outside the session (an update just installed), shown the same way.
@@ -2085,17 +2142,20 @@ final class LiveSessionController: SessionController {
     /// reaches the HUD, which moves on to the user's task.
     private func takeOverFromAgent() {
         agentJob?.end = agentJob?.end ?? .userTookOver
+        makeWay()
+    }
+
+    /// The user's new task takes the place of what is under way, which isn't a task of theirs to correct: its card and its
+    /// pauses go, and the HUD hears no more of it. Through idle, so that the HUD shows the new task as one, from the start.
+    private func makeWay() {
         relay.replaceRun()
         clearReview()
         watch.reset()
         monitor.clearPassiveInput()
-        pausePending = false
-        resetAutoResume()
-        correcting = false
-        pausedByLock = false
-        pausedOnRequest = false
+        forgetPauses()
         clearNotice()
         updateMonitor()
+        continuation.yield(.state(.idle))
     }
 
     // MARK: Reviews and takeover
@@ -2149,24 +2209,36 @@ final class LiveSessionController: SessionController {
         // No task to pause: going elsewhere is a no.
         if let asked = review, asked.foreground?.kind == .showAgain { return gate.decline(request: asked.number) }
         guard reviewing != nil, let engine else { return }
-        if let held = countdownReview, review == nil {
-            countdownReview = nil
-            review = held
-        }
-        reviewHeld = true
-        // The card waits for an explicit answer: nothing goes on by itself.
-        cancelAutoResume()
-        guard reviewReshown == nil else {
-            // A card shown again after Resume: the Pilot never resumed, so pausing it changes nothing and the card
-            // would stay up. The task is paused here instead; the card goes, and Resume shows it again.
-            reviewReshown = nil
-            engine.eyes.pause()
-            screenObserved = false
-            return holdPaused(notice: nil)
-        }
+        if putCardAway() { return }
         updateMonitor()
         let pilot = engine.pilot, cause = monitor.lastTakeover?.cause ?? .appActivated
         Task { await pilot.pause(cause: cause) }
+    }
+
+    /// The card that waits is off the screen from here on, whatever paused the task (a takeover, "wait", the Mac locking, a
+    /// paired phone), and whether or not it counted down. Nothing says yes to it any more, only no, until Resume shows it
+    /// again (`reshow`). Returns whether there was one.
+    @discardableResult
+    private func holdReview() -> Bool {
+        guard !reviewHeld, let held = review ?? countdownReview, gate.isPending(request: held.number) else { return false }
+        countdownReview = nil
+        review = held
+        reviewHeld = true
+        // It waits for an explicit answer: nothing goes on by itself.
+        cancelAutoResume()
+        return true
+    }
+
+    /// Puts the card on screen away with a pause that is on its way: the Pilot's `.state(.paused)` takes it off the HUD.
+    /// Returns true when the task was paused already (the card was shown again after Resume, or came while the user was in
+    /// control): the Pilot says nothing then, so the HUD is told here, and there is nothing left to pause.
+    private func putCardAway() -> Bool {
+        guard holdReview(), reviewReshown != nil || watch.paused else { return false }
+        reviewReshown = nil
+        engine?.eyes.pause()
+        screenObserved = false
+        holdPaused(notice: nil)
+        return true
     }
 
     /// The card that counts down doesn't go ahead by itself any more: it stays up as an explicit review, and the task goes
@@ -2203,14 +2275,20 @@ final class LiveSessionController: SessionController {
     /// The user took over (on the tap thread, which has already asked the Pilot to pause and engaged the brake), or gave
     /// input again while paused. A run that hasn't started yet (the task starting, or a correction restarting it)
     /// couldn't be paused: it is, as soon as it exists. With auto-resume on, it waits for the user to let go
-    /// (`armAutoResume`).
-    private func tookOver() {
+    /// (`armAutoResume`). `input`: what they did just now, also when the task was paused already.
+    private func tookOver(by input: DiagnosticPauseCause?) {
         armAutoResume()
         if runner == nil {
             dropUnusedPlanAhead()
             return
         }
+        guard drivesPilot else { return }
         explainTakeover()
+        // At work elsewhere, not only moving the mouse while they talk: the pause made for what they'd say is theirs now.
+        switch input {
+        case .clicked?, .dragged?, .scrolled?, .key?: correctionOver()
+        default: break
+        }
         guard !watch.paused else { return }
         pausePending = true
     }
@@ -2285,9 +2363,10 @@ final class LiveSessionController: SessionController {
         dropUnusedPlanAhead()
         // Whoever unlocks starts afresh: the next task's Brain hears of no earlier ones.
         clearRecentTasks()
-        guard runner != nil, !stopping, let engine else { return }
+        guard canPause, let engine else { return }
         engine.services.brake.engage()
         pausedByLock = true
+        correctionOver()
         cancelAutoResume()
         explainPause(.locked)
         pauseSoon(.locked)
@@ -2296,7 +2375,7 @@ final class LiveSessionController: SessionController {
 
     /// Unlocked again: the task paused for the lock waits for Resume, and the HUD says so.
     private func screenUnlocked() {
-        guard pausedByLock, runner != nil, !stopping else { return }
+        guard pausedByLock, canPause else { return }
         keepNotice(ScreenLock.unlockedMessage)
     }
 
@@ -2315,7 +2394,7 @@ final class LiveSessionController: SessionController {
     }
 
     private func mayAutoResume() -> Bool {
-        AutoResume.mayWait(enabled: settings.app.autoResume, taskRunning: runner != nil, stopping: stopping,
+        AutoResume.mayWait(enabled: settings.app.autoResume, taskRunning: canPause, stopping: stopping,
                            correcting: correcting, reviewHeld: reviewHeld, talking: listener.micLive && !listener.staysOpen,
                            asked: pausedOnRequest, locked: pausedByLock)
     }
@@ -2500,7 +2579,14 @@ final class LiveSessionController: SessionController {
     /// Right after each of the Pilot's actions finishes: if a non-keyboard step (`open_app`, `click`) ran while the
     /// HUD field holds focus under `KeepFocusMode.automatic`, return key status to the non-activating HUD panel.
     private func afterAction(_ action: Action) async {
-        guard hudFocusHeld, settings.pilot.keepFocus == .automatic, !Self.isKeyboardAction(action) else { return }
+        guard !Self.isKeyboardAction(action) else { return }
+        giveKeyboardBack()
+    }
+
+    /// The same after a `mac` command. The Pilot starts none that takes the keyboard while the field has it
+    /// (`MacCommand.takesTheKeyboard`), but the user may open the field while the page is still on its way.
+    private func giveKeyboardBack() {
+        guard hudFocusHeld, settings.pilot.keepFocus == .automatic else { return }
         keepHUDKey()
     }
 
@@ -2589,14 +2675,9 @@ final class LiveSessionController: SessionController {
             engine?.eyes.pause()
             screenObserved = false
             explainTakeover()
-            // A takeover during a countdown (Talk's own modifier among them) stops it but never declines the step,
-            // which would end the task: it waits as a review the user left, shown again after Resume for an explicit
-            // answer.
-            if let held = countdownReview, gate.isPending(request: held.number) {
-                countdownReview = nil
-                review = held
-                reviewHeld = true
-            }
+            // A pause never declines the step, which would end the task: it waits as a review the user left, shown again
+            // after Resume for an explicit answer.
+            holdReview()
         case .state(let state) where pausePending && ![.done, .failed, .stopped].contains(state):
             if let pilot = engine?.pilot { Task { await pilot.pause() } }
         case .textStyle(let style):
@@ -2856,7 +2937,7 @@ final class LiveSessionController: SessionController {
     /// carried warm Brain session. Also releases any mid-sentence speculative pointer glide cleanly back to the user.
     private func abandonPlanAhead() {
         planAheadGeneration &+= 1
-        if runner == nil {
+        if runner == nil || !drivesPilot {
             agentPointer.userTookOver()
         }
         guard let engine else { return }
@@ -2917,7 +2998,8 @@ final class LiveSessionController: SessionController {
         init(id: Int, config: Config, guardian: any ActionGuard, settings: PilotSettings, overhearing: any Overhearing,
              makeBrain: (ServiceSettings?) -> any Brain, jevTransport: any HTTPTransport,
              mlxManager: MLXModelManager,
-             diagnostics: (any DiagnosticSink)?, memory: any MemoryStoring,
+             diagnostics: (any DiagnosticSink)?, memory: any MemoryStoring, hiddenApps: HiddenApps,
+             capture: (any CapturingEyes)?, mac: any MacControl,
              readPilotSettings: @escaping @Sendable () -> PilotSettings,
              isHUDFocused: @escaping @Sendable () -> Bool,
              onSyntheticPointer: (@Sendable (CGPoint) -> Void)?,
@@ -2932,7 +3014,7 @@ final class LiveSessionController: SessionController {
                                 jevTransport: jevTransport, mlxManager: mlxManager,
                                 onSyntheticPointer: onSyntheticPointer)
             services.hands.isHUDFocused = isHUDFocused
-            eyes = TaskEyes(services.eyes)
+            eyes = TaskEyes(capture ?? services.eyes)
             hands = TaskHands(services.hands, beforeAction: beforeAction, afterAction: afterAction)
             let rawBrain = makeBrain(config.brainOff ? nil : config.service)
             brain = config.brainOff
@@ -2941,7 +3023,7 @@ final class LiveSessionController: SessionController {
             let stage = services.stage(settings: readPilotSettings, eyes: eyes, hands: hands, onFocusStolen: onFocusStolen)
             pilot = services.pilot(brain: brain, guardian: guardian, settings: settings, overhearing: overhearing,
                                    memory: memory, eyes: eyes, hands: hands, diagnostics: diagnostics, stage: stage,
-                                   recipes: RecipeStore.shared,
+                                   recipes: RecipeStore.shared, mac: mac, hiddenApps: hiddenApps,
                                    canMovePointerSpeculatively: canMovePointerSpeculatively)
         }
 
@@ -2988,7 +3070,8 @@ final class LiveSessionController: SessionController {
         let engineID = nextEngineID
         let fresh = Engine(id: engineID, config: config, guardian: gate, settings: settings.pilot, overhearing: listener.ears,
                            makeBrain: makeBrain, jevTransport: jevTransport, mlxManager: mlxManager,
-                           diagnostics: diagnostics, memory: settings.memoryStore,
+                           diagnostics: diagnostics, memory: settings.memoryStore, hiddenApps: hiddenApps,
+                           capture: capture, mac: TaskMac(makeMac(nil)) { [weak self] in await self?.giveKeyboardBack() },
                            readPilotSettings: { [pilotSettingsBox] in pilotSettingsBox.value },
                            isHUDFocused: { [hudFocusBox] in hudFocusBox.value },
                            onSyntheticPointer: { [weak monitor] point in monitor?.noteSyntheticPointer(at: point) },
@@ -3023,9 +3106,9 @@ final class LiveSessionController: SessionController {
         monitor.onNudge = { agentPointer.userTookOver() }
         monitor.onTakeover = { [weak self, weak monitor] in
             agentPointer.userTookOver()
-            let cause = monitor?.lastTakeover?.cause
+            let cause = monitor?.lastTakeover?.cause, input = monitor?.lastCause
             Task { await pilot.pause(cause: cause) }
-            Task { @MainActor in self?.tookOver() }
+            Task { @MainActor in self?.tookOver(by: input) }
         }
         monitor.onDoubleEscape = { [weak self] in
             // The panic stop reaches the Pilot and the review from the tap at once, not after the main thread.
@@ -3702,6 +3785,8 @@ final class LiveSessionController: SessionController {
         hasTask = true
         stopping = false
         lastStopAt = nil
+        drivesPilot = false
+        forgetPauses()
         runner = Task { [weak self] in
             guard let self else { return }
             if let previous { await self.halt(previous) }
@@ -3783,7 +3868,7 @@ final class LiveSessionController: SessionController {
             show(ScreenLock.lockedMessage)
             return true
         }
-        let control = MacController(besideTaskIn: usesScreen ? (taskApp ?? frontmostUserApp())?.processIdentifier : nil)
+        let control = makeMac(usesScreen ? (taskApp ?? frontmostUserApp())?.processIdentifier : nil)
         Task { [weak self] in
             let said: String?
             do {
@@ -3807,6 +3892,12 @@ final class LiveSessionController: SessionController {
     private func carryOn() {
         guard pausedToCorrect else { return }
         resume()
+    }
+
+    /// The user is done saying or typing what they paused the task for, or went on with their own work instead. From here on
+    /// the pause is theirs: nothing they say later, about something else, lets the task go on under their hands.
+    private func correctionOver() {
+        pausedToCorrect = false
     }
 
     /// Shows `thread` in T3 Code: brings the app forward and clicks the thread in its sidebar, as a task with those two
@@ -3909,13 +4000,11 @@ final class LiveSessionController: SessionController {
         finishT3CodeRunner(id: id)
     }
 
+    /// Everything ends with it as with any other task: it may have taken the place of one that was still winding down, whose
+    /// capture and takeover are nobody else's to end. "And open Notes" said next is no more of it.
     private func finishT3CodeRunner(id: Int) {
         guard id == runnerID else { return }
-        voice.taskEnded(.stopped(""), stopping: true)
-        runner = nil
-        stopping = false
-        hasTask = false
-        syncStopWatch()
+        finish(.stopped(""))
     }
 
     private func runT3CodeRPC(
@@ -4154,6 +4243,7 @@ extension LiveSessionController: SpokenRouterHost {
     // MARK: Review cards by voice
 
     var reviewRequest: Int? { (review ?? countdownReview)?.number }
+    var reviewIsAway: Bool { reviewHeld }
 
     /// The Pilot's reason, or that the task isn't one the user started just now, which goes for every card of it.
     var reviewHand: ReviewHand? {
@@ -4208,12 +4298,7 @@ extension LiveSessionController: SpokenRouterHost {
     }
 
     func stopTask() { stop() }
-    func pauseTask() {
-        guard runner != nil, !stopping else { return }
-        pausedOnRequest = true
-        cancelAutoResume()
-        pause()
-    }
+    func pauseTask() { pause() }
     func resumeTask() {
         guard (watch.paused || pausePending), !reviewWaiting else { return }
         resume()
@@ -4228,6 +4313,7 @@ extension LiveSessionController: SpokenRouterHost {
     func runSpoken(_ run: SpokenRun, origin: RequestOrigin) {
         let plannedAhead = planningAhead
         planningAhead = false
+        defer { correctionOver() }
         // `submit` asks everything below, and starts a task of the user's own in place of an agent's.
         if agentTaskRunning {
             switch run {
@@ -4301,7 +4387,8 @@ extension LiveSessionController: SpokenRouterHost {
                 continueTask(followUp, origin: origin)
             }
         }
-        if plannedAhead, runner == nil { abandonPlanAhead() }
+        // Only a run of the Pilot's takes it up. Anything else that runs now has no use for the plan or the screen.
+        if plannedAhead, runner == nil || !drivesPilot { abandonPlanAhead() }
     }
 
     private var isFrontAppStillTaskApp: Bool {
@@ -4332,8 +4419,8 @@ extension LiveSessionController: SpokenRouterHost {
         case .stillWorking:
             show(VoiceRouting.stillWorkingNotice, for: Self.confirmationDuration)
         case .nudge:
-            // An agent's exact steps have no Brain to nudge.
-            if agentTaskRunning { show(VoiceRouting.stillWorkingNotice, for: Self.confirmationDuration) } else { nudge(origin: origin) }
+            // An agent's exact steps have no Brain to nudge, and neither has a T3 Code command.
+            if agentTaskRunning || !drivesPilot { show(VoiceRouting.stillWorkingNotice, for: Self.confirmationDuration) } else { nudge(origin: origin) }
         case .holdForReview:
             show(reviewWaiting ? VoiceRouting.reviewWaitingNotice : HUDCopy.pausedReviewWaiting)
         }
