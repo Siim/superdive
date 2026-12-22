@@ -419,6 +419,29 @@ struct LocalSpeechAndDictationTests {
         #expect(events.contains(.started))
         #expect(events.contains { if case .committed = $0 { return true }; return false })
     }
+
+    /// As the process ends: the call in progress is let through to its end, and nothing calls the library after it. It threw
+    /// a C++ exception then, and quitting during on-device speech looked like a crash.
+    @Test(.enabled(if: realInstalledModel != nil, "no speech model is installed"))
+    func onceClosedNothingReachesTheSpeechLibrary() async throws {
+        let installed = try #require(realInstalledModel)
+        let cache = LocalStreamingRecognizerCache()
+        let lease = try await cache.checkout(model: installed, endpoint: LocalSpeechEndpoint())
+        let started = Mutex(false), ended = Mutex(false)
+        async let inProgress = cache.use(lease) { _ in
+            started.withLock { $0 = true }
+            usleep(100_000)
+            ended.withLock { $0 = true }
+            return 1
+        }
+        #expect(await Starved.eventually { started.withLock { $0 } })
+        cache.close(within: 60)
+        #expect(ended.withLock { $0 }, "it waits for the call in progress")
+        #expect(await inProgress == 1)
+        #expect(await cache.use(lease) { _ in 2 } == nil)
+        cache.release(lease)
+        await #expect(throws: CancellationError.self) { _ = try await cache.checkout(model: installed, endpoint: LocalSpeechEndpoint()) }
+    }
 }
 
 // MARK: - Test Doubles

@@ -264,10 +264,13 @@ import Testing
             try? await Task.sleep(for: .milliseconds(20))
             send(.note(Pilot.typingOverNote))
             // Longer than a user is waited for.
-            for _ in 0..<100 where !Task.isCancelled { try? await Task.sleep(for: .milliseconds(3)) }
+            try? await Task.sleep(for: Starved.lag + .milliseconds(150))
             return Task.isCancelled ? .cancelled : .ended(.done(nil))
         }
-        let client = await connect()
+        // The 20 ms above count against it, and on a busy Mac they last longer.
+        var timing = AgentDesk.Timing.quick
+        timing.userLimit = Starved.lag
+        let client = await connect(timing)
         await client.call("do", ["task": "x"], id: 1)
         #expect(await client.answer(to: 1)?.toolFields?["outcome"] == "done")
     }
