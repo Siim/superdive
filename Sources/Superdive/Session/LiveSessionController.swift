@@ -12,6 +12,9 @@ import struct SuperdiveCore.AddressContext
 import enum SuperdiveCore.AddressPolicy
 import struct SuperdiveCore.AppInfo
 import protocol SuperdiveCore.HTTPTransport
+import struct SuperdiveCore.HiddenApp
+import class SuperdiveCore.HiddenApps
+import enum SuperdiveCore.HiddenAppsCommand
 import struct SuperdiveCore.JevClient
 import struct SuperdiveCore.JevReflexes
 import struct SuperdiveCore.LocalVisionSettings
@@ -164,7 +167,7 @@ final class LiveSessionController: SessionController {
     var computerAudioProblem: String? { listener.computerAudioProblem }
     @ObservationIgnored private(set) var reviewPlace: ReviewPlace?
     private(set) var foregroundRequest: ForegroundRequest?
-    var frontApp: String? { userApp?.localizedName }
+    var frontApp: String? { hiddenApps.shownName(of: userApp) }
     private(set) var notice: String?
 
     /// Floating overlay model attached by `AppModel` for Skydive-style subtitles and live text-style feedback.
@@ -202,6 +205,9 @@ final class LiveSessionController: SessionController {
     @ObservationIgnored private let mlxManager: MLXModelManager
     @ObservationIgnored private let warmUpServices: @Sendable (Services) async -> Void
     @ObservationIgnored private let diagnostics: (any DiagnosticSink)?
+    /// The apps the user hides from Superdive, as every reader of the screen asks them; follows Settings.
+    @ObservationIgnored private let hiddenApps: HiddenApps
+    @ObservationIgnored private let forgetSavedSteps: @Sendable ([HiddenApp]) async -> Void
     @ObservationIgnored private let gate = ReviewGate()
     @ObservationIgnored private let monitor = TakeoverMonitor()
     @ObservationIgnored private var hudFrame: HUDFrameBox?
@@ -448,8 +454,14 @@ final class LiveSessionController: SessionController {
          speaker: ElevenLabsSpeaker = ElevenLabsSpeaker(),
          t3CodeClient: T3CodeClient = T3CodeClient(),
          t3CodeTokens: T3CodeTokenStore = T3CodeTokenStore(),
+         hiddenApps: HiddenApps = .shared,
+         forgetSavedSteps: @escaping @Sendable ([HiddenApp]) async -> Void = { await RecipeStore.shared.remove(about: $0) },
          ears customEars: Ears? = nil) {
         self.settings = settings
+        // Before anything can look at the screen.
+        hiddenApps.set(settings.app.hiddenApps)
+        self.hiddenApps = hiddenApps
+        self.forgetSavedSteps = forgetSavedSteps
         self.pilotSettingsBox = PilotSettingsBox(settings.pilot)
         let speechEngineBox = SpeechEngineBox(Self.speechEngineSnapshot(from: settings.app))
         self.speechEngineBox = speechEngineBox
@@ -611,6 +623,11 @@ final class LiveSessionController: SessionController {
         monitor.onDoubleEscape = { [weak self] in Task { @MainActor in self?.stop() } }
         observeChanges { [weak self] in
             guard let self else { return }
+            _ = self.settings.app.hiddenApps
+            self.syncHiddenApps()
+        }
+        observeChanges { [weak self] in
+            guard let self else { return }
             _ = self.settings.app.listenToComputerAudio
             self.listener.syncComputerAudio()
         }
@@ -668,6 +685,7 @@ final class LiveSessionController: SessionController {
             handleVoiceReplyCommand(voiceCommand, utterance: text)
             return
         }
+        if handleHiddenApps(text) { return }
         if let t3Command = T3CodeVoiceCommand.parse(text) {
             if runner == nil || stopping {
                 handleT3CodeCommand(t3Command, requested: text, origin: origin)
@@ -706,6 +724,11 @@ final class LiveSessionController: SessionController {
             settings.soundTriggers = updated
         }
         listener.syncSoundTriggers()
+        finishAtOnce(requested, reply: reply)
+    }
+
+    /// A request that is done as soon as it is asked: no screen capture, no Brain.
+    private func finishAtOnce(_ requested: String, reply: String, spoken: Bool = true) {
         request = requested
         corrections = []
         tasksStarted += 1
@@ -714,7 +737,105 @@ final class LiveSessionController: SessionController {
         continuation.yield(.reply(reply))
         continuation.yield(.state(.done))
         continuation.yield(.outcome(.done(reply)))
-        presentReply(reply)
+        if spoken { presentReply(reply) } else { showSubtitle(reply) }
+    }
+
+    // MARK: Hidden apps
+
+    /// The list changed, here or in Settings: it holds from the next look on, also in a running task. What was kept from
+    /// before about an app hidden now goes: the recent tasks, saved steps in it, and what the computer said.
+    private func syncHiddenApps() {
+        let hidden = hiddenApps.set(settings.app.hiddenApps)
+        guard !hidden.isEmpty else { return }
+        clearRecentTasks()
+        let ears = listener.ears, forgetSavedSteps = forgetSavedSteps
+        Task {
+            await ears.forgetOverheard()
+            await forgetSavedSteps(hidden)
+        }
+    }
+
+    /// Carries out "hide Signal from Superdive", "stop hiding Signal" and the like, on this Mac alone. A running task goes
+    /// on. False: `text` is something else.
+    private func handleHiddenApps(_ text: String) -> Bool {
+        guard let command = HiddenAppsCommand.parse(text) else { return false }
+        let language = HiddenAppsWords(of: text)
+        let front = frontmostUserApp().flatMap { app in
+            app.bundleIdentifier.map { HiddenApp(bundleID: $0, name: app.localizedName ?? $0) }
+        }
+        guard let answer = HiddenAppsAnswer.answer(to: command, in: language, hidden: settings.app.hiddenApps, front: front,
+                                                   resolve: InstalledApps.shared.resolve(named:)) else { return false }
+        dropUnusedPlanAhead()
+        stopSpeaking()
+        clearListeningSubtitle()
+        let reply: String
+        var spoken = true
+        // "This app" doesn't say which: read aloud, its name would go to the voice service.
+        if case .hide(nil, _) = command { spoken = false }
+        switch answer {
+        case .hide(let apps, let said):
+            settings.app.hiddenApps += apps
+            // Now, not when the change is observed.
+            syncHiddenApps()
+            reply = said
+        case .askToShow(let apps):
+            guard runner != nil, !stopping else {
+                askToShowAgain(apps, requested: text, language: language)
+                return true
+            }
+            reply = language.notDuringTask(apps.map(\.name))
+        case .reply(let said):
+            reply = said
+        case .list(let names):
+            reply = names
+            spoken = false
+        }
+        if runner != nil, !stopping {
+            show(reply)
+            if spoken { presentReply(reply) } else { showSubtitle(reply) }
+        } else {
+            finishAtOnce(text, reply: reply, spoken: spoken)
+        }
+        return true
+    }
+
+    /// Asks with a card before `apps` come off the list. Stop, "Keep hidden" and going to another app all mean no.
+    private func askToShowAgain(_ apps: [HiddenApp], requested: String, language: HiddenAppsWords) {
+        let previous = runner
+        previous?.cancel()
+        runnerID += 1
+        let id = runnerID
+        request = requested
+        corrections = []
+        tasksStarted += 1
+        hasTask = true
+        stopping = false
+        lastStopAt = nil
+        let names = apps.map(\.name)
+        runner = Task { [weak self, gate] in
+            guard let self else { return }
+            if let previous { await self.halt(previous) }
+            guard id == self.runnerID else { return }
+            self.continuation.yield(.state(.routing))
+            let allowed = await gate.showAgain(HiddenAppsWords.english.joined(names))
+            guard id == self.runnerID else { return }
+            if Task.isCancelled {
+                self.report(.stopped("Stopped."), fresh: false)
+                return self.finishT3CodeRunner(id: id)
+            }
+            if allowed {
+                self.settings.app.hiddenApps.removeAll { app in apps.contains { $0.id == app.id } }
+                self.syncHiddenApps()
+            }
+            self.deliverT3CodeReply(allowed ? language.shownAgain(names) : language.staysHidden(names), id: id,
+                                    alreadyRouted: true)
+        }
+        syncStopWatch()
+    }
+
+    private func showSubtitle(_ text: String) {
+        syncSubtitleAnchor()
+        overlay?.showSubtitle(text, kind: .reply, autoHide: .seconds(8))
     }
 
     /// Runs a matched standing sound-trigger rule through the fast deterministic routers (`SpokenControl`,
@@ -738,6 +859,7 @@ final class LiveSessionController: SessionController {
             handleVoiceReplyCommand(voiceCommand, utterance: command)
             return
         }
+        if handleHiddenApps(command) { return }
         if let t3Command = T3CodeVoiceCommand.parse(command) {
             if runner == nil || stopping {
                 handleT3CodeCommand(t3Command, requested: command, origin: .openMic)
@@ -1443,9 +1565,14 @@ final class LiveSessionController: SessionController {
     /// Read with the installed apps' names, as an app wins over a website of the same name.
     static func isMacCommand(_ text: String, apps: [String]? = nil) async -> Bool {
         guard case .mac? = Grammar.parse(text, apps: []) else { return false }
-        let catalog: [String] = if let apps { apps } else { await InstalledApps.shared.appNames() }
+        let catalog: [String] = if let apps { apps } else { await catalogWithHidden() }
         if case .mac? = Grammar.parse(text, apps: catalog) { return true }
         return false
+    }
+
+    /// The apps' names, the hidden ones' too: they stay here, to tell "open Signal" from a website.
+    private static func catalogWithHidden() async -> [String] {
+        await InstalledApps.shared.appNames() + HiddenApps.shared.apps.map(\.name)
     }
 
     /// True for 1-step deterministic Grammar commands (`.openApp`, `.keys`, `.scroll`) that act without waiting on a
@@ -1471,7 +1598,7 @@ final class LiveSessionController: SessionController {
         if let apps {
             catalog = apps
         } else {
-            catalog = await InstalledApps.shared.appNames()
+            catalog = await catalogWithHidden()
         }
         if case .openApp? = Grammar.parse(text, apps: catalog) {
             return true
@@ -1785,6 +1912,8 @@ final class LiveSessionController: SessionController {
     /// waited: they took over. The task pauses with the review still waiting; Resume brings back the app it was about and
     /// shows the card again (`reshow`), so the step only goes ahead on an explicit answer given after the user's changes.
     private func leftReview() {
+        // No task to pause: going elsewhere is a no.
+        if let asked = review, asked.foreground?.kind == .showAgain { return gate.decline(request: asked.number) }
         guard reviewing != nil, let engine else { return }
         if let held = countdownReview, review == nil {
             countdownReview = nil
@@ -2250,8 +2379,13 @@ final class LiveSessionController: SessionController {
     /// browser holds the microphone, maybe behind the front app), which raises the bar as a call app in front does.
     func addressContext(_ text: String) -> AddressContext {
         let front = frontmostUserApp()
+        let onCall = AddressPolicy.inCall(micHolders: OutputRouteReader.micHolders())
+        // A hidden app in front isn't named. A call app still raises the bar.
+        if let front, hiddenApps.shownName(of: front) == nil {
+            return AddressContext(utterance: text, inCall: onCall || AddressPolicy.isCallApp(front.bundleIdentifier))
+        }
         return AddressContext(utterance: text, frontmostApp: front?.localizedName, frontmostBundleID: front?.bundleIdentifier,
-                              inCall: AddressPolicy.inCall(micHolders: OutputRouteReader.micHolders()))
+                              inCall: onCall)
     }
 
     /// Minimum Jev addressee probability required for a single non-control word to interrupt an actively running task
@@ -2375,6 +2509,7 @@ final class LiveSessionController: SessionController {
               Grammar.parseStandingRule(partial) == nil,
               Grammar.memoryCommand(partial) == nil,
               VoiceReplyCommand.parse(partial) == nil,
+              HiddenAppsCommand.parse(partial) == nil,
               T3CodeVoiceCommand.parse(partial) == nil,
               SpeculationPrefix.isEligiblePartial(partial) else { return }
         // Release any brake left over from a previous paused task so a side-effect-free leading `open_app` isn't held.
@@ -3489,6 +3624,8 @@ extension LiveSessionController: SpokenRouterHost {
             let trimmed = words.trimmingCharacters(in: .whitespacesAndNewlines)
             if let voiceCommand = VoiceReplyCommand.parse(trimmed) {
                 handleVoiceReplyCommand(voiceCommand, utterance: trimmed)
+            } else if handleHiddenApps(trimmed) {
+                break
             } else if let t3Command = T3CodeVoiceCommand.parse(trimmed), runT3CodeAlongside(t3Command) {
                 break
             } else if !trimmed.isEmpty, !handleRepeatIfCurrent(trimmed, origin: origin) {
@@ -3502,6 +3639,8 @@ extension LiveSessionController: SpokenRouterHost {
             let trimmed = words.trimmingCharacters(in: .whitespacesAndNewlines)
             if let voiceCommand = VoiceReplyCommand.parse(trimmed) {
                 handleVoiceReplyCommand(voiceCommand, utterance: trimmed)
+            } else if handleHiddenApps(trimmed) {
+                break
             } else if let t3Command = T3CodeVoiceCommand.parse(trimmed), runT3CodeAlongside(t3Command) {
                 break
             } else if !trimmed.isEmpty, !handleRepeatIfCurrent(trimmed, origin: origin) {
@@ -3516,6 +3655,8 @@ extension LiveSessionController: SpokenRouterHost {
             let trimmed = words.trimmingCharacters(in: .whitespacesAndNewlines)
             if let voiceCommand = VoiceReplyCommand.parse(trimmed) {
                 handleVoiceReplyCommand(voiceCommand, utterance: trimmed)
+            } else if handleHiddenApps(trimmed) {
+                break
             } else if (runner == nil || stopping), let t3Command = T3CodeVoiceCommand.parse(trimmed) {
                 handleT3CodeCommand(t3Command, requested: trimmed, origin: origin)
             } else {

@@ -1,13 +1,24 @@
 import Synchronization
 import protocol SuperdiveCore.ActionGuard
 import enum SuperdiveCore.ConfirmMode
+import struct SuperdiveCore.HiddenAppInTheWay
 import struct SuperdiveCore.Step
 
-/// A background step asking to bring its target app to the front (`ActionGuard.allowForeground`).
+/// A question about an app, asked with a card that never counts down: a background step needs its app in front
+/// (`ActionGuard.allowForeground`), or a step needs one the user hides from Superdive (`ActionGuard.allowHidden`).
 struct ForegroundRequest: Equatable, Sendable {
+    enum Kind: Equatable, Sendable {
+        case bringForward
+        /// A task needs a hidden app, or (`inTheWay`) ran into its window.
+        case allowHidden(inTheWay: Bool)
+        /// The user asked to take an app off the hidden list.
+        case showAgain
+    }
+
     var step: Step
     var app: String
     var reason: String
+    var kind: Kind = .bringForward
 }
 
 /// The Guard behind the HUD's review card.
@@ -58,6 +69,17 @@ final class ReviewGate: ActionGuard, Sendable {
 
     func allowForeground(_ step: Step, app: String, reason: String) async -> Bool {
         await ask(mode: .explicit, bringForward: ForegroundRequest(step: step, app: app, reason: reason))
+    }
+
+    func allowHidden(_ step: Step, _ hidden: HiddenAppInTheWay) async -> Bool {
+        await ask(mode: .explicit, bringForward: ForegroundRequest(
+            step: step, app: hidden.app.name, reason: "", kind: .allowHidden(inTheWay: !hidden.wanted)))
+    }
+
+    /// Whether to show `app` to Superdive again. Said aloud, that needs a click: anyone near the Mac could say it.
+    func showAgain(_ app: String) async -> Bool {
+        await ask(mode: .explicit, bringForward: ForegroundRequest(step: Step(kind: .openApp, app: app), app: app, reason: "",
+                                                                   kind: .showAgain))
     }
 
     private func ask(mode: ConfirmMode, bringForward: ForegroundRequest?) async -> Bool {

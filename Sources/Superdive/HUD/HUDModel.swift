@@ -590,7 +590,7 @@ final class HUDModel {
     var activeReview: ReviewSummary? {
         if let review { return review }
         guard let request = session.foregroundRequest else { return nil }
-        return ReviewSummary.bringForward(step: request.step, app: request.app, reason: request.reason)
+        return ReviewSummary.question(request)
     }
 
     var outcomeText: String {

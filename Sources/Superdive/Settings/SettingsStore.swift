@@ -8,6 +8,8 @@ import enum SuperdiveCore.HarnessKind
 import enum SuperdiveCore.ApprovalMode
 import enum SuperdiveCore.BrainFactory
 import enum SuperdiveCore.BrainSpeedTier
+import struct SuperdiveCore.HiddenApp
+import struct SuperdiveCore.HiddenAppList
 import struct SuperdiveCore.MemoryEntry
 import class SuperdiveCore.MemoryStore
 import struct SuperdiveCore.OnScreenTextStyle
@@ -72,6 +74,8 @@ struct AppPreferences: Codable, Equatable, Sendable {
     var t3Code = T3CodeSettings()
     /// Opt-in Mac Remote Relay preferences for CarPlay and iPhone control (off by default; tokens live only in Keychain).
     var remoteRelay = RemoteRelaySettings()
+    /// The apps Superdive never sees or acts in (`HiddenApps`). None by default.
+    var hiddenApps: [HiddenApp] = []
 
     static let customInstructionsLimit = 1000
 
@@ -83,7 +87,7 @@ struct AppPreferences: Codable, Equatable, Sendable {
         case autoResume, autoResumeSeconds, voiceMode, filterSideTalk, voiceLanguage, secondaryVoiceLanguage
         case speechEngine, localSpeechModelID
         case customInstructions, showInDock, panelAnchor, panelPosition, textStyle
-        case voiceReply, subtitlesEnabled, t3Code, remoteRelay
+        case voiceReply, subtitlesEnabled, t3Code, remoteRelay, hiddenApps
     }
 
     init() {}
@@ -131,6 +135,7 @@ struct AppPreferences: Codable, Equatable, Sendable {
         subtitlesEnabled = (try? container.decodeIfPresent(Bool.self, forKey: .subtitlesEnabled)) ?? defaults.subtitlesEnabled
         t3Code = (try? container.decodeIfPresent(T3CodeSettings.self, forKey: .t3Code)) ?? defaults.t3Code
         remoteRelay = (try? container.decodeIfPresent(RemoteRelaySettings.self, forKey: .remoteRelay)) ?? defaults.remoteRelay
+        hiddenApps = (try? container.decodeIfPresent(HiddenAppList.self, forKey: .hiddenApps))?.apps ?? defaults.hiddenApps
     }
 
     func encode(to encoder: any Encoder) throws {
@@ -159,6 +164,7 @@ struct AppPreferences: Codable, Equatable, Sendable {
         try container.encode(subtitlesEnabled, forKey: .subtitlesEnabled)
         try container.encode(t3Code, forKey: .t3Code)
         try container.encode(remoteRelay, forKey: .remoteRelay)
+        try container.encode(hiddenApps, forKey: .hiddenApps)
     }
 
     /// Resolves the speech-to-text engine to use right now: honors an explicit `.local` choice, and automatically

@@ -23,6 +23,22 @@ struct ReviewSummary: Equatable, Sendable {
     /// Sensitive data findings detected in the step or earlier typed text for a send/pay step. Never holds raw secrets.
     var sensitiveFindings: [SensitiveDataScanner.Finding] = []
 
+    /// The card for a question about an app.
+    static func question(_ request: ForegroundRequest) -> ReviewSummary {
+        switch request.kind {
+        case .bringForward:
+            return bringForward(step: request.step, app: request.app, reason: request.reason)
+        case .allowHidden(let inTheWay):
+            return ReviewSummary(
+                title: HUDCopy.allowHiddenTitle(app: request.app, inTheWay: inTheWay), approve: "Allow for this task",
+                cancel: "Keep hidden", countdownVerb: "", rows: [Row(label: "Action", value: request.step.summary)])
+        case .showAgain:
+            return ReviewSummary(
+                title: HUDCopy.showAgainTitle(app: request.app), approve: "Show again", cancel: "Keep hidden",
+                countdownVerb: "", rows: [Row(label: "Then", value: HUDCopy.showAgainDetail(app: request.app))])
+        }
+    }
+
     /// The explicit bring-forward card shown when a background step cannot run behind the user's windows.
     /// Never counts down; an unanswered card declines.
     static func bringForward(step: Step, app: String, reason: String) -> ReviewSummary {
