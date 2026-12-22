@@ -161,6 +161,9 @@ public actor Pilot {
     /// before it keeps them, so whoever sends them on later has nothing to leave out: the recent tasks and the quick
     /// answers (`remember`), the warm session (`finishConversation`) and the saved steps (`keepableRecipe`).
     private var staysInTask: Bool { touchedSensitive || readTheUsersOwn }
+    /// The user's last run: its task, and whether it stayed in it. Kept for every one of theirs, also one the Brain couldn't
+    /// go on with, and forgotten with the recent tasks.
+    private var ownRun: (task: Int, stays: Bool)?
     /// The apps the user hid as this run began. One hidden since may have been seen by it.
     private var hiddenAtStart: Set<HiddenApp.ID> = []
     /// This run ended because the user declined a review card (as opposed to cancellation/Stop).
@@ -1804,12 +1807,21 @@ public actor Pilot {
     /// next task starts afresh).
     public func forgetRecentTasks() async {
         recent.removeAll()
+        ownRun = nil
         priorRecent = nil
         approvedRecipients.removeAll()
         speculativePreLocate = nil
         lastSpeculativePointerPoint = nil
         await discardSpeculation(preserveWarm: false, detached: false)
         await clearWarmSession()
+    }
+
+    /// Whether what the user's `task` saw stays in it (`staysInTask`), so that its words go into no other one either ("do this
+    /// every morning"). Nil for a task it knows nothing of: it never ran here, was forgotten, or was about what Superdive
+    /// remembers.
+    public func keepsToItself(_ task: Int) -> Bool? {
+        guard let ownRun, ownRun.task == task else { return nil }
+        return taskRunning && agentScope == nil ? staysInTask : ownRun.stays
     }
 
     /// Keeps the `task` the user `asked` for, whose run just ended with `outcome`, for the next tasks' Brain and for
@@ -1984,6 +1996,7 @@ public actor Pilot {
         }
         taskOrigin = effectiveOrigin
         priorRecent = nil
+        if let task, agentScope == nil { ownRun = (task, true) }
         usage = Usage()
         pauseCount = 0
         // No look yet, or one planned ahead (`prepare`) before the task: stale only should the task begin paused.
@@ -2088,6 +2101,7 @@ public actor Pilot {
             diagnosticsToFlush = run.sink
         }
         await settleRecipe(outcome: outcome)
+        if let task, agentScope == nil { ownRun = ranMemoryCommand ? nil : (task, staysInTask) }
         // An agent's task isn't one of the user's: "do that again" never means it.
         if !ranMemoryCommand && !answeredQuickly && !fatalBrainError && agentScope == nil {
             remember(TaskCorrection.asked(original: asked, corrections: appliedSteers), outcome: outcome,

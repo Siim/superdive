@@ -5,6 +5,7 @@ import QuartzCore
 import SuperdiveMac
 import Synchronization
 // Selective: SuperdiveCore's `Observation` struct would shadow the module @Observable expands into.
+import protocol SuperdiveCore.Accessibility
 import enum SuperdiveCore.Action
 import protocol SuperdiveCore.ActionGuard
 import enum SuperdiveCore.ActionSpeed
@@ -48,6 +49,7 @@ import protocol SuperdiveCore.DictationTyping
 import struct SuperdiveCore.DictationWhereabouts
 import protocol SuperdiveCore.HarnessBrain
 import enum SuperdiveCore.KeepFocusMode
+import enum SuperdiveCore.LaterAnswer
 import enum SuperdiveCore.LaterGrammar
 import enum SuperdiveCore.MacCommand
 import protocol SuperdiveCore.MacControl
@@ -238,9 +240,10 @@ final class LiveSessionController: SessionController {
     @ObservationIgnored private let hiddenApps: HiddenApps
     @ObservationIgnored private(set) var taskShownHiddenApp: Int?
     @ObservationIgnored private let forgetSavedSteps: @Sendable ([HiddenApp]) async -> Void
-    /// What captures the screen instead of the real capture, and what does a `mac` command (beside the task in the app with
-    /// this pid, when there is one): the tests put in ones that do nothing here.
+    /// What captures the screen instead of the real capture, what tells the Pilot which app is in front, and what does a
+    /// `mac` command (beside the task in the app with this pid, when there is one): the tests put in ones that do nothing here.
     @ObservationIgnored private let capture: (any CapturingEyes)?
+    @ObservationIgnored private let accessibility: (any Accessibility)?
     @ObservationIgnored private let makeMac: @Sendable (Int32?) -> any MacControl
     /// Brings an app to the front.
     @ObservationIgnored private let activate: (NSRunningApplication) -> Void
@@ -263,6 +266,22 @@ final class LiveSessionController: SessionController {
     @ObservationIgnored private var stopping = false
     /// The task's corrections, newest last. Kept after the task ends, so Try again reruns it as it last ran.
     @ObservationIgnored private var corrections: [String] = []
+    /// The user's last task as they asked for it, for "do this every morning at nine" (`lastTask`). In memory only, and
+    /// forgotten with the recent tasks.
+    private struct OwnTask {
+        /// Empty for one that is nothing to do again ("hide Signal from Superdive", "remember that …").
+        var words: String
+        /// It carried on the one before: "and open Notes".
+        var isContinuation = false
+        /// Its number (`tasksStarted`) for the Pilot, which knows whether it stays in its task. Nil: the Pilot had no part in it,
+        /// or didn't get to start.
+        var task: Int?
+        var endedAt = ContinuousClock.now
+    }
+    @ObservationIgnored private var lastOwnTask: OwnTask?
+    /// The task under way carries on the one before (`continueTask`), and the Pilot has started on it.
+    @ObservationIgnored private var isContinuing = false
+    @ObservationIgnored private var hasRun = false
     /// When the current run last showed something new (`VoiceRouting.showsProgress`): asking again after
     /// `VoiceRouting.stalledAfter` without any nudges it.
     @ObservationIgnored private var lastProgressAt: ContinuousClock.Instant?
@@ -558,6 +577,7 @@ final class LiveSessionController: SessionController {
          forgetSavedSteps: @escaping @Sendable ([HiddenApp]) async -> Void = { await RecipeStore.shared.remove(about: $0) },
          screenIsLocked: @escaping () -> Bool = { ScreenLock.isLocked() },
          capture: (any CapturingEyes)? = nil,
+         accessibility: (any Accessibility)? = nil,
          makeMac: @escaping @Sendable (Int32?) -> any MacControl = { MacController(besideTaskIn: $0) },
          activate: @escaping (NSRunningApplication) -> Void = {
              // Cooperative activation: Superdive hands over its own activation (when it has it) to the app first.
@@ -576,6 +596,7 @@ final class LiveSessionController: SessionController {
         self.hiddenApps = hiddenApps
         self.forgetSavedSteps = forgetSavedSteps
         self.capture = capture
+        self.accessibility = accessibility
         self.makeMac = makeMac
         self.activate = activate
         self.pilotSettingsBox = PilotSettingsBox(settings.pilot)
@@ -916,6 +937,7 @@ final class LiveSessionController: SessionController {
 
     /// A request that is done as soon as it is asked: no screen capture, no Brain.
     private func finishAtOnce(_ requested: String, reply: String, spoken: Bool = true) {
+        lastOwnTask = OwnTask(words: "")
         takeRequest(requested)
         tasksStarted += 1
         voice.taskEnded(.stopped(""), stopping: true)
@@ -993,6 +1015,7 @@ final class LiveSessionController: SessionController {
         previous?.cancel()
         runnerID += 1
         let id = runnerID
+        lastOwnTask = OwnTask(words: "")
         takeRequest(requested)
         tasksStarted += 1
         hasTask = true
@@ -1743,6 +1766,7 @@ final class LiveSessionController: SessionController {
 
     /// Clears the Pilot's recent-task memory, any unused plan made ahead from it, and open-mic continuation state.
     private func clearRecentTasks() {
+        lastOwnTask = nil
         voice.forgetRecentTasks()
         if planningAhead, runner == nil {
             planningAhead = false
@@ -1796,10 +1820,13 @@ final class LiveSessionController: SessionController {
     private func startTask(_ original: String, corrections: [String], origin: RequestOrigin,
                            replacing previous: Task<Void, Never>?, done: [String] = [],
                            sessionKind: DiagnosticSessionKind = .appTyped, preset: Plan? = nil, agent: AgentJob? = nil) {
+        // One that is still being stopped never gets to `finish` once another has taken its place.
+        if let ownTask { lastOwnTask = ownTask }
         request = original
         agentJob = agent
         asker = agent?.client
         self.corrections = corrections
+        (isContinuing, hasRun) = (false, false)
         forgetPauses()
         taskOrigin = origin
         tasksStarted += 1
@@ -1817,6 +1844,7 @@ final class LiveSessionController: SessionController {
         agentJob = nil
         asker = nil
         corrections = []
+        (isContinuing, hasRun) = (true, false)
         forgetPauses()
         taskOrigin = taskOrigin.combined(with: origin)
         tasksStarted += 1
@@ -1923,6 +1951,7 @@ final class LiveSessionController: SessionController {
             relay.runStarted()
             agent?.runs.insert(relay.runs)
             ran = true
+            hasRun = true
             engine.hands.refusal = pointOnly ? Self.pointOnlyRefusal : nil
             // A takeover before the run is the run's pause (`pausePending`), not a brake on its first action. The run's
             // takeovers and Stop are measured on their own (`ActionBrake.measurements`).
@@ -2206,6 +2235,7 @@ final class LiveSessionController: SessionController {
     /// The task is over (or never started), with the run's `outcome` when it ran: capture, takeover and any review end
     /// with it. Its request and corrections stay, for Try again.
     private func finish(_ outcome: Outcome? = nil) {
+        if let ownTask { lastOwnTask = ownTask }
         // Only a task that ended by itself can be carried on by a sentence said just after (not one stopped or declined).
         voice.taskEnded(outcome, stopping: stopping || agentTaskRunning)
         if let agentJob, !agentJob.over {
@@ -3240,7 +3270,7 @@ final class LiveSessionController: SessionController {
              makeBrain: (ServiceSettings?) -> any Brain, jevTransport: any HTTPTransport,
              mlxManager: MLXModelManager,
              diagnostics: (any DiagnosticSink)?, memory: any MemoryStoring, hiddenApps: HiddenApps,
-             capture: (any CapturingEyes)?, mac: any MacControl,
+             capture: (any CapturingEyes)?, accessibility: (any Accessibility)?, mac: any MacControl,
              readPilotSettings: @escaping @Sendable () -> PilotSettings,
              isHUDFocused: @escaping @Sendable () -> Bool,
              onSyntheticPointer: (@Sendable (CGPoint) -> Void)?,
@@ -3263,7 +3293,7 @@ final class LiveSessionController: SessionController {
                 : services.wrapFastPlanner(around: rawBrain, sensitiveApps: { readPilotSettings().sensitiveApps })
             let stage = services.stage(settings: readPilotSettings, eyes: eyes, hands: hands, onFocusStolen: onFocusStolen)
             pilot = services.pilot(brain: brain, guardian: guardian, settings: settings, overhearing: overhearing,
-                                   memory: memory, eyes: eyes, hands: hands, diagnostics: diagnostics, stage: stage,
+                                   memory: memory, eyes: eyes, accessibility: accessibility, hands: hands, diagnostics: diagnostics, stage: stage,
                                    recipes: RecipeStore.shared, mac: mac, hiddenApps: hiddenApps,
                                    canMovePointerSpeculatively: canMovePointerSpeculatively)
         }
@@ -3312,7 +3342,7 @@ final class LiveSessionController: SessionController {
         let fresh = Engine(id: engineID, config: config, guardian: gate, settings: settings.pilot, overhearing: listener.ears,
                            makeBrain: makeBrain, jevTransport: jevTransport, mlxManager: mlxManager,
                            diagnostics: diagnostics, memory: settings.memoryStore, hiddenApps: hiddenApps,
-                           capture: capture, mac: TaskMac(makeMac(nil)) { [weak self] in await self?.giveKeyboardBack() },
+                           capture: capture, accessibility: accessibility, mac: TaskMac(makeMac(nil)) { [weak self] in await self?.giveKeyboardBack() },
                            readPilotSettings: { [pilotSettingsBox] in pilotSettingsBox.value },
                            isHUDFocused: { [hudFocusBox] in hudFocusBox.value },
                            onSyntheticPointer: { [weak monitor] point in monitor?.noteSyntheticPointer(at: point) },
@@ -4052,6 +4082,31 @@ final class LiveSessionController: SessionController {
         return true
     }
 
+    /// The user's task that runs, or is still being stopped.
+    private var ownTask: OwnTask? {
+        guard drivesPilot, asker == nil, let request else { return nil }
+        let task = hasRun ? tasksStarted : nil
+        guard Grammar.memoryCommand(request) == nil else { return OwnTask(words: "", task: task) }
+        // "Do it again" is the one before, with what was said since.
+        let before = LaterGrammar.pointsBack(request) ? lastOwnTask : nil
+        guard before?.words.isEmpty != true else { return OwnTask(words: "", task: task) }
+        // A nudge is Superdive's own words.
+        let words = Correction.asked(original: before?.words ?? request, corrections: corrections.filter { $0 != VoiceRouting.nudgeCorrection })
+        // Tried again or done again, the rest of a task is still that.
+        let isRest = isContinuing || lastOwnTask.map { $0.isContinuation && (before != nil || $0.words == words) } == true
+        return OwnTask(words: words, isContinuation: isRest, task: task)
+    }
+
+    /// What "this" is in "do this every morning at nine": the user's own task that runs, or ran last. Never a coding agent's.
+    func lastTask() async -> LastTask? {
+        let running = ownTask
+        guard let own = running ?? lastOwnTask else { return nil }
+        var staysInTask = false
+        if let task = own.task { staysInTask = await engine?.pilot.keepsToItself(task) ?? true }
+        let ago = own.endedAt.duration(to: .now)
+        return LastTask(request: own.words, isContinuation: own.isContinuation, ago: running == nil ? Double(ago.components.seconds) : nil, staysInTask: staysInTask)
+    }
+
     /// The app a watch means by "it": the one in front, or the user's last one when Superdive is.
     var frontAppInfo: AppInfo? {
         frontmostUserApp().flatMap { app in app.localizedName.map { AppInfo(name: $0, bundleID: app.bundleIdentifier, pid: app.processIdentifier) } }
@@ -4073,6 +4128,12 @@ final class LiveSessionController: SessionController {
         presentReply(text)
     }
 
+    /// How the task ended that the user asked to be told about. A reply it has said itself isn't said twice.
+    func sayEnd(_ text: String) {
+        guard shouldSpeakReplies else { return }
+        presentReply(text, deduplicateInRun: true)
+    }
+
     // MARK: Direct T3 Code Voice Control
 
     /// What a T3 Code server command comes to: a reply to show and say, or a thread to show in T3 Code itself.
@@ -4091,6 +4152,7 @@ final class LiveSessionController: SessionController {
         shownAnswer = nil
         let id = runnerID
         takeRequest(requested, origin: origin)
+        lastOwnTask = OwnTask(words: requested)
         tasksStarted += 1
         hasTask = true
         stopping = false
@@ -4621,6 +4683,8 @@ extension LiveSessionController: SpokenRouterHost {
     }
 
     var scheduleStarts: Bool { later?.isAboutToStart ?? false }
+
+    func answerToSchedule(_ words: String) -> LaterAnswer? { later?.answer(in: words) }
 
     func skipSchedule() {
         stopSpeaking()

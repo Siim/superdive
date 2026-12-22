@@ -8,6 +8,7 @@ import Testing
 /// Each line is a sentence, "=>", and what reads it:
 /// - `at 23.12 09:00 | open Mail`, `in 20 min | …`, `daily 09:00 | …`, `mon thu 16:00 | …`, `weekdays 09:00 | …`,
 ///   `monthly 5 09:00 | …`, `each 30 min | …`: a schedule with this time and this request
+/// - `mon 09:00 | again`: the user's last task at this time
 /// - `watch the build is done | open the log`: a watch and what follows it (`remind: …` when it is only told)
 /// - `reminder 23.12 09:00 | Call mum` (`-` without a time), `event 25.12 10:00 | Dentist`
 /// - `brain`, or the name of the family that reads it
@@ -72,6 +73,7 @@ import Testing
         case .schedule(let request, let when, let estonian)?: return (show(when) + " | " + request, estonian)
         case .watch(let watch)?:
             return ("watch " + watch.condition + (watch.followUp.map { " | " + $0 } ?? "") + (watch.reminder.map { " | remind: " + $0 } ?? ""), watch.estonian)
+        case .again(let more, let when, let estonian)?: return (show(when) + " | again" + (more.map { " " + $0 } ?? ""), estonian)
         case .some: return ("later", nil)
         case nil: break
         }
@@ -193,6 +195,8 @@ import Testing
     send the report, the slides and the invoice to Karin tomorrow at nine => at 23.12 09:00 | send the report, the slides and the invoice to Karin
     send the report to Karin by email tomorrow at nine => at 23.12 09:00 | send the report to Karin by email
     send the agenda to the dentist tomorrow at nine => at 23.12 09:00 | send the agenda to the dentist
+    do it again tomorrow at nine => at 23.12 09:00 | again
+    do the same thing on Friday at four => at 25.12 16:00 | again
     send this email to Anna at five => at 22.12 17:00 | send this email to Anna
     send the email tomorrow at eight => at 23.12 08:00 | send the email
     send a message to the team tomorrow at nine => at 23.12 09:00 | send a message to the team
@@ -282,6 +286,8 @@ import Testing
     every 24 hours back up my notes => each 1440 min | back up my notes
     every night at ten mute Slack until nine in the morning => daily 22:00 | mute Slack until nine in the morning
     every weekday at nine turn off notifications until lunch => weekdays 09:00 | turn off notifications until lunch
+    do this every morning at nine => daily 09:00 | again
+    every Friday do the same thing => fri 09:00 | again
     every Monday at nine open the tasks for this week => mon 09:00 | open the tasks for this week
     every Friday at four show me what I did this week => fri 16:00 | show me what I did this week
     every Friday at five empty the trash, then quit all apps => fri 17:00 | empty the trash, then quit all apps
@@ -554,6 +560,41 @@ import Testing
     when the export is done, send it to Anna tomorrow at nine => brain
     when the page loads, click Sign in => brain
     tell me when the shop opens => brain
+    when Anna writes back, tell me => watch Anna writes back
+    when Anna writes back tell me => watch Anna writes back
+    when Karin writes back, open the chat => watch Karin writes back | open the chat
+    when Karin writes back open the chat => watch Karin writes back | open the chat
+    when Anna answers back tell me => watch Anna answers back
+    when Anna replies back, open Mail => watch Anna replies back | open Mail
+    when the server comes back up, tell me => watch the server comes back up
+    when the server comes back up open the log => watch the server comes back up | open the log
+    when the internet comes back, resume the upload => watch the internet comes back | resume the upload
+    when the server comes back online open the log => watch the server comes back online | open the log
+    when the status changes back to green, tell me => watch the status changes back to green
+    when the status changes back to green open the log => watch the status changes back to green | open the log
+    when the site goes back online, tell me => watch the site goes back online
+    when Anna calls back, open Notes => watch Anna calls back | open Notes
+    when Anna is back, open the chat => watch Anna is back | open the chat
+    when the server is back up tell me => watch the server is back up
+    when the server starts back up, tell me => watch the server starts back up
+    when the server starts back up open the log => watch the server starts back up | open the log
+    when the server boots back up, tell me => watch the server boots back up
+    when the timer starts back up the project => watch the timer starts | back up the project
+    when the price comes close to 100, tell me => watch the price comes close to 100
+    let me know when Anna writes back => watch Anna writes back
+    let me know when the internet is back => watch the internet is back
+    tell me when Anna writes back => watch Anna writes back
+    tell me when Anna writes back and open the chat => watch Anna writes back | open the chat
+    tell me when the shop is back => brain
+    tell me when the server is back up => watch the server is back up
+    when Anna gets back to me, open Mail => watch Anna gets back to me | open Mail
+    when the site is back up, tell me => watch the site is back up
+    when the page comes back, click Save => brain
+    when I come back, open Mail => brain
+    when the build is done back up the project => watch the build is done | back up the project
+    when the build is done, back up the project => watch the build is done | back up the project
+    when the download completes back up the folder => watch the download completes | back up the folder
+    when the mail comes back up my notes => watch the mail comes | back up my notes
     ## English: reminders and the calendar
     remind me every Monday at nine to open the tasks due Friday => brain
     remind me every Thursday at four to send the agenda to Karin on Monday => brain
@@ -702,6 +743,9 @@ import Testing
     saada kiri arstile homme kell üheksa => at 23.12 09:00 | saada kiri arstile
     saada kiri ära homme kell üheksa => at 23.12 09:00 | saada kiri ära
     saada Annale kiri homme kell üheksa => at 23.12 09:00 | saada Annale kiri
+    tee sama homme kell üheksa => at 23.12 09:00 | again
+    tee seda uuesti reedel kell viis => at 25.12 17:00 | again
+    tee see korda homme kell üheksa => at 23.12 09:00 | tee see korda
     saada see Annale homme kell üheksa => at 23.12 09:00 | saada see Annale
     saada see pilt Annale reedel kell viis => at 25.12 17:00 | saada see pilt Annale
     saada aruanne Karinile meiliga homme kell üheksa => at 23.12 09:00 | saada aruanne Karinile meiliga
@@ -777,6 +821,8 @@ import Testing
     homme õhtul sulge kõik => at 23.12 19:00 | sulge kõik
     siis homme kell 8 ava Mail ja vasta Annale => at 23.12 08:00 | ava Mail ja vasta Annale
     ## Estonian: again and again
+    tee seda igal hommikul kell üheksa => daily 09:00 | again
+    igal reedel korda seda => fri 09:00 | again
     igal reedel ava Netflix õhtul => fri 19:00 | ava Netflix
     igal reedel sulge => fri 09:00 | sulge
     igal argipäeval kell 9 ava Mail => weekdays 09:00 | ava Mail
@@ -1061,6 +1107,12 @@ import Testing
     kui ehitus on valmis, ava logi homme kell üheksa => brain
     kui palju see maksab => brain
     kui leht on laetud, vajuta Logi sisse => brain
+    kui Anna kirjutab tagasi, ütle mulle => watch Anna kirjutab tagasi
+    kui Karin kirjutab tagasi ava vestlus => watch Karin kirjutab tagasi | ava vestlus
+    kui server tuleb tagasi, anna teada => watch server tuleb tagasi
+    kui Anna on tagasi, ava vestlus => watch Anna on tagasi | ava vestlus
+    anna teada, kui internet on tagasi => watch internet on tagasi
+    kui olek muutub tagasi roheliseks, ütle mulle => watch olek muutub tagasi roheliseks
     ## Estonian: reminders and the calendar
     tuleta mulle meelde iga päev kell üheksa ravimit võtta kaks nädalat => brain
     tuleta mulle meelde iga päev kell üheksa ravimit võtta, aga mitte pühapäeval => brain

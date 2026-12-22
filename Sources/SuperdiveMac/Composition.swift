@@ -222,7 +222,7 @@ public final class Services: Sendable {
     /// `stage` enables background venue selection when `settings.backgroundMode` is on.
     public func pilot(brain: any Brain, guardian: any ActionGuard, settings: PilotSettings = PilotSettings(),
                       overhearing: (any Overhearing)? = nil, memory: (any MemoryStoring)? = nil,
-                      eyes: (any Eyes)? = nil, hands: (any Hands)? = nil,
+                      eyes: (any Eyes)? = nil, accessibility: (any Accessibility)? = nil, hands: (any Hands)? = nil,
                       diagnostics: (any DiagnosticSink)? = nil, stage: (any Stage)? = nil,
                       recipes: (any RecipeStoring)? = nil, mac: (any MacControl)? = MacController(),
                       hiddenApps: HiddenApps = .shared,
@@ -230,7 +230,7 @@ public final class Services: Sendable {
         // From the start: music the user paused by hand a moment ago looks as if it still played, and the first "pause the
         // music" would start it.
         if mac != nil { PlayMemory.shared.listen(.live) }
-        return Pilot(ports: PilotPorts(eyes: eyes ?? self.eyes, accessibility: accessibility, reflexes: reflexes, brain: brain,
+        return Pilot(ports: PilotPorts(eyes: eyes ?? self.eyes, accessibility: accessibility ?? self.accessibility, reflexes: reflexes, brain: brain,
                                 hands: hands ?? self.hands, guardian: guardian, apps: apps, overhearing: overhearing,
                                 memory: memory, diagnostics: diagnostics, classifyApp: Self.classifyApp, stage: stage,
                                 ocr: service.localVision.visionOCREnabled ? ocr : nil, recipes: recipes, mac: mac,

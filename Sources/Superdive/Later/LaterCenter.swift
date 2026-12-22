@@ -46,11 +46,17 @@ struct LaterPorts {
     /// Runs a request as the session does any other, with `RequestOrigin.later`.
     var submit: (String) -> Void = { _ in }
     var hasTask: () -> Bool = { false }
+    /// Stop, as the HUD's button.
+    var stopTask: () -> Void = {}
     var tasksStarted: () -> Int = { 0 }
+    /// What "do this every morning at nine" is about. Nil when the session can't tell any more.
+    var lastTask: () async -> LastTask? = { nil }
     /// Shows a line on the HUD for a few seconds.
     var tell: (String) -> Void = { _ in }
     /// Says it aloud when spoken replies are on. It may go to the voice service: no file names, no hidden app's name.
     var say: (String) -> Void = { _ in }
+    /// The same for how a task ended, whose reply the session may just have said.
+    var sayEnd: (String) -> Void = { _ in }
     /// A macOS notification, with a button that shows the app. False when macOS doesn't take it.
     var post: (_ title: String, _ text: String, _ app: (name: String, pid: Int32)?) async -> Bool = { _, _, _ in false }
     var askForNotifications: () -> Void = {}
@@ -71,6 +77,18 @@ struct LaterPorts {
     /// Keeps App Nap away while something is watched.
     var stayAwake: (Bool) -> Void = { _ in }
     var sleep: @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
+}
+
+/// The user's last task, for one that is to be done again later.
+struct LastTask: Equatable {
+    /// In the user's words, with their corrections.
+    var request: String
+    /// It carried on the one before, and may mean nothing without it.
+    var isContinuation = false
+    /// Seconds since it ended. Nil while it runs.
+    var ago: TimeInterval?
+    /// It was in a sensitive or hidden app, or read the calendar: nothing of it goes anywhere else.
+    var staysInTask = false
 }
 
 /// The line about later on the HUD, with its buttons.
@@ -114,6 +132,12 @@ final class LaterCenter {
     /// Written down, and about to be submitted. Observed, as Escape still skips it.
     private var starting: Starting?
     @ObservationIgnored private var running: Running?
+    /// The user asked to hear when the task that runs is done.
+    @ObservationIgnored private var promised: Promised?
+    /// The request scheduled last, which "do the same on Fridays" said next is about.
+    @ObservationIgnored private var scheduled: (request: String, at: Date)?
+    /// What was submitted last with its context in front ("The export has finished. Now send it to Anna"): that is over.
+    @ObservationIgnored private var submittedInContext: String?
     @ObservationIgnored private var loop: Task<Void, Never>?
     @ObservationIgnored private var minuteLoop: Task<Void, Never>?
     @ObservationIgnored private var watchRuns: [Watch.ID: Task<Void, Never>] = [:]
@@ -125,7 +149,16 @@ final class LaterCenter {
         var isSkipped = false
     }
 
+    private struct Promised {
+        var reminders: [String]
+        var reminder: String? { reminders.isEmpty ? nil : reminders.joined(separator: ", ") }
+        var estonian: Bool
+        /// The session's count of tasks: a correction is still the same one.
+        var task: Int
+    }
+
     private struct Running {
+        var schedule: Schedule
         var title: String
         var estonian: Bool
         /// The session's count of tasks once this one started.
@@ -149,6 +182,8 @@ final class LaterCenter {
     static let loginOfferLasts: Duration = .seconds(45)
     /// How long "wait" and "not now" put off a one-time schedule.
     static let putOffFor: TimeInterval = 600
+    /// How long after a task "do this every morning" still means it: as long as the next tasks hear of it.
+    static let lastTaskCounts: TimeInterval = 600
 
     init(ports: LaterPorts, store: LaterStore = LaterStore()) {
         self.ports = ports
@@ -287,7 +322,7 @@ final class LaterCenter {
     func take(_ text: String, origin: RequestOrigin, taskRunning: Bool) -> (() async -> String)? {
         // Its own requests run now; a schedule never makes another.
         guard !origin.isLater else { return nil }
-        if isAboutToStart, let answer = LaterAnswer(text, now: ports.now(), calendar: ports.calendar()) {
+        if isAboutToStart, let answer = answer(in: text) {
             // Now, not when the reply is asked for: the countdown could run out in between.
             let said = act(on: answer)
             return { [ports] in
@@ -295,11 +330,31 @@ final class LaterCenter {
                 return ""
             }
         }
-        guard let command = LaterGrammar.parse(text, book: book, taskRunning: taskRunning, now: ports.now(), calendar: ports.calendar()) else { return nil }
+        // "Stop the weekly report", which is being done: this one, and not those to come. "Don't send it to Anna" corrects it.
+        if let running, taskRunning, LaterAnswer.stops(text, running.schedule, calendar: ports.calendar()) {
+            // Now: a task that was paused for these words goes on once they are taken.
+            ports.stopTask()
+            return { "" }
+        }
+        var command = LaterGrammar.parse(text, book: book, taskRunning: taskRunning, now: ports.now(), calendar: ports.calendar())
+        // "Cancel the report", with several that have one: the one on the HUD.
+        if isAboutToStart, let shown, named(text, shown) == .delete { command = .cancel(schedules: [shown.id], watches: [], estonian: shown.estonian) }
+        guard let command else { return nil }
         // Its words would come back later as the user's own.
         guard origin != .agent else {
             let refusal = copy(false).notYours
             return { refusal }
+        }
+        if case .tellOfTask(let reminder, let estonian) = command {
+            // Now, as the task may end before the reply is asked for. What was to be told then already still is.
+            let task = ports.tasksStarted()
+            var reminders = promised?.task == task ? promised?.reminders ?? [] : []
+            if let reminder, !reminders.contains(reminder) { reminders.append(reminder) }
+            let asked = Promised(reminders: reminders, estonian: estonian, task: task)
+            promised = asked
+            ports.askForNotifications()
+            let reply = copy(estonian).willTell(reminder: asked.reminder)
+            return { reply }
         }
         guard !isElsewhere else {
             let refusal = copy(command.isEstonian).elsewhere
@@ -310,6 +365,21 @@ final class LaterCenter {
             return await self?.reply(to: command) ?? ""
         }
     }
+
+    /// The schedule that counts down, or is just being started.
+    private var shown: Schedule? {
+        if let starting { return starting.schedule }
+        return queue.showing.flatMap { showing in book.schedules.first { $0.id == showing.item.id } }
+    }
+
+    /// What the user answers to the countdown, also when they call the schedule by its name.
+    func answer(in text: String) -> LaterAnswer? {
+        if let answer = LaterAnswer(text, now: ports.now(), calendar: ports.calendar()) { return answer }
+        if let shown, case .answer(let answer)? = named(text, shown) { return answer }
+        return nil
+    }
+
+    private func named(_ text: String, _ schedule: Schedule) -> LaterAnswer.Named? { LaterAnswer.named(text, schedule, now: ports.now(), calendar: ports.calendar()) }
 
     /// Returns what it told the user.
     private func act(on answer: LaterAnswer) -> String? {
@@ -326,24 +396,34 @@ final class LaterCenter {
         let now = ports.now(), calendar = ports.calendar()
         switch command {
         case .schedule(let request, let when, let estonian):
-            let copy = copy(estonian)
-            if case .every(.interval(let minutes)) = when, minutes < Self.shortestInterval { return copy.tooOften }
-            let schedule = Schedule(request: request, when: LaterWhen(when, calendar: calendar), estonian: estonian, createdAt: now)
-            guard book.add(schedule) else { return copy.tooMany }
-            guard await save() else {
-                book.remove(schedule.id)
-                return copy.notSaved
+            return await add(request, when, estonian: estonian)
+        case .again(let more, let when, let estonian):
+            guard let request = await lastRequest() else { return copy(estonian).sayItInFull }
+            return await add(request + (more.map { " " + $0 } ?? ""), when, estonian: estonian)
+        case .unclear(let estonian):
+            return copy(estonian).sayItInFull
+        case .tellOfTask(let reminder, let estonian):
+            return copy(estonian).willTell(reminder: reminder)
+        case .watch(var request):
+            // "When the build is done, do the same thing": what that is, what was waited for doesn't say.
+            if let followUp = request.followUp, !LaterCopy.needsContext(followUp) {
+                if LaterGrammar.variesWhatWasDone(followUp) { return copy(request.estonian).sayItInFull }
+                if LaterGrammar.pointsBack(followUp) {
+                    guard let last = await lastRequest() else { return copy(request.estonian).sayItInFull }
+                    request.followUp = last
+                }
             }
-            ports.askForNotifications()
-            offerLogin()
-            tick()
-            return copy.added(schedule, now: now)
-        case .watch(let request):
             return await startWatching(request)
         case .list(let estonian):
             return copy(estonian).overview(book, now: now)
         case .cancel(let schedules, let watches, let estonian):
-            let titles = book.schedules.filter { schedules.contains($0.id) }.map { LaterCopy.title($0.request) }
+            var cancelled = book.schedules.filter { schedules.contains($0.id) }
+            // One that is just being started doesn't start. A one-time one is out of the book by then.
+            if let starting, !starting.isSkipped, schedules.contains(starting.schedule.id) {
+                self.starting?.isSkipped = true
+                if !cancelled.contains(where: { $0.id == starting.schedule.id }) { cancelled.append(starting.schedule) }
+            }
+            let titles = cancelled.map { LaterCopy.title($0.request) }
                 + book.watches.filter { watches.contains($0.id) }.map { copy(estonian).watching($0, now: now) }
             for id in schedules { book.remove(id) }
             for watch in book.watches where watches.contains(watch.id) { end(watch) }
@@ -361,6 +441,34 @@ final class LaterCenter {
             changed()
             return copy(estonian).stoppedWatching(count)
         }
+    }
+
+    private func add(_ request: String, _ when: SpokenTime.When, estonian: Bool) async -> String {
+        let now = ports.now(), copy = copy(estonian)
+        if case .every(.interval(let minutes)) = when, minutes < Self.shortestInterval { return copy.tooOften }
+        let schedule = Schedule(request: request, when: LaterWhen(when, calendar: ports.calendar()), estonian: estonian, createdAt: now)
+        guard book.add(schedule) else { return copy.tooMany }
+        guard await save() else {
+            book.remove(schedule.id)
+            return copy.notSaved
+        }
+        scheduled = (request, now)
+        ports.askForNotifications()
+        offerLogin()
+        tick()
+        return copy.added(schedule, now: now)
+    }
+
+    /// What was asked for last, in words that say it all by themselves. Nil when nobody can tell any more, and for a task that
+    /// keeps to itself.
+    private func lastRequest() async -> String? {
+        let task = await ports.lastTask()
+        // Said after another schedule was set, "do the same on Fridays" means that one.
+        if let scheduled, case let ago = ports.now().timeIntervalSince(scheduled.at), ago <= Self.lastTaskCounts, task == nil || task?.ago.map({ ago <= $0 }) == true { return scheduled.request }
+        guard let task, task.ago ?? 0 <= Self.lastTaskCounts, !task.staysInTask else { return nil }
+        // With its corrections it still begins with that context.
+        if let submittedInContext, task.request.hasPrefix(submittedInContext) { return nil }
+        return LaterGrammar.repeatable(task.request, isContinuation: task.isContinuation)
     }
 
     private func copy(_ estonian: Bool) -> LaterCopy { LaterCopy(estonian: estonian, calendar: ports.calendar(), twelveHours: ports.twelveHours) }
@@ -463,7 +571,7 @@ final class LaterCenter {
 
     /// The same, for words that may ask for later ("wait", "not now, in an hour").
     func answerAloud(_ words: String) {
-        guard let answer = LaterAnswer(words, now: ports.now(), calendar: ports.calendar()), let text = act(on: answer) else { return }
+        guard let answer = answer(in: words), let text = act(on: answer) else { return }
         ports.say(text)
     }
 
@@ -495,9 +603,11 @@ final class LaterCenter {
                 book.putBack(schedule)
                 return changed()
             }
-            running = Running(title: title, estonian: schedule.estonian, task: ports.tasksStarted() + 1)
+            running = Running(schedule: schedule, title: title, estonian: schedule.estonian, task: ports.tasksStarted() + 1)
             ports.keepDisplayOn(true)
-            ports.submit(copy(schedule.estonian).submitted(schedule))
+            let request = copy(schedule.estonian).submitted(schedule)
+            submittedInContext = schedule.context == nil ? nil : request
+            ports.submit(request)
             // Something the session does on the spot ("mute") starts no task.
             if ports.tasksStarted() < running?.task ?? 0, !ports.hasTask() { return finished(.done(nil)) }
             wait(forDue: true)
@@ -506,6 +616,7 @@ final class LaterCenter {
 
     /// The session's events, for the task a schedule started.
     func apply(_ event: PilotEvent) {
+        if case .outcome(let outcome) = event { tell(of: outcome) }
         guard running != nil else { return }
         switch event {
         case .outcome(let outcome):
@@ -554,6 +665,26 @@ final class LaterCenter {
         // The HUD shows how it went to anyone who is there.
         if ports.isAway() { Task { _ = await ports.post(done.title, copy.ended(outcome), nil) } }
         changed()
+    }
+
+    /// The task ended that the user asked to hear of. The HUD shows that, and the session says a reply: what is added is a
+    /// notification for a user who is away, and words for an end that has none.
+    private func tell(of outcome: Outcome) {
+        guard let promised else { return }
+        self.promised = nil
+        // Another task came in its place.
+        guard promised.task == ports.tasksStarted() else { return }
+        let copy = copy(promised.estonian), reminder = copy.reminder(promised.reminder), isAway = ports.isAway()
+        // One a schedule started tells of its end by itself, but not of what to be reminded of.
+        if isAway && running == nil || !reminder.isEmpty {
+            let text = copy.ended(outcome) + reminder
+            Task { if !(await ports.post("Superdive", text, nil)) { ports.tell(text) } }
+        }
+        // Whoever stopped it knows.
+        if case .stopped = outcome { return }
+        guard !ports.isLocked() else { return }
+        let reply: String? = if case .done(let reply?) = outcome, !reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { reply } else { nil }
+        ports.sayEnd((reply ?? copy.ended(outcome)) + reminder)
     }
 
     // MARK: Watches
