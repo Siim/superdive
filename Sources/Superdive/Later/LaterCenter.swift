@@ -269,6 +269,14 @@ final class LaterCenter {
         for run in watchRuns.values { run.cancel() }
     }
 
+    /// Saves the schedules as they are now, for the end of the app: `save` needs the main actor, where nothing runs any
+    /// more. Nil when there is nothing of this copy's to save.
+    func lastSave() -> (@Sendable () async -> Void)? {
+        guard isLoaded, !isElsewhere else { return nil }
+        revision += 1
+        return { [store, book, revision] in _ = await store.save(book, revision: revision) }
+    }
+
     /// Returns once the file is read.
     func untilLoaded() async { await loading?.value }
 

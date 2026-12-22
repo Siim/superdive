@@ -125,9 +125,9 @@ final class LocalStreamingRecognizerCache: @unchecked Sendable {
     private var idleRecognizer: LocalStreamingRecognizer?
     private var closed = false
 
-    /// Waits for the call in progress and lets no other reach the library, however the process ends: Quit, an update, a
-    /// signal's exit, the command line. Asked for after a model has loaded, as macOS runs these in reverse order and the
-    /// library must still be whole.
+    /// Waits for the call in progress and lets no other reach the library, for a process that ends with a plain `exit()`, as
+    /// the tests' does: the app and the command line end before the library takes itself apart (`ProcessEnd`). Asked for
+    /// after a model has loaded, as macOS runs these in reverse order and the library must still be whole.
     private static let closesAtExit: Void = {
         atexit {
             LocalStreamingRecognizer.processEnds.store(true, ordering: .releasing)

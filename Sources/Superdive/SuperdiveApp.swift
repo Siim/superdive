@@ -39,6 +39,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         AppModel.shared.shutdown()
         DiagnosticLog.shared.flushSync()
+        // Last, with everything saved. Sparkle's installer only waits for the process to be gone.
+        ProcessEnd.skipLibraries()
     }
 
     /// A click on the Dock icon (Show in Dock) starts a session; opened again any other way, the panel comes back.

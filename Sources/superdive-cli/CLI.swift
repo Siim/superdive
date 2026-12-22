@@ -16,20 +16,21 @@ struct CLI {
         do {
             switch command {
             case "point": try await PointCommand.run(Options(rest))
-            case "run": exit(try await RunCommand.run(Options(rest)))
+            case "run": ProcessEnd.now(try await RunCommand.run(Options(rest)))
             case "bench": try await BenchCommand.run(Options(rest))
             case "benchmark": try await BenchmarkCommand.run(args: rest)
-            case "listen": exit(try await ListenCommand.run(Options(rest)))
-            case "bgcheck": exit(await BGCheckCommand.run(rest))
-            case "eval": exit(try await EvalCommand.run(rest))
+            case "listen": ProcessEnd.now(try await ListenCommand.run(Options(rest)))
+            case "bgcheck": ProcessEnd.now(await BGCheckCommand.run(rest))
+            case "eval": ProcessEnd.now(try await EvalCommand.run(rest))
             case "mcp": await MCPCommand.serve()
             case "-h", "--help", "help": usage(status: 0)
             default: usage()
             }
         } catch {
             fputs("superdive: \(error)\n", stderr)
-            exit(1)
+            ProcessEnd.now(1)
         }
+        ProcessEnd.now(0)
     }
 
     static func usage(status: Int32 = 2) -> Never {
@@ -52,7 +53,7 @@ struct CLI {
 
         Keys: JEV_API_KEY, GROQ_API_KEY, and ELEVENLABS_API_KEY, or ~/.config/superdive/dev.env
         """)
-        exit(status)
+        ProcessEnd.now(status)
     }
 }
 
@@ -198,7 +199,7 @@ enum PointCommand {
         if runs > 1, !totals.isEmpty {
             print("settled frame → snapped point: p50 \(f(percentile(totals, 0.5))) ms, p95 \(f(percentile(totals, 0.95))) ms over \(totals.count) runs")
         }
-        if !found { exit(3) }
+        if !found { ProcessEnd.now(3) }
     }
 }
 

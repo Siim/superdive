@@ -13,6 +13,7 @@ import struct SuperdiveCore.LocalVisionSettings
 import struct SuperdiveCore.OllamaVisionEngine
 import enum SuperdiveCore.Outcome
 import enum SuperdiveCore.PilotState
+import class SuperdiveCore.RecipeStore
 import enum SuperdiveCore.ReflexBackend
 import struct SuperdiveCore.RemoteCommandRequest
 import struct SuperdiveCore.RemoteCommandResponse
@@ -366,6 +367,14 @@ final class AppModel {
         Task { await relay.stop() }
         agentServer?.stop()
         (session as? LiveSessionController)?.shutdown()
+        // What is still on its way to disk gets there: a recipe waits a moment for the next one, a schedule or a fact may be
+        // being written.
+        let lastSave = later?.lastSave(), memory = settings.memoryStore
+        ProcessEnd.finish {
+            await lastSave?()
+            await RecipeStore.shared.flush()
+            _ = await memory.all()
+        }
     }
 
     // MARK: Coding agents
