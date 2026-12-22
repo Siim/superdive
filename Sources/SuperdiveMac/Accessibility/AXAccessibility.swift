@@ -286,7 +286,8 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
         return await onQueue {
             let deadline = ContinuousClock.now + Self.scrollPaneDeadline
             guard let found = self.findScrollArea(at: point, deadline: deadline) else { return nil }
-            return ScrollPane(position: found.position, holdsFocus: self.focusIsInside(found.area, deadline: deadline))
+            let height = AX.frame(origin: AX.attribute(found.area, AX.position), extent: AX.attribute(found.area, AX.size))?.height
+            return ScrollPane(position: found.position, holdsFocus: self.focusIsInside(found.area, deadline: deadline), height: height)
         }
     }
 
@@ -1277,9 +1278,12 @@ public struct ScrollPane: Sendable, Equatable {
     public var position: Double?
     /// Whether the keyboard focus is in it, so Home, End and cmd+arrow reach it.
     public var holdsFocus: Bool
+    /// How much of it shows; nil when it can't be read.
+    public var height: CGFloat?
 
-    public init(position: Double?, holdsFocus: Bool) {
+    public init(position: Double?, holdsFocus: Bool, height: CGFloat? = nil) {
         self.position = position
         self.holdsFocus = holdsFocus
+        self.height = height
     }
 }

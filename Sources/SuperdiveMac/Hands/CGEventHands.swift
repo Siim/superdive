@@ -205,8 +205,8 @@ public final class CGEventHands: Hands, @unchecked Sendable {
                 try await type(text, into: into, stroke: stroke)
             case let .keys(chord):
                 try await press(chord, stroke: stroke)
-            case let .scroll(direction, point):
-                try await scroll(direction, at: point, stroke: stroke)
+            case let .scroll(direction, point, pages):
+                try await scroll(direction, at: point, pages: pages, stroke: stroke)
             case let .openApp(name):
                 try checkpoint(stroke)
                 try await openApp(name)
@@ -685,7 +685,7 @@ public final class CGEventHands: Hands, @unchecked Sendable {
     // MARK: Scroll
 
     public func scroll(_ direction: ScrollDirection, at point: CGPoint? = nil) async throws {
-        try await scroll(direction, at: point, stroke: Stroke())
+        try await scroll(direction, at: point, pages: nil, stroke: Stroke())
     }
 
     /// Gestures at most for a scroll to the top or bottom by the wheel (`wheelToEnd`), and the ticks/pixels/interval in them.
@@ -697,7 +697,7 @@ public final class CGEventHands: Hands, @unchecked Sendable {
     /// Scrolls at `point`, or with no point under the pointer while it is over a window of the app in front, otherwise in
     /// that app's frontmost window (`AXAccessibility.unaimedScrollPoint`): never over another app's window. The pointer
     /// goes there first: the window under it is what scrolls.
-    private func scroll(_ direction: ScrollDirection, at point: CGPoint?, stroke: Stroke) async throws {
+    private func scroll(_ direction: ScrollDirection, at point: CGPoint?, pages: Double?, stroke: Stroke) async throws {
         let location: CGPoint
         if let point {
             location = point
@@ -713,6 +713,12 @@ public final class CGEventHands: Hands, @unchecked Sendable {
         switch direction {
         case .up, .down:
             let pacing = self.pacing
+            if let pages {
+                let height = await pageHeight(at: location)
+                let ticks = Self.ticks(for: ScrollAmount.points(pages: pages, height: height), atLeast: pacing.scrollSteps)
+                return try await wheel(direction == .up ? ticks : ticks.map(-), interval: pacing.scrollStepInterval, at: location,
+                                       stroke: stroke)
+            }
             let delta = direction == .up ? pacing.scrollStepDelta : -pacing.scrollStepDelta
             try await wheel(delta, steps: pacing.scrollSteps, interval: pacing.scrollStepInterval, at: location, stroke: stroke)
         case .top, .bottom:
@@ -750,6 +756,25 @@ public final class CGEventHands: Hands, @unchecked Sendable {
         }
     }
 
+    /// How much of what scrolls at `location` shows: its pane's height, else the front window's, less its title bar.
+    private func pageHeight(at location: CGPoint) async -> CGFloat {
+        let pane = await scrollPane(at: location)
+        if let height = pane?.height, height >= 80 { return min(height, 4000) }
+        if let window = await accessibility.focusedWindowFrame(), window.height >= 160 { return window.height - 80 }
+        return 700
+    }
+
+    /// The most one tick scrolls when a scroll has a length: more, and some apps skip or blur the lines between.
+    static let longestTick: CGFloat = 120
+
+    /// `points` split into ticks that add up to it exactly.
+    static func ticks(for points: CGFloat, atLeast least: Int) -> [Int32] {
+        let total = Int(points)
+        guard total > 0 else { return [] }
+        let count = max(1, min(total, max(least, Int((points / longestTick).rounded(.up)))))
+        return (1...count).map { Int32(total * $0 / count - total * ($0 - 1) / count) }
+    }
+
     private func unaimedScrollPoint() async -> CGPoint? {
         if let unaimedScroll { return await unaimedScroll() }
         return await accessibility.unaimedScrollPoint()
@@ -763,10 +788,15 @@ public final class CGEventHands: Hands, @unchecked Sendable {
     /// One wheel gesture at `location`: `steps` ticks of `delta` pixels spaced by `interval` (no sleep after the final
     /// tick). A gesture that began ends, also when it is cut off: an app left mid-gesture may keep scrolling.
     private func wheel(_ delta: Int32, steps: Int, interval: Duration, at location: CGPoint, stroke: Stroke) async throws {
-        let tickCount = max(1, steps)
+        try await wheel(Array(repeating: delta, count: max(1, steps)), interval: interval, at: location, stroke: stroke)
+    }
+
+    /// One wheel gesture at `location` with a tick for each of `deltas`, as above.
+    private func wheel(_ deltas: [Int32], interval: Duration, at location: CGPoint, stroke: Stroke) async throws {
+        let tickCount = deltas.count
         var began = false
         do {
-            for step in 0..<tickCount {
+            for (step, delta) in deltas.enumerated() {
                 try checkpoint(stroke)
                 guard let event = CGEvent(scrollWheelEvent2Source: source, units: .pixel, wheelCount: 1,
                                           wheel1: delta, wheel2: 0, wheel3: 0)

@@ -477,6 +477,19 @@ private final class TaskSlot: Sendable {
                      scrollPane: pane)
     }
 
+    /// A page is 85% of what shows, so its last lines stay as context; the same events as any scroll carry it.
+    @Test(arguments: [(0.5, ScrollDirection.down, -425), (1, .up, 850), (2, .down, -1700)])
+    func aScrollByPagesGoesByThePanesHeight(pages: Double, direction: ScrollDirection, total: Int64) async throws {
+        let list = CGPoint(x: 500, y: 400)
+        let poster = RecordingPoster(pointer: list)
+        try await hands(poster) { _ in ScrollPane(position: 0.5, holdsFocus: false, height: 1000) }
+            .perform(.scroll(direction, at: list, pages: pages))
+        let wheel = poster.events.filter { $0.type == CGEventType.scrollWheel.rawValue }
+        #expect(wheel.map(\.scrollDelta).reduce(0, +) == total)
+        #expect(wheel.allSatisfy { abs($0.scrollDelta) <= 120 && $0.tag == SuperdiveEventTag && $0.location == list })
+        #expect(wheel.last?.scrollPhase == 4, "the gesture ends")
+    }
+
     @Test func toTheBottomOfAPaneTheFocusIsntInScrollsThatPaneByTheWheel() async throws {
         // Finder: the file list has the focus, the step named the sidebar. End and cmd+down would go to the file list,
         // and cmd+down there opens the selected file.

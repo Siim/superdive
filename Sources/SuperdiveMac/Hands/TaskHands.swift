@@ -246,7 +246,7 @@ public final class TaskHands: Hands, Sendable {
         switch action {
         case .click(let point, _, _): point
         case .type(_, let into): into
-        case .scroll(_, let at): at ?? pointer()
+        case .scroll(_, let at, _): at ?? pointer()
         case .press(let element, _): CGPoint(x: element.frame.midX, y: element.frame.midY)
         case .drag(let points): points.first
         case .move(let point): point

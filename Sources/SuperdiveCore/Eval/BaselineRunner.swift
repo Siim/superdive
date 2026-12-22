@@ -356,7 +356,7 @@ public enum BaselineRunner {
             if step.risky || isSensitive(front, owners: [], settings: settings) {
                 guard await confirm(step, guardian: ports.guardian, trace: &trace) else { return .declined }
             }
-            return await perform(.scroll(direction, at: point), hands: ports.hands, trace: &trace,
+            return await perform(.scroll(direction, at: point, pages: step.scrollPages), hands: ports.hands, trace: &trace,
                                  resetSelectAll: &selectedAll)
 
         case .drag:
