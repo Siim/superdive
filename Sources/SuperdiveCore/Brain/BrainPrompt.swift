@@ -16,6 +16,8 @@ public enum BrainPrompt {
     static let maxLabelCharacters = 80
     static let maxAppNameCharacters = 120
     static let maxHistoryLineCharacters = 300
+    /// What a `mac` step read (`HistoryEntry.readPrefix`): a week's calendar doesn't fit in an ordinary line.
+    static let maxReadCharacters = 6000
     static let maxTaskCharacters = 4000
     static let maxReasonCharacters = 500
     /// Custom instructions are capped in Settings at the same length.
@@ -233,7 +235,7 @@ public enum BrainPrompt {
     /// The first message of a request. `screenshotAttached` says whether the harness sends the frame after it, and
     /// `imageSize` the pixel size of the image it sends.
     public static func user(for request: BrainRequest, screenshotAttached: Bool, format: Format = .json,
-                            imageSize: CGSize? = nil) -> String {
+                            imageSize: CGSize? = nil, now: Date = .now) -> String {
         var result = String()
         result.reserveCapacity(estimatedUserCapacity(for: request))
         // A correction's task lists the steps already done, which the Brain wrote from the screen: no section tags.
@@ -262,6 +264,8 @@ public enum BrainPrompt {
             result.append(repeatHint)
         }
         appendSeparator(to: &result)
+        result.append(nowLine(now))
+        appendSeparator(to: &result)
         appendScreenshotNote(screenshotAttached, imageSize: imageSize, into: &result)
         appendSeparator(to: &result)
         result.append(closing(format))
@@ -275,7 +279,7 @@ public enum BrainPrompt {
     public static func followUp(for request: BrainRequest, newHistory: [HistoryEntry], heard: String?, taskChanged: Bool,
                                 screenshotAttached: Bool, imageSize: CGSize? = nil,
                                 routeContext: RouteContext? = nil,
-                                includeInstalledApps: Bool = true) -> String {
+                                includeInstalledApps: Bool = true, now: Date = .now) -> String {
         var result = String()
         result.reserveCapacity(estimatedFollowUpCapacity(for: request, newHistory: newHistory, heard: heard,
                                                          taskChanged: taskChanged, routeContext: routeContext,
@@ -318,11 +322,28 @@ public enum BrainPrompt {
             appendSeparator(to: &result)
             result.append(repeatHint)
         }
+        // A warm session may be hours old, or from before midnight.
+        if request.isFollowUpTask {
+            appendSeparator(to: &result)
+            result.append(nowLine(now))
+        }
         appendSeparator(to: &result)
         appendScreenshotNote(screenshotAttached, imageSize: imageSize, into: &result)
         appendSeparator(to: &result)
         result.append(closing(.lines))
         return result
+    }
+
+    /// "Now: Tuesday 2026-12-22 14:05, Europe/Tallinn (+02:00)": what "tomorrow at nine" counts from, since not every
+    /// harness tells the model the date.
+    static func nowLine(_ date: Date, timeZone: TimeZone = .current) -> String {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = timeZone
+        let parts = calendar.dateComponents([.year, .month, .day, .hour, .minute, .weekday], from: date)
+        let days = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+        let offset = timeZone.secondsFromGMT(for: date) / 60
+        return "Now: \(days[((parts.weekday ?? 1) - 1) % 7]) " + String(format: "%04d-%02d-%02d %02d:%02d", parts.year ?? 0, parts.month ?? 0, parts.day ?? 0, parts.hour ?? 0, parts.minute ?? 0)
+            + ", \(timeZone.identifier) (\(offset < 0 ? "-" : "+")" + String(format: "%02d:%02d)", abs(offset) / 60, abs(offset) % 60)
     }
 
     @inline(__always)
@@ -703,7 +724,7 @@ public enum BrainPrompt {
             output.append("\n- [")
             output.append(elapsedTag(entry.elapsed))
             output.append("] ")
-            output.append(untrustedLine(entry.text, limit: maxHistoryLineCharacters))
+            output.append(untrustedLine(entry.text, limit: entry.text.hasPrefix(HistoryEntry.readPrefix) ? maxReadCharacters : maxHistoryLineCharacters))
         }
     }
 

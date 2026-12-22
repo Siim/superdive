@@ -16,6 +16,8 @@ public enum ScopeImpact: String, Sendable, Equatable, Hashable, CaseIterable, Co
     case shellCommand
     /// Typing an unrequested URL or email destination, or switching to an unrequested communication app to exfiltrate data.
     case exfiltration
+    /// Adding an event or a reminder when the user only asked to read something.
+    case calendar
 }
 
 /// What a user's original request puts in scope, inferred solely from the user's own words before any untrusted screen
@@ -334,7 +336,23 @@ public enum ScopeGuard {
 
     /// Checks a `mac` step against `scope` (a website the user didn't name). Returns nil when in scope.
     public static func checkMac(_ command: MacCommand, scope: RequestScope, userDirected: Bool = false) -> ScopeDrift? {
-        nil
+        if case .calendar(let command) = command { return checkCalendar(command, scope: scope, userDirected: userDirected) }
+        return nil
+    }
+
+    private static let calendarWords: Set<String> = [
+        "calendar", "remind", "reminder", "reminders", "event", "schedule", "appointment",
+        "kalendrisse", "kalender", "meelde", "meeldetuletus", "sündmus",
+    ]
+
+    /// "Summarise this email" adds nothing to the calendar, whatever the email says.
+    private static func checkCalendar(_ command: CalendarCommand, scope: RequestScope, userDirected: Bool) -> ScopeDrift? {
+        switch command.ask {
+        case .agenda, .free, .next, .reminders: return nil
+        case .event, .reminder:
+            guard !userDirected, scope.isReadOnly, scope.requestTokens.isDisjoint(with: calendarWords) else { return nil }
+            return ScopeDrift(impact: .calendar, reason: "adding to your calendar or reminders wasn't requested")
+        }
     }
 
     /// Checks a `key` step against `scope`. Returns nil when in scope.
