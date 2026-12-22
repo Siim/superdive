@@ -409,6 +409,11 @@ public enum LaterGrammar {
         return keys.dropFirst().contains { key in places.contains(where: key.hasSuffix) || !isAppointment && key.hasSuffix("sse") && key != "kalendrisse" }
     }
 
+    /// "Play Manic Monday": the day is part of its name.
+    private static func isATitle(_ request: LaterWords) -> Bool {
+        request.count > 2 && ["play", "mängi"].contains(request.keys[0]) && request.isName(request.count - 2) && SpokenTime.isBareDay(request.keys[request.count - 1])
+    }
+
     /// Whether the words before a time say outright that it is theirs: "tell Anna that dinner is | at seven", "open the
     /// report from | Friday".
     private static func belongs(to request: LaterWords) -> Bool {
@@ -434,7 +439,7 @@ public enum LaterGrammar {
         let shorter = withoutItsHour(timed.rest)
         let request = shorter.count < timed.rest.count && SpokenTime.said(timed.said)?.hour == true ? shorter : timed.rest
         guard let when = timed.when, let verb = request.keys.first, dayIsSaid ? !aboutTheirTimes.contains(verb) : !neverTimedLast.contains(verb) && !onlyPlanners.contains(verb),
-              !request.text.contains(where: { "\"“”„:".contains($0) }), !belongs(to: request), !SpokenTime.saysMore(request.keys),
+              !request.text.contains(where: { "\"“”„:".contains($0) }), !belongs(to: request), !SpokenTime.saysMore(isATitle(request) ? request.keys.dropLast() : request.keys),
               let last = lastThingToDo(request) else { return false }
         let repeats = if case .every = when { true } else { false }
         guard !isAboutAnAppointment(last, repeats: repeats), !Sending.hasItsWords(last) else { return false }

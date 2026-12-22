@@ -111,6 +111,7 @@ import Testing
     push the send button at nine => at 23.12 09:00 | push the send button
     open the scale at nine => at 23.12 09:00 | open the scale
     close Slack in 2 hrs => in 120 min | close Slack
+    play the show Friday at nine tomorrow => brain
     play Manic Monday tomorrow at eight => at 23.12 08:00 | play Manic Monday
     open Zoom at two => at 22.12 14:00 | open Zoom
     join Zoom at two => at 22.12 14:00 | join Zoom
