@@ -58,9 +58,7 @@ struct CodingAgentsSettingsSection: View {
         } header: {
             Text("Coding agents")
         } footer: {
-            Text("An agent's task shows on the HUD with its name. Sending, deleting, paying and posting wait for your click, "
-                 + "Stop and Escape twice work as always, and what you ask for goes first. Agents never see terminals, "
-                 + "password managers or System Settings. A picture of a window goes only to the agent that asked for it.")
+            Text(SettingsCopy.codingAgents)
         }
         .onDisappear { copiedTask?.cancel() }
     }

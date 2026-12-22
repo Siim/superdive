@@ -412,7 +412,7 @@ With **Settings › Background mode › Work in the background when possible** (
 - Superdive draws its own pointer mark over the part of that window you can see, and leaves your pointer and keyboard alone.
 - The HUD shows "Working in Mail, behind your windows." and at the end "Done in Mail." with a **Show Mail** button. The app comes forward only when you click it.
 - Risky steps always wait for your answer, with a picture of the spot in the window.
-- Some steps need the app in front: right-clicks, drags, hovering, menus, and shortcuts such as Save and Undo. Superdive asks first, with **Bring forward** and **Not now**.
+- Some steps need the app in front: scrolling, drags, right-clicks, menus, and shortcuts such as Save and Undo. Superdive asks first, with **Bring forward** and **Not now**.
 - With **Never ask (fully automatic)**, your own tasks ask for neither.
 - Of what you do, only what you do in that app pauses the task. **Escape twice stops it only in that app or in the HUD. The HUD's Stop button always works.**
 - Sensitive apps, games, Screen Sharing and the apps you list under **Always in front** always work in front.

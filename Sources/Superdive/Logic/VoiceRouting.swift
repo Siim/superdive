@@ -160,7 +160,7 @@ enum VoiceRouting {
 
     /// Said when a spoken sentence came while a review card waited.
     static let reviewWaitingNotice =
-        "Review waiting — click to approve or press Escape to cancel, then say that again."
+        "Review waiting: click to approve, or press Escape to cancel. Then say that again."
     /// Said when a spoken correction is held with the task paused.
     static let correctionPausedNotice = "Got your correction. Press Resume to go on."
     /// Said briefly when the user repeats the active task's request while it is already running.
@@ -445,7 +445,7 @@ extension VoiceRouting {
     static let dictationCopiedNotice = "No text field took that. It's copied: press ⌘V to paste."
     /// Said when the open mic dropped a sentence because the speakers may have said it.
     static let speakersNotice =
-        "The speakers are playing, so that may not have been you. Press Stop listening and send, or use headphones."
+        "The speakers are playing, so that may not have been you. Say it again with “Superdive” first, or use headphones."
 
     /// A spoken sentence this soon after the last task ended on its own, starting with a joining word, carries that task on
     /// ("Open Notes." … "And make a new note called groceries.").

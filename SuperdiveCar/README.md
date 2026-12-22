@@ -37,7 +37,7 @@ xcodebuild test \
 
 ## 3. Pair with Your Mac (Superdive Remote)
 
-1. On your Mac, open **Superdive → Settings → Remote / CarPlay** and enable the local Remote Control server.
+1. On your Mac, open **Superdive → Settings → CarPlay & iPhone Remote** and turn on **Allow CarPlay & iPhone remote control**.
 2. Make sure your Mac and iPhone share either the same local Wi-Fi network or the same **Tailscale** tailnet (`100.x.y.z` / MagicDNS).
 3. In **Superdive Car** on iPhone, scan the Mac pairing QR code (or open a `superdive://pair?...` link / paste the pairing URL).
 4. Once paired, you can:

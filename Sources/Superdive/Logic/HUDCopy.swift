@@ -25,7 +25,7 @@ enum HUDCopy {
     static let planning = "Planning your request…"
     static let paused = "You're in control."
     static let pausedDetail = "Superdive will look at the screen again before it continues."
-    static let pausedReviewWaiting = "Review waiting — Resume to answer"
+    static let pausedReviewWaiting = "Review waiting. Press \(showReview)."
     /// The review card, once the user touched the mouse during its countdown.
     static let countdownStopped = "Countdown stopped. Waiting for your answer."
 

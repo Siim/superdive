@@ -4,7 +4,7 @@ import SuperdiveMac
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// Settings › Hidden apps: which apps Superdive never sees, and in which it always asks (`HiddenAppsList`).
+/// Settings › Hidden apps: which apps Superdive never sees, and in which it asks before each step (`HiddenAppsList`).
 struct HiddenAppsSection: View {
     @Bindable var settings: SettingsStore
     /// What the apps on this Mac are called, by bundle ID. Read once, off the main thread, when the section appears.
@@ -44,7 +44,7 @@ struct HiddenAppsSection: View {
                         Toggle("Always ask before acting in \(row.app.name)", isOn: Binding(
                             get: { row.alwaysAsk }, set: { setAsks(row.app, $0) }))
                             .disabled(row.asksAnyway)
-                            .help(row.asksAnyway ? "Superdive always asks in \(row.app.name)." : "")
+                            .help(row.asksAnyway ? "\(row.app.name) is always on this list." : "")
                     }
                     .labelsHidden()
                     .toggleStyle(.checkbox)

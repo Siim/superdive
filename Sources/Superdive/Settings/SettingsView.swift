@@ -129,7 +129,7 @@ struct SettingsView: View {
             Text("Custom instructions")
         } footer: {
             HStack(alignment: .firstTextBaseline) {
-                Text("How you like things done. Superdive follows them in every new task unless you ask otherwise.")
+                Text(SettingsCopy.customInstructions)
                 Spacer()
                 Text("\(settings.app.customInstructions.count)/\(AppPreferences.customInstructionsLimit)")
                     .monospacedDigit()
@@ -196,7 +196,7 @@ struct SettingsView: View {
     private var repeatedTasksSection: some View {
         Section {
             Toggle("Reuse steps for repeated tasks", isOn: $settings.pilot.reuseSteps)
-                .help("When a task the Brain planned finishes cleanly, Superdive keeps its steps. Asked the same thing again from the same app, it runs them without waiting for the Brain, and hands over to the Brain at the first step that doesn't fit.")
+                .help(SettingsCopy.repeatedTasksHelp)
             HStack {
                 Text(savedStepsCount.map { $0 == 1 ? "1 task kept" : "\($0) tasks kept" } ?? " ")
                     .font(.callout)
@@ -214,7 +214,7 @@ struct SettingsView: View {
         } header: {
             Text("Repeated tasks")
         } footer: {
-            Text("Saved privately on this Mac only (~/Library/Application Support/Superdive/recipes.json). Never kept: tasks in sensitive apps, tasks you corrected, stopped or declined, questions, and anything typed that wasn't in your own words.")
+            Text(SettingsCopy.repeatedTasks)
         }
         .task { savedStepsCount = await RecipeStore.shared.count() }
     }
@@ -550,7 +550,7 @@ struct SettingsView: View {
         } header: {
             Text("Background mode")
         } footer: {
-            Text("Off by default. Sensitive apps, games and Screen Sharing always stay in front. Steps that need the app in front (right-click, drag, hover, menus, or document shortcuts like Save and Undo) ask before bringing it forward. While Superdive works in the background, Escape twice stops it only in the app it works in or in its own panel; Stop always works.")
+            Text(SettingsCopy.backgroundMode)
         }
     }
 

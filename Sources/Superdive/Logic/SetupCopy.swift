@@ -60,8 +60,10 @@ enum SetupCopy {
 
     static let diskPrivacy = "Superdive never saves screenshots or audio, except when Superdive has to run Codex through "
         + "codex exec (a Codex without app-server, or when checking for it fails): the screenshot then goes in a private "
-        + "temporary file, deleted when Codex answers. Otherwise the screen is captured only while a task runs, and capture "
-        + "stops when it pauses or ends."
+        + "temporary file, deleted when Codex answers. The screen is captured only while a task runs or Superdive starts "
+        + "planning as you talk; that stops when the task pauses or ends. One window is captured while Superdive watches for "
+        + "something you asked to be told about. Single pictures are taken when a coding agent you let in asks for one and "
+        + "when you scan T3 Code's QR code."
 
     /// G24: the Brain is the user's own account, so its data rules are the user's.
     static let brainAccount = "The Brain runs through the Claude Code, Codex or Antigravity app you are signed in to, "
@@ -72,7 +74,7 @@ enum SetupCopy {
     static let privacyNote = [screenPrivacy, voicePrivacy, brainPrivacy, diskPrivacy, brainAccount]
 
     /// BG10: short note in Setup on what optional background mode can't do.
-    static let backgroundNote = "Optional background mode (Settings › Background mode, off by default) can act in another app behind yours through Accessibility, but right-clicks, drags, hovers, menus, games, sensitive apps and document shortcuts (Save, Undo, Copy, Paste) still need the app in front. While it works behind yours, Escape twice stops it only in that app or in Superdive's panel; Stop always works."
+    static let backgroundNote = "Optional background mode (Settings › Background mode, off by default) can act in another app behind yours through Accessibility, but scrolling, dragging, right-clicks, opening a menu, Save, Undo, games and sensitive apps still need the app in front. While a task of yours works behind your windows, Escape twice stops it only in that app or in Superdive's panel; Stop always works."
 }
 
 /// Setup's sections, in order. G23: the shortcut picker comes after the keys, before the optional voice section.
