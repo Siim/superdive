@@ -78,7 +78,7 @@ All three work from any app and are also in the menu-bar menu. Change them in Se
 
 Choose how Superdive listens in **Settings › Listening › Voice**:
 
-- **Open mic**, the default. The microphone stays open and you just talk. During a task, what you say goes to the task as a correction, and the task doesn't stop. The microphone closes after 60 seconds with nothing said to Superdive (time a task is acting doesn't count), and when the screen locks or the Mac sleeps. Press Talk to open it again.
+- **Open mic**, the default. The microphone stays open and you just talk. During a task of yours, what you say goes to the task as a correction, and the task doesn't stop. The microphone closes after 60 seconds with nothing said to Superdive (time a task is acting doesn't count), and when the screen locks or the Mac sleeps. Press Talk to open it again.
 - **Push to talk.** Press Talk, speak, and press it again to send at once. Or hold Talk while you speak: a press held longer than about 0.4 seconds sends when you release it, and nothing before that, however long you pause to think. After a short press you can also just finish: Superdive sends when it is sure you are done, or after a second and a half of silence. If it hears nothing for 10 seconds, the microphone closes, unless you hold the key. If part of a held request gets lost with the connection, nothing runs: what was heard is in the text field.
 - **Wake phrase.** Like the open mic, but Superdive takes only requests that start with its name: "Superdive, open Notes" or "Hey Superdive, open Notes". During a task, "stop" or "wait" on its own needs no name: it stops or pauses the task at once. Going on does need it: say "Superdive, continue". The name is found in the written-out words, so with ElevenLabs your other speech goes there too.
 
@@ -208,7 +208,7 @@ An app you name that isn't running is opened first. Your pointer doesn't move. W
 
 "Move this to the left" alone may be about a picture on the page, so for the window say "this window" or "the left half". "Put them back" means the windows only for 10 minutes after you arranged them, and only until another task of yours has run. "Put the windows back" always does. Superdive forgets the old places when it quits.
 
-Sound commands also work while a task is running, and so do window commands that say "window" or name an app and where it goes: "put the windows back", "put Safari on the left". The task goes on, and only the window it works in stays where it is until the task is done. What may be about the task's own work goes to the task as a [correction](#corrections): "centre it", "swap them", "put them back", "Mail on the left".
+Sound commands also work while a task is running, and so do window commands that say "window" or say what to do with an app you name: "put the windows back", "put Safari on the left". The task goes on, and only the window it works in stays where it is until the task is done. What may be about the task's own work goes to the task as a [correction](#corrections): "swap them", "put them back", "centre Mail", or an app and a place without "put", as in "Mail on the left". So do "centre it" and "move this to the right half", unless the task works behind your windows: then they are for the window in front.
 
 ### Calendar and reminders
 
@@ -251,7 +251,7 @@ Only something to *do* becomes a schedule: "add a meeting every Friday" and "rem
 
 When the time comes, the HUD counts down: "Weekly report starts in 10 s". Press **Start now** or **Skip**, or say or type "start now" or "skip". Escape skips it too, and so do "stop", "cancel", "wait", "no" and "not now" ("peata", "tühista", "oota", "ei", "mitte praegu", "jäta vahele"). A schedule that repeats comes up again at its next time. A one-time one is gone. While loudspeakers play, use "stop" or start with "Superdive", as a "no" may have come from them.
 
-The countdown waits while you type or talk and while another task runs. Several at the same time run one after another. Anything that sends, deletes, pays or posts then waits for your click, whatever you chose in **Settings › Staying in control**. If you are away, you get one notification for each card, and meanwhile the display may turn off and the Mac lock.
+The countdown waits while you type or talk and while another task runs. Several at the same time run one after another. Anything that sends, deletes, pays or posts then waits for your click, whatever you chose in **Settings › Staying in control**. Only a message to [T3 Code](#t3-code) goes at once. If you are away, you get one notification for each card, and meanwhile the display may turn off and the Mac lock.
 
 Schedules run while Superdive is open and the Mac is awake and unlocked. If the Mac is asleep, locked or busy then, or Superdive isn't open, it starts as soon as it can within an hour. After that it skips that time and tells you. Nothing runs twice for the same time. With your first schedule, Superdive offers **Open at login**. You can also turn that on in **Settings › Later**.
 
@@ -267,11 +267,11 @@ Schedules run while Superdive is open and the Mac is awake and unlocked. If the 
 
 Superdive watches the main window of the app in front, or of the app you name ("the export in Final Cut"). You can go on working. The window may be behind others, but not minimized, and in a browser that tab has to stay showing. While the screen is locked or off, Superdive doesn't look. It looks twice before it tells you, and says so if it is already true. What you asked for next then counts down like a schedule.
 
-After "tell me when", Superdive only tells you, unless you add what to do with "and": "tell me when the export finishes and open the folder". So "tell me when the update is ready to install" doesn't install it, and "remind me when the build is done to email Anna" reminds you and writes no email.
+After "tell me when", Superdive only tells you, unless you add what to do, with "and" or "then" or as a sentence of its own: "tell me when the export finishes and open the folder". So "tell me when the update is ready to install" doesn't install it, and "remind me when the build is done to email Anna" reminds you and writes no email.
 
 "Tell me when the download finishes" in a browser watches your Downloads folder instead of the screen. The first time, macOS asks you to allow that.
 
-Superdive watches three things at most, each for up to 2 hours (you can choose 1, 4 or 8 in **Settings › Later**). It also tells you when the time is up, when the window closed or is minimized, when an error or a question seems to be in the way, and when it couldn't look at the end and so can't say whether it happened. If you quit Superdive, a watch goes on once it is open again, and finds a download that finished meanwhile. The menu bar shows "Watching Final Cut Pro, 12 min" with **Stop Watching**. Saying "stop watching" ends all of them. It never watches a [sensitive app](safety.md#sensitive-apps), so not a build in Terminal, and never an app you hide. A watch ends when you make its app one of those.
+Superdive watches three things at most, each for up to 2 hours (you can choose 1, 4 or 8 in **Settings › Later**). It also tells you when the time is up, when the window closed or is minimized, when an error or a question seems to be in the way, and when it couldn't look at the end and so can't say whether it happened. If you quit Superdive, a watch goes on once it is open again, as long as its window is still there. It also finds a download that finished meanwhile. The menu bar shows "Watching Final Cut Pro, 12 min" with **Stop Watching**. Saying "stop watching" ends all of them. It never watches a [sensitive app](safety.md#sensitive-apps), so not a build in Terminal, and never an app you hide. A watch ends when you make its app one of those.
 
 Results of a watch come as a macOS notification. So do results of a schedule when you are away, with the answer in them. If you don't allow notifications, the HUD says it. Whether the last one was done, or why not, is also in the menu bar and in **Settings › Later**. The answer itself isn't kept.
 
@@ -279,15 +279,15 @@ Results of a watch come as a macOS notification. So do results of a schedule whe
 
 ## Dictating
 
-Press Dictate (⌥D) and your words go into the text field you are in, sentence by sentence. It waits through pauses to think and ends by itself after 20 seconds of silence. An open mic pauses meanwhile and comes back afterwards, unless you mute it or press Type before that. Superdive never dictates into password fields.
+Press Dictate (⌥D) and your words go into the text field you are in, sentence by sentence. It waits through pauses to think and ends by itself after 20 seconds of silence. An open mic pauses meanwhile and comes back afterwards, unless you mute it, press Type or Stop, or lock the Mac before that. Superdive never dictates into password fields.
 
-Your words go in only where you said them. They go on the clipboard instead, and the HUD says so, when:
+Your words go in only where you said them. They go on the clipboard instead, in place of what was there, and the HUD says so, when:
 
 - no text field takes them
-- you have gone to another app or field, or selected something, before they are ready
+- you have gone to another app or field, or selected something, before they are ready. When they take longer, as a translation does, moving the cursor counts too
 - they weren't heard to the end, or sounded like your Mac's own speakers
 
-Press ⌘V where you want them. Otherwise your clipboard is left as it was.
+Press ⌘V where you want them. Otherwise your clipboard is left as it was. Some apps don't tell macOS which field you are in: there, Superdive notices only that you went to another app.
 
 ### Changing what you dictated
 
@@ -339,7 +339,7 @@ The HUD is a small panel at the top of the screen. Drag it where you like. It mo
 
 While Superdive acts, an outline shows the control it is about to use. After 5 minutes of a running task (not counting time paused or on a review card), the HUD shows a reminder that you can dismiss. The task keeps going.
 
-To get the HUD out of the way, hover over it and click its **X**: it shrinks to a small orb. Neither shortcut minimizes it. Click the orb to open it again. A notice, such as `Ignored as side talk`, opens it too.
+To get the HUD out of the way, hover over it and click its **X**: it shrinks to a small orb. No shortcut minimizes it. Click the orb to open it again. A notice, such as `Ignored as side talk`, opens it too.
 
 ### Subtitles and spoken replies
 
@@ -364,7 +364,7 @@ By default a card counts down (3 to 30 seconds, 5 by default). It says "Sending 
 - **Touch the mouse, or press Type or Dictate,** and the countdown ends. The card stays and waits for your answer.
 - **While the microphone hears someone talk**, the countdown stands still. After that you get at least 2 more seconds. This works while **Answering by voice** is on.
 - **Click, scroll or type somewhere else** and the task pauses and the card goes away. Saying "wait", locking the Mac and pausing from your phone do the same. Nothing approves the card while it is away, neither your voice nor your phone. Press **Show review** and it comes back, with the window and recipient read again, and waits for your answer.
-- **Dictate into the app the task works in** and the card goes away too. It comes back by itself once your words are in.
+- **Dictate into the app the task works in** and the card goes away too. It comes back by itself once your words are in, unless you clicked or typed something meanwhile: then press **Show review**.
 
 A card never counts down, but waits for your answer:
 
@@ -388,7 +388,7 @@ The card says what to say, such as "Say “send it” or “no”".
 
 - **To go ahead**, say just the words on the card, or "approve". In Estonian: "saada ära", "postita", "kustuta ära" or "kinnita". "Yes", "ok" and longer sentences don't count, so nothing is sent because you said "okay" to someone else.
 - **To cancel**, say "no", "cancel", "don't send it" or "not now", or "ei", "ära saada" or "tühista".
-- **If you say something else**, the open mic ends the countdown and the card waits for your answer. With push to talk or the wake phrase, anything else you say to Superdive corrects the task and takes the card away.
+- **If you say something else**, the open mic ends the countdown and the card waits for your answer. With push to talk or the wake phrase, anything else you say to Superdive corrects the task and takes the card away. Quick things, such as "louder", are done beside it, and the card stays.
 - With push to talk, press Talk and say it. With the wake phrase, start with "Superdive" to go ahead. "No" works without it.
 - **These need a click to go ahead**: payments, deleting several items, calls, sensitive data, sensitive apps, hidden apps, steps you didn't ask for, and anything a coding agent or a schedule asked for. You can still say "no".
 - **On a call**, the open mic and the wake phrase take only "no". With push to talk you can still go ahead by voice.
@@ -398,7 +398,7 @@ Turn it off in **Settings › Answering by voice**. See [Safety](safety.md#answe
 ## Taking over and stopping
 
 - **Take the mouse, click, scroll or press a key** (any key but a single Escape) and Superdive pauses at once. The HUD says why: "Paused: you clicked in Mail". Clicking or typing in the HUD doesn't count, and neither do your Talk, Type and Dictate shortcuts.
-- **Talking, typing or dictating to Superdive can pause a task for a moment**: Talk with push to talk, Type with [Keep focus](#corrections) off, and Dictate when the task works in the app you dictate into. The task goes on by itself once you have dictated, or when what you said or typed wasn't about it ("louder"). If you said nothing, or clicked or typed elsewhere meanwhile, it waits for **Resume**.
+- **Talking, typing or dictating to Superdive can pause a task for a moment**: Talk with push to talk, Type with [Keep focus](#corrections) off, and Dictate when the task works in the app you dictate into. The task goes on by itself once you have dictated, or when what you said or typed wasn't about it ("louder"). It waits for **Resume** if you pressed Talk and said nothing, closed the field without sending, or clicked or typed elsewhere meanwhile.
 - **A bumped mouse doesn't stop the work.** After a small or brief move, Superdive lets go of the pointer, waits until the mouse is still, looks at the screen again and goes on. Keep moving, or move further, and it pauses. While it is still thinking, before it acts, moving the mouse doesn't pause it.
 - **Stop** on the HUD ends the task at any moment, also while Superdive is listening. The open mic stays on, and what you were saying is dropped.
 - **Escape twice** (within 1.0 seconds) stops from anywhere, also while Superdive is listening or while you type in the HUD. The one exception is a task of your own that works behind your windows (see [Background mode](#background-mode)). A coding agent's task stops whatever app you are in. One Escape alone does nothing to the task, except that it cancels a waiting review card and clears a draft in the HUD's field.
@@ -493,7 +493,7 @@ What to expect:
 - **Your work stays in front** when the agent names the app and that app can be used from behind your windows. Other apps, such as Chrome and Electron apps, come to the front.
 - **Sending, deleting, paying and posting wait for your click**, whatever you chose for your own tasks. An agent's task that waits for you for 5 minutes, on a card, paused or because your text field is open, stops.
 - **You can stop it** with Stop or Escape twice, whatever app you are in, and the agent is told that you did.
-- **Private apps are off limits.** An agent can't look at or use Terminal, System Settings, 1Password and the other [sensitive apps](safety.md#sensitive-apps), or apps you hide. But when its task works in front, your Brain gets a picture of the whole display, with the windows beside the app in it. [Hide](#hidden-apps) an app that must never be there.
+- **Private apps are off limits.** An agent can't look at or use Terminal, System Settings, 1Password and the other [sensitive apps](safety.md#sensitive-apps), or apps you hide. But when its task works in front, your vision engine, and your Brain when it plans, get pictures of the whole display, with the windows beside the app in them. [Hide](#hidden-apps) an app that must never be there.
 
 To end it, turn the switch off: running tasks of agents stop and their connections close.
 
@@ -527,7 +527,7 @@ With [Superdive Car](../SuperdiveCar/README.md) on your iPhone, you can start, p
 1. Turn on **Settings › CarPlay & iPhone Remote › Allow CarPlay & iPhone remote control**.
 2. Scan the QR code it shows with the phone. A code works once, for 10 minutes.
 
-- A paired phone sees your Mac's name, the app in front, the current request, the last reply or error, and what a waiting review card asks. It isn't told the name of an app you hide, unless your own request has it, nor the answer of a task that you let see one.
+- A paired phone sees your Mac's name, the app in front, the current request, the last reply or error, and what a waiting review card asks. It isn't told the name of an app you hide, unless the request itself has it, nor the answer of a task that you let see one.
 - The phone can always decline the review card it shows. It can approve it only after you turn on **Allow approving review cards from the phone** (off by default). Cards about a hidden app, or about bringing an app forward, are answered at the Mac. With **Never ask**, the phone's tasks run without a card.
 - While this is on, Superdive listens on port 3842 (you can change it) on every network your Mac is on, without encryption. Use it on a network you trust, or over Tailscale.
 
