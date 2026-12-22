@@ -4,6 +4,8 @@ import Synchronization
 import Testing
 // Selective: SuperdiveCore's `Observation` struct would shadow the module @Observable expands into.
 import struct SuperdiveCore.AppInfo
+import protocol SuperdiveCore.Brain
+import struct SuperdiveCore.BrainRequest
 import struct SuperdiveCore.DownloadedFile
 import protocol SuperdiveCore.DownloadsListing
 import enum SuperdiveCore.DiagnosticVoiceGateResult
@@ -13,6 +15,7 @@ import class SuperdiveCore.LaterStore
 import struct SuperdiveCore.LumaGrid
 import enum SuperdiveCore.Outcome
 import enum SuperdiveCore.PilotEvent
+import struct SuperdiveCore.Plan
 import enum SuperdiveCore.RequestOrigin
 import struct SuperdiveCore.Schedule
 import struct SuperdiveCore.Step
@@ -28,6 +31,10 @@ private let calendar: Calendar = {
     return calendar
 }()
 private let start = calendar.date(from: DateComponents(year: 2026, month: 12, day: 22, hour: 14, minute: 0, second: 20))!
+
+private final class NoBrain: Brain {
+    func plan(_ request: BrainRequest) async throws -> Plan { throw SuperdiveError.brain("no plans here") }
+}
 
 private final class NoFolder: DownloadsListing {
     func files() async throws -> [DownloadedFile] { throw WatchBlind.notAllowed }
@@ -458,6 +465,33 @@ private final class BusyWindow: WatchEyes {
         controller.runSpoken(.continueLast("and in 20 minutes check the build"), origin: .openMic)
         #expect(await rig.until { rig.center.book.schedules.count == 2 })
         #expect(!controller.hasTask)
+    }
+
+    /// "What's scheduled?", said with Talk while a task works: the task, paused only for the talking, goes on.
+    @Test func aTaskPausedToAskAboutLaterGoesOn() async throws {
+        for sentence in ["what's scheduled", "Mis on plaanis?", "in 20 minutes check the build"] {
+            let suite = "superdive.tests.later.\(UUID().uuidString)"
+            let defaults = try #require(UserDefaults(suiteName: suite))
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let controller = LiveSessionController(
+                settings: SettingsStore(defaults: defaults),
+                keys: KeyStore(secrets: Secrets(), environment: ["JEV_API_KEY": "test-key"], devFiles: []),
+                makeBrain: { _ in NoBrain() }, warmUpServices: { _ in }, diagnostics: nil, t3CodeTokens: .inMemory(), screenIsLocked: { false })
+            let rig = LaterRig()
+            await rig.launch()
+            controller.later = rig.center
+            controller.prewarm()
+            // Up to `stop` in one go, so the task never gets to run.
+            controller.submit("clear the drawings")
+            controller.pauseToCorrect()
+            let waits = controller.taskPaused
+            controller.runSpoken(.correct(sentence), origin: .pushToTalk)
+            let goesOn = !controller.taskPaused && controller.taskRunning
+            controller.stop()
+            #expect(waits && goesOn, "\(sentence)")
+            #expect(await rig.until { controller.noTask })
+            controller.shutdown()
+        }
     }
 
     /// The countdown shows with no session open, over the orb too, and one Escape skips it.

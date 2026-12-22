@@ -236,7 +236,9 @@ final class LiveSessionController: SessionController {
     @ObservationIgnored private let hiddenApps: HiddenApps
     @ObservationIgnored private let forgetSavedSteps: @Sendable ([HiddenApp]) async -> Void
     @ObservationIgnored private let gate = ReviewGate()
-    @ObservationIgnored private let monitor = TakeoverMonitor()
+    @ObservationIgnored let monitor = TakeoverMonitor()
+    /// Nothing opens the microphone of a locked Mac.
+    @ObservationIgnored private let screenIsLocked: () -> Bool
     @ObservationIgnored private var hudFrame: HUDFrameBox?
     @ObservationIgnored private var engine: Engine?
     @ObservationIgnored private var nextEngineID = 0
@@ -400,6 +402,8 @@ final class LiveSessionController: SessionController {
     @ObservationIgnored private var usesScreen = false
     /// Paused only while the user says or types what should change (`pauseToCorrect`).
     @ObservationIgnored private var pausedToCorrect = false
+    /// Since when. What the user does elsewhere after that makes the pause theirs (`carryOn`).
+    @ObservationIgnored private var pausedToCorrectAt = ContinuousClock.now
     /// What committed sentences do to the task (`SpokenRouter`): the addressee checks, typing carried into voice (G16),
     /// the last Stop and the last task's end.
     @ObservationIgnored private let voice = SpokenRouter()
@@ -511,6 +515,7 @@ final class LiveSessionController: SessionController {
          t3CodeTokens: T3CodeTokenStore = T3CodeTokenStore(),
          hiddenApps: HiddenApps = .shared,
          forgetSavedSteps: @escaping @Sendable ([HiddenApp]) async -> Void = { await RecipeStore.shared.remove(about: $0) },
+         screenIsLocked: @escaping () -> Bool = { ScreenLock.isLocked() },
          ears customEars: Ears? = nil,
          dictationField: any DictationTyping = DictatingField()) {
         self.settings = settings
@@ -531,6 +536,7 @@ final class LiveSessionController: SessionController {
         self.speaker = speaker
         self.t3CodeClient = t3CodeClient
         self.t3CodeTokens = t3CodeTokens
+        self.screenIsLocked = screenIsLocked
         let speechEngineProvider: @Sendable () -> SpeechEngine = { [speechEngineBox, keys] in
             let snapshot = speechEngineBox.value
             return snapshot.preferences.effectiveSpeechEngine(
@@ -728,15 +734,15 @@ final class LiveSessionController: SessionController {
             lastWarmConfig = next
             self.invalidateWarmSession()
         }
-        // Keep TakeoverMonitor, background-mode settings mirror, and any live Pilot synced with `settings.pilot`,
-        // voice mode, and the Type/Talk shortcuts.
+        // Keep TakeoverMonitor, background-mode settings mirror, and any live Pilot synced with `settings.pilot` and
+        // Superdive's own shortcuts.
         observeChanges { [weak self] in
             guard let self else { return }
             let updated = self.settings.pilot
             self.pilotSettingsBox.value = updated
             _ = self.settings.app.typeShortcut
             _ = self.settings.app.talkShortcut
-            _ = self.settings.app.voiceMode
+            _ = self.settings.app.dictateShortcut
             self.updateMonitor()
             if let pilot = self.engine?.pilot {
                 Task { await pilot.update(updated) }
@@ -758,10 +764,10 @@ final class LiveSessionController: SessionController {
         let resolvedSessionKind: DiagnosticSessionKind = sessionKind ?? (origin == .typed ? .appTyped : .appVoice)
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
-        if handleDictationSetting(text, origin: origin) { return }
+        if handleDictationSetting(text, origin: origin) { return carryOn() }
         if let voiceCommand = VoiceReplyCommand.parse(text) {
             handleVoiceReplyCommand(voiceCommand, utterance: text)
-            return
+            return carryOn()
         }
         if handleHiddenApps(text) { return carryOn() }
         if takeLater(text, origin: origin) { return carryOn() }
@@ -1139,6 +1145,12 @@ final class LiveSessionController: SessionController {
     }
 
     func pause() {
+        // Asked for as such, it doesn't go on by itself after the next thing said.
+        pausedToCorrect = false
+        pauseNow()
+    }
+
+    private func pauseNow() {
         guard runner != nil, !stopping else { return }
         // Asked for on the HUD (a correction): the action in flight stops at its next event too.
         engine?.services.brake.engage()
@@ -1147,8 +1159,12 @@ final class LiveSessionController: SessionController {
     }
 
     func pauseToCorrect() {
-        pausedToCorrect = runner != nil && !stopping && !watch.paused && !pausePending
-        pause()
+        // Paused already, it stays paused for what it was: by the user, or for an earlier correction.
+        if !taskPaused {
+            pausedToCorrect = taskRunning
+            pausedToCorrectAt = .now
+        }
+        pauseNow()
     }
 
     func setComposing(_ composing: Bool) {
@@ -1199,11 +1215,12 @@ final class LiveSessionController: SessionController {
         resume(byUser: true)
     }
 
-    /// `byUser`: Resume pressed; false when auto-resume's countdown ran out (`countDownToResume`).
-    private func resume(byUser: Bool) {
+    /// `byUser`: Resume pressed; false when auto-resume's countdown ran out (`countDownToResume`). `keepsNotice`: the HUD
+    /// shows the answer to what the user just said.
+    private func resume(byUser: Bool, keepsNotice: Bool = false) {
         guard let runner, !stopping, let engine else { return }
         // Nothing acts on a locked Mac: the task stays paused until the user is back.
-        if ScreenLock.isLocked() { return screenLocked() }
+        if screenIsLocked() { return screenLocked() }
         watch.resumed()
         pausePending = false
         resetAutoResume()
@@ -1212,7 +1229,7 @@ final class LiveSessionController: SessionController {
         pausedToCorrect = false
         correcting = false
         forgetPause()
-        clearNotice()
+        if !keepsNotice { clearNotice() }
         // Clicked on the HUD, the pointer's trip back isn't a takeover. Not after a countdown: nothing was clicked, and
         // the user's hand may be on the mouse (over the HUD, where moves don't take over), so any move is theirs.
         if byUser { allowTripBack() }
@@ -2085,6 +2102,7 @@ final class LiveSessionController: SessionController {
         correcting = false
         pausedByLock = false
         pausedOnRequest = false
+        pausedToCorrect = false
         clearNotice()
         updateMonitor()
     }
@@ -2279,6 +2297,8 @@ final class LiveSessionController: SessionController {
         guard runner != nil, !stopping, let engine else { return }
         engine.services.brake.engage()
         pausedByLock = true
+        // Whatever it was paused for before.
+        pausedToCorrect = false
         cancelAutoResume()
         explainPause(.locked)
         pauseSoon(.locked)
@@ -2420,16 +2440,15 @@ final class LiveSessionController: SessionController {
         monitor.reviewing = reviewing != nil
         monitor.countingDown = reviewing != nil && countdownReview != nil
         monitor.hudFocused = hudFocusHeld
-        // Pressing Talk while a card waits is how push to talk (or a muted open mic) answers it, not a step away from it.
+        // Pressing Talk while a card waits is how push to talk (or a muted open mic) answers it.
         monitor.answerShortcut = settings.app.voiceReviews ? Self.shortcutMatch(for: settings.app.talkShortcut) : nil
-        var ignored: [TakeoverFilter.ShortcutMatch] = []
-        if settings.pilot.keepFocus == .automatic {
-            ignored.append(Self.shortcutMatch(for: settings.app.typeShortcut))
-        }
-        if settings.app.voiceMode != .pushToTalk {
-            ignored.append(Self.shortcutMatch(for: settings.app.talkShortcut))
-        }
-        monitor.ignoredShortcuts = ignored
+        monitor.ignoredShortcuts = Self.ownShortcuts(in: settings.app)
+    }
+
+    /// Talk, Type and Dictate: never the user taking over, in any voice mode. What needs the task out of the way (a
+    /// correction, dictating) pauses it itself, and knows then what for.
+    static func ownShortcuts(in app: AppPreferences) -> [TakeoverFilter.ShortcutMatch] {
+        [app.talkShortcut, app.typeShortcut, app.dictateShortcut].map(shortcutMatch(for:))
     }
 
     private static func shortcutMatch(for shortcut: Shortcut) -> TakeoverFilter.ShortcutMatch {
@@ -3783,10 +3802,17 @@ final class LiveSessionController: SessionController {
         return true
     }
 
-    /// Goes on with a task paused only for the user to say or type something that turned out not to be about it.
+    /// Goes on with a task paused only for the user to say or type something that turned out not to be about it. Not while
+    /// they type to it, nor once they have clicked or typed elsewhere meanwhile: the Mac is theirs then, until Resume.
     private func carryOn() {
-        guard pausedToCorrect else { return }
-        resume()
+        guard pausedToCorrect, !composing else { return }
+        if let acted = monitor.actedElsewhereAt, acted > pausedToCorrectAt { return }
+        resume(byUser: true, keepsNotice: true)
+    }
+
+    /// The same for a sentence. One the open mic took on its own while the user has the Mac leaves the task paused.
+    private func carryOn(after run: SpokenRun) {
+        if case .correct = run { carryOn() }
     }
 
     /// Shows `thread` in T3 Code: brings the app forward and clicks the thread in its sidebar, as a task with those two
@@ -3895,6 +3921,12 @@ final class LiveSessionController: SessionController {
         runner = nil
         stopping = false
         hasTask = false
+        // Talk may have paused it: with no run to pause, that would wait for the next task and pause it instead.
+        pausePending = false
+        pausedToCorrect = false
+        pausedOnRequest = false
+        correcting = false
+        forgetPause()
         syncStopWatch()
     }
 
@@ -4160,6 +4192,8 @@ extension LiveSessionController: SpokenRouterHost {
     func answerReview(_ approved: Bool, request: Int) {
         guard let hud, spokenReview?.request == request else { return }
         hud.answer(approved)
+        // A card that came up while the task was paused for these very words.
+        if approved { carryOn() }
     }
 
     /// The sentence reads as an answer to the waiting card: it isn't filler, however short ("no").
@@ -4210,13 +4244,13 @@ extension LiveSessionController: SpokenRouterHost {
         // A new task's words go through `submit`, which asks the same.
         if case .newTask = run {} else if takeLater(run.words, origin: origin) {
             if plannedAhead, runner == nil { abandonPlanAhead() }
-            return
+            return carryOn(after: run)
         }
         switch run {
         case .newTask(let words), .correct(let words), .correctPaused(let words), .continueLast(let words):
             guard handleDictationSetting(words, origin: origin) else { break }
             if plannedAhead, runner == nil { abandonPlanAhead() }
-            return
+            return carryOn(after: run)
         }
         switch run {
         case .newTask(let words):
@@ -4225,8 +4259,9 @@ extension LiveSessionController: SpokenRouterHost {
             let trimmed = words.trimmingCharacters(in: .whitespacesAndNewlines)
             if let voiceCommand = VoiceReplyCommand.parse(trimmed) {
                 handleVoiceReplyCommand(voiceCommand, utterance: trimmed)
+                carryOn()
             } else if handleHiddenApps(trimmed) {
-                break
+                carryOn()
             } else if let t3Command = T3CodeVoiceCommand.parse(trimmed), runT3CodeAlongside(t3Command) {
                 carryOn()
             } else if runMacAlongside(trimmed) {

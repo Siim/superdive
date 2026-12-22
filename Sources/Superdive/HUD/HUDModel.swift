@@ -1113,7 +1113,7 @@ final class HUDModel {
     private func cancelCountdown() {
         guard countdown != nil, review != nil else { return }
         // Any takeover cancels a countdown: the step doesn't go ahead by itself. It isn't declined either, which would
-        // end the task (Talk's own modifier is a takeover): the session holds it for an explicit answer after Resume.
+        // end the task: the session holds it for an explicit answer after Resume.
         clearReview()
     }
 

@@ -68,6 +68,8 @@ public final class TakeoverMonitor: Sendable {
         var userInputAt: ContinuousClock.Instant?
         /// See `userActedAt`.
         var userActedAt: ContinuousClock.Instant?
+        /// See `actedElsewhereAt`.
+        var actedElsewhereAt: ContinuousClock.Instant?
         var brake: ActionBrake?
     }
 
@@ -177,6 +179,12 @@ public final class TakeoverMonitor: Sendable {
         state.withLock { $0.userActedAt }
     }
 
+    /// When the user last clicked, scrolled, dragged or pressed a key away from Superdive, or went to the app a task works
+    /// in, also while the task was paused already: from then on the screen is theirs, whatever it was paused for.
+    public var actedElsewhereAt: ContinuousClock.Instant? {
+        state.withLock { $0.actedElsewhereAt }
+    }
+
     /// The input that last took over from a task that was acting (not input while it was paused already), since `start`.
     public var lastTakeover: Takeover? { state.withLock { $0.lastTakeover } }
 
@@ -247,7 +255,7 @@ public final class TakeoverMonitor: Sendable {
         set { state.withLock { $0.filter.hudFocused = newValue } }
     }
 
-    /// Global shortcuts (such as Type and Push-to-Talk) ignored instead of triggering takeover.
+    /// Superdive's own global shortcuts, never a takeover (`TakeoverFilter.ignoredShortcuts`).
     public var ignoredShortcuts: [TakeoverFilter.ShortcutMatch] {
         get { state.withLock { $0.filter.ignoredShortcuts } }
         set { state.withLock { $0.filter.ignoredShortcuts = newValue } }
@@ -321,6 +329,7 @@ public final class TakeoverMonitor: Sendable {
             state.passiveInputAt = nil
             state.userInputAt = nil
             state.userActedAt = nil
+            state.actedElsewhereAt = nil
             state.lastTakeover = nil
         }
         if running.withLock({ $0 != nil }) { return }
@@ -480,6 +489,9 @@ public final class TakeoverMonitor: Sendable {
         let paused = state.brake?.isEngaged ?? false
         state.filter.holdsNudges = state.brake != nil && !paused
         let decision = state.filter.handle(input, now: now)
+        if decision == .takeover || decision == .leftReview, state.filter.lastCause.map({ $0 != .moved && $0 != .modifier }) == true {
+            state.actedElsewhereAt = now
+        }
         if state.filter.lastPassiveInput != passiveBefore { state.passiveInputAt = now }
         if state.filter.lastUserInput != inputBefore { state.userInputAt = now }
         if state.filter.lastUserAct != actBefore { state.userActedAt = now }
