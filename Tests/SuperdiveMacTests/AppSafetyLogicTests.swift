@@ -81,6 +81,20 @@ import Testing
         #expect(stop.contains("onStop?()"))
     }
 
+    /// The hand on the mouse reaches the card: the monitor watches only while one counts down, and what it hears turns the
+    /// review into one that waits, without answering or pausing.
+    @Test func aStoppedCountdownIsWiredFromTheMonitorToTheCard() throws {
+        let live = try AppSource("Sources/Superdive/Session/LiveSessionController.swift")
+        #expect(live.text.contains("monitor.onStoppedCountdown = { [weak self] in Task { @MainActor in self?.stopCountdown() } }"))
+        let update = try #require(live.body(of: "private func updateMonitor()"))
+        #expect(update.contains("monitor.countingDown = reviewing != nil && countdownReview != nil"))
+        let stop = try #require(live.body(of: "func stopCountdown()"))
+        #expect(stop.contains("review = held"))
+        #expect(stop.contains("confirmMode = .explicit"))
+        #expect(stop.contains("hud?.stopCountdown()"))
+        for never in ["answer(", "pause()", "takeOver", "gate."] { #expect(!stop.contains(never), "\(never)") }
+    }
+
     @Test func theTalkShortcutListensThenSendsAndNeverStopsOrDiscards() {
         #expect(TalkShortcut.action(micLive: false, taskActive: false) == .listen, "a new request")
         #expect(TalkShortcut.action(micLive: true, taskActive: false) == .send, "the request being dictated goes at once")

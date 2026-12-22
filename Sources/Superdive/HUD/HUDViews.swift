@@ -930,6 +930,12 @@ struct ReviewCard: View {
                 )
                 if let countdown = model.countdown {
                     CountdownBar(verb: review.countdownVerb, deadline: countdown.deadline, total: countdown.total)
+                } else if model.countdownStopped {
+                    // As tall as the bar it takes the place of, so the buttons under the pointer don't move.
+                    Text(HUDCopy.countdownStopped)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(HUDColor.warn)
+                        .frame(minHeight: CountdownBar.height, alignment: .topLeading)
                 }
                 if let notice = model.session.notice, !notice.isEmpty {
                     Text(notice)
@@ -952,6 +958,9 @@ struct ReviewCard: View {
 
 /// The countdown bar: "Sending in 5s" over a draining bar.
 struct CountdownBar: View {
+    /// The line (12 pt), the gap and the bar.
+    static let height: CGFloat = 24.5
+
     let verb: String
     let deadline: Date
     let total: Double

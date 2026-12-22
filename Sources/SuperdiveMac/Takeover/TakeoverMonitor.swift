@@ -12,7 +12,8 @@ import Synchronization
 /// runs: the user is talking or typing a request in), only the double Escape counts and nothing else is watched for. While
 /// `passive`, only the double Escape counts, and a click, scroll or key that would have been a takeover is timed
 /// (`passiveInputAt`); while `pointerFree`, pointer moves are the user's (a click, scroll or key is a takeover then);
-/// while `reviewing`, pointer travel is the user's and a click, scroll or key away from the HUD calls `onLeftReview`.
+/// while `reviewing`, pointer travel is the user's and a click, scroll or key away from the HUD calls `onLeftReview`; while
+/// the card is `countingDown` too, the first touch of the mouse calls `onStoppedCountdown`.
 ///
 /// In `.background(targetPID, targetWindowID)` scope (BG8): pointer moves never pause; clicks and scrolls pause only
 /// when the topmost interactive window under the point belongs to `targetPID` (skipping Superdive's own windows, the
@@ -42,6 +43,7 @@ public final class TakeoverMonitor: Sendable {
         var onTakeover: Callback?
         var onDoubleEscape: Callback?
         var onLeftReview: Callback?
+        var onStoppedCountdown: Callback?
         var isExcluded: (@Sendable (CGPoint) -> Bool)?
         var windowOwner: (@Sendable (CGPoint) -> Int32?)?
         var frontmostPID: (@Sendable () -> Int32?)?
@@ -205,6 +207,13 @@ public final class TakeoverMonitor: Sendable {
         set { state.withLock { $0.filter.reviewing = newValue } }
     }
 
+    /// The waiting review's card counts down: the user's hand on the mouse calls `onStoppedCountdown`, once
+    /// (`TakeoverFilter.countingDown`).
+    public var countingDown: Bool {
+        get { state.withLock { $0.filter.countingDown } }
+        set { state.withLock { $0.filter.countingDown = newValue } }
+    }
+
     /// The HUD text field holds keyboard focus (`TakeoverFilter.hudFocused`): HUD typing does not trigger takeover.
     public var hudFocused: Bool {
         get { state.withLock { $0.filter.hudFocused } }
@@ -253,6 +262,11 @@ public final class TakeoverMonitor: Sendable {
     public var onLeftReview: Callback? {
         get { state.withLock { $0.onLeftReview } }
         set { state.withLock { $0.onLeftReview = newValue } }
+    }
+
+    public var onStoppedCountdown: Callback? {
+        get { state.withLock { $0.onStoppedCountdown } }
+        set { state.withLock { $0.onStoppedCountdown = newValue } }
     }
 
     /// True while the tap exists and is enabled.
@@ -445,6 +459,7 @@ public final class TakeoverMonitor: Sendable {
             return (decision, state.onTakeover)
         case .doubleEscape: return (decision, state.onDoubleEscape)
         case .leftReview: return (decision, state.onLeftReview)
+        case .stoppedCountdown: return (decision, state.onStoppedCountdown)
         }
     }
 

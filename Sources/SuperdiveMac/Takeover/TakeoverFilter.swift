@@ -116,6 +116,9 @@ public struct TakeoverFilter: Sendable {
         /// While `reviewing`: the user clicked, scrolled or typed somewhere other than the HUD, so the screen the
         /// review was about may have changed.
         case leftReview
+        /// While `countingDown`: the user touched the mouse. The countdown stops and the card waits for their answer;
+        /// nothing pauses, as they may be on their way to it.
+        case stoppedCountdown
     }
 
     /// Foreground (whole screen, default) or scoped to one background target app (BG8).
@@ -150,6 +153,9 @@ public struct TakeoverFilter: Sendable {
     /// and a modifier key alone is nothing, but a click or scroll outside the HUD, or any key but Escape, is
     /// `.leftReview`. Escape twice still stops. Takes precedence over `passive`.
     public var reviewing = false
+    /// The card of the review that waits (`reviewing`) counts down. The user moving the mouse beyond the jitter, or
+    /// clicking or scrolling on the HUD, is `.stoppedCountdown`, once: this turns itself off with it.
+    public var countingDown = false
     /// The HUD text field holds keyboard focus during a running task (`KeepFocusMode.automatic`): typing and modifier
     /// keys in the HUD are ignored instead of triggering takeover, while Escape twice still stops and mouse input
     /// outside the HUD still triggers takeover. Ignored while `reviewing`.
@@ -436,7 +442,13 @@ public struct TakeoverFilter: Sendable {
                 return .ignore
             }
         }
+        let inputBefore = lastUserInput
         noteUserMouseMoved(input)
+        if lastUserInput != inputBefore, stopsCountdown() {
+            anchor = input.location
+            lastSubJitter = nil
+            return .stoppedCountdown
+        }
         if escapeOnly {
             anchor = input.location
             lastSubJitter = nil
@@ -493,8 +505,15 @@ public struct TakeoverFilter: Sendable {
             if isInExcludedRects(input.location) { return .ignore }
             return takeover(at: input.time, changesScreen: true, isMove: false)
         }
-        if input.isExcluded || isInExcludedRects(input.location) { return .ignore }
+        if input.isExcluded || isInExcludedRects(input.location) { return stopsCountdown() ? .stoppedCountdown : .ignore }
         return takeover(at: input.time, changesScreen: true, isMove: false)
+    }
+
+    /// Whether the user's hand on the mouse stops a countdown now: one shows, and nobody has stopped it yet.
+    private mutating func stopsCountdown() -> Bool {
+        guard countingDown, reviewing, !escapeOnly else { return false }
+        countingDown = false
+        return true
     }
 
     /// Times non-synthetic user pointer moves (`lastUserInput`) before any mode decides what they mean.

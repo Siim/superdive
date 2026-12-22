@@ -83,9 +83,9 @@ import enum SuperdiveCore.WakePhrase
 ///   before a click, scroll or key the user gave during their turn is held back (`beforeAction`), and the Pilot looks
 ///   again first; the task doesn't pause, as the user only did what they were shown. A
 ///   takeover, or a pause asked for on the HUD, before the Pilot's run exists (the task still starting, or a correction
-///   restarting it) pauses the run as soon as it does. While an explicit review waits, moving the pointer
-///   (to the card) is the user's too; a click, scroll or key elsewhere, or another app coming to the front, is a
-///   takeover: the task pauses with the review still waiting, and Resume brings back the app it was about and shows the
+///   restarting it) pauses the run as soon as it does. While a review waits, moving the pointer
+///   (to the card) is the user's too, and stops the card's countdown (`stopCountdown`); a click, scroll or key
+///   elsewhere, or another app coming to the front, is a takeover: the task pauses with the review still waiting, and Resume brings back the app it was about and shows the
 ///   card again, with its window and recipient read again, so the step only goes ahead on an explicit answer given on
 ///   the screen as it is now. After Approve or
 ///   Resume clicked on the HUD, the pointer's one continuous trip back to the user's work doesn't pause.
@@ -608,6 +608,7 @@ final class LiveSessionController: SessionController {
             hudFrame.isFocused || NSWorkspace.shared.frontmostApplication?.processIdentifier == ownPID
         }
         monitor.onLeftReview = { [weak self] in Task { @MainActor in self?.leftReview() } }
+        monitor.onStoppedCountdown = { [weak self] in Task { @MainActor in self?.stopCountdown() } }
         monitor.onDoubleEscape = { [weak self] in Task { @MainActor in self?.stop() } }
         observeChanges { [weak self] in
             guard let self else { return }
@@ -1806,6 +1807,17 @@ final class LiveSessionController: SessionController {
         Task { await pilot.pause() }
     }
 
+    /// The card that counts down doesn't go ahead by itself any more: it stays up as an explicit review, and the task goes
+    /// on waiting for its answer. Neither an approval nor a "no", and no pause. The user's hand on the mouse does this.
+    func stopCountdown() {
+        guard let held = countdownReview, review == nil else { return }
+        countdownReview = nil
+        review = held
+        confirmMode = .explicit
+        updateMonitor()
+        hud?.stopCountdown()
+    }
+
     /// Shows the card of a review still waiting after Resume, with where the step acts read again (`reviewPlace`, set by
     /// the caller). The Pilot stays paused until it is answered, and input before this (while the app came back) doesn't
     /// pause it again after the answer: the card has the user's attention.
@@ -2012,6 +2024,7 @@ final class LiveSessionController: SessionController {
         monitor.passive = watch.teaching
         monitor.pointerFree = watch.pointerFree || watch.thinking
         monitor.reviewing = reviewing != nil
+        monitor.countingDown = reviewing != nil && countdownReview != nil
         monitor.hudFocused = hudFocusHeld
         var ignored: [TakeoverFilter.ShortcutMatch] = []
         if settings.pilot.keepFocus == .automatic {
