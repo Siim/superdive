@@ -49,7 +49,7 @@ import Testing
         "write an email to Anna",
         "open superstition",          // no such app
         "show me how to add a mask",  // teach: Brain
-        "what's on my calendar",
+        "when is my flight",          // the calendar's own words are in CalendarPhraseTests
         "press the button then wait",
         "open super",                 // ambiguous: Superscribe / Superdive
     ])
