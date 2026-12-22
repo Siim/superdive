@@ -126,12 +126,10 @@ final class ScriptedClient: Sendable {
 
     /// The answer to a request, waiting for it. Nil when none comes.
     func answer(to id: MCPValue, within limit: Duration = Starved.patience) async -> MCPValue? {
-        let deadline = ContinuousClock.now + limit
-        while ContinuousClock.now < deadline {
-            if let found = messages.first(where: { $0["id"] == id && $0["method"] == nil }) { return found }
-            try? await Task.sleep(for: .milliseconds(3))
-        }
-        return nil
+        func found() -> MCPValue? { messages.first { $0["id"] == id && $0["method"] == nil } }
+        // `soon` looks once more after the limit, for a test that woke up late on a busy Mac.
+        _ = await soon(within: limit) { found() != nil }
+        return found()
     }
 
     func shakeHands(version: String = "2025-11-25", name: String = "claude-code") async {
