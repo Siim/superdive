@@ -777,7 +777,7 @@ final class AppModel {
             lastError: lastError,
             pendingReview: pendingReview,
             updatedAt: Date(),
-            t3CodeConnected: settings.app.t3Code.enabled && T3CodeTokenStore().hasToken
+            t3CodeConnected: (session as? LiveSessionController)?.t3CodeConnected ?? false
         )
     }
 

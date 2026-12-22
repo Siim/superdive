@@ -488,7 +488,7 @@ Superdive can work with the coding threads of a T3 Code server without you switc
 - Paste a pairing link or code into **Pairing link or code** and click **Pair**. The **Server URL** is `http://127.0.0.1:3773` unless you change it.
 - Show T3 Code's pairing QR code on your screen and click **Scan QR on Screen**.
 
-The token is kept in your Keychain. **Disconnect** ends the pairing.
+The token is kept in your Keychain. With **Enable T3 Code control** off, nothing goes to the server and the pairing stays. **Disconnect** ends the pairing.
 
 | Say or type | What happens |
 |---|---|

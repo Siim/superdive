@@ -9,12 +9,15 @@ struct T3CodeSettingsSection: View {
     private enum ConnectionState {
         case connected
         case paired
+        /// Paired, with "Enable T3 Code control" off.
+        case off
         case notConnected
 
         var label: String {
             switch self {
             case .connected: "Connected"
             case .paired: "Paired"
+            case .off: "Off"
             case .notConnected: "Not connected"
             }
         }
@@ -23,7 +26,7 @@ struct T3CodeSettingsSection: View {
             switch self {
             case .connected: "checkmark.circle.fill"
             case .paired: "link.circle.fill"
-            case .notConnected: "circle"
+            case .off, .notConnected: "circle"
             }
         }
 
@@ -31,7 +34,7 @@ struct T3CodeSettingsSection: View {
             switch self {
             case .connected: .green
             case .paired: .accentColor
-            case .notConnected: .secondary
+            case .off, .notConnected: .secondary
             }
         }
     }
@@ -92,7 +95,7 @@ struct T3CodeSettingsSection: View {
             statusRow
 
             Toggle("Enable T3 Code control", isOn: $settings.enabled)
-                .help("Route spoken and typed T3 Code thread commands directly to your paired T3 Code server.")
+                .help("Route spoken and typed T3 Code thread commands directly to your paired T3 Code server. Off: nothing goes to it and nothing is asked of it. The pairing stays.")
 
             LabeledContent("Server URL") {
                 TextField(
@@ -270,7 +273,7 @@ struct T3CodeSettingsSection: View {
                     Label("Refresh Threads", systemImage: "arrow.clockwise")
                 }
                 .buttonStyle(.glass)
-                .disabled(isBusy || !isPaired)
+                .disabled(isBusy || !isPaired || !settings.enabled)
 
                 Spacer()
 
@@ -287,6 +290,7 @@ struct T3CodeSettingsSection: View {
 
     private var connectionState: ConnectionState {
         if isPaired {
+            guard settings.enabled else { return .off }
             return snapshot != nil ? .connected : .paired
         }
         return .notConnected
