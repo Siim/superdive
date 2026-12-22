@@ -187,6 +187,7 @@ private typealias F = CalendarFixture
         "remind me to call mum a week from Friday", "remind me to call mum next Friday", "remind me to call mum tonight at four", "remind me to pay the rent on the 5th",
         "remind me to call mum in a few days", "remind me to call mum in a couple of hours", "remind me to call mum every other day", "remind me to water the plants weekly",
         "remind me to call the bank first thing tomorrow", "remind me to call the bank between 9 and 10", "remind me to charge my phone overnight", "remind me to leave early tomorrow",
+        "remind me to send the report at the end of the day", "remind me to send the report by end of June", "tuleta mulle meelde emale helistada detsembri lõpus", "tuleta mulle meelde arve maksta kuu lõpuks",
         "remind me to pick up the kids at half three", "remind me to call mum by quarter past", "remind me to feed the cat morning and evening", "remind me to call mum. And to buy milk.",
         "tuleta mulle meelde homme emale helistada varakult", "tuleta mulle meelde emale helistada kella üheksaks", "tuleta mulle meelde rohtu võtta kaks korda päevas",
         "tuleta mulle meelde emale helistada paari päeva pärast", "tuleta mulle meelde emale helistada mõne tunni pärast", "tuleta mulle meelde emale helistada jõuludel",

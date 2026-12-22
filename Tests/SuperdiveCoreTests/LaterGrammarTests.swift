@@ -114,6 +114,9 @@ enum LaterFixture {
         ("open the shared folder tomorrow at nine", .once(date(12, 23, 9), timed: true), "open the shared folder"),
         ("stop the music every night at ten", .every(.daily(hour: 22, minute: 0)), "stop the music"),
         ("stop recording in 10 minutes", .once(LaterFixture.now + 600, timed: true), "stop recording"),
+        ("in 20 minutes book a taxi", .once(LaterFixture.now + 1200, timed: true), "book a taxi"),
+        ("every Monday at nine book a desk", .every(.weekly(days: [2], hour: 9, minute: 0)), "book a desk"),
+        ("tomorrow at nine add milk to my shopping list", .once(date(12, 23, 9), timed: true), "add milk to my shopping list"),
         ("read me the news every morning at seven", .every(.daily(hour: 7, minute: 0)), "read me the news"),
         ("start the backup a week from now at nine", .once(date(12, 29, 9), timed: true), "start the backup"),
         ("start the backup exactly at nine", .once(date(12, 23, 9), timed: true), "start the backup"),
@@ -222,6 +225,7 @@ enum LaterFixture {
         "tomorrow at nine set a reminder to pay the rent",
         "reedel kell kümme lisa hambaarst kalendrisse", "homme kell kolm pane lõuna Annaga mu kalendrisse", "igal esmaspäeval kell kuus lisa trenn kalendrisse",
         "reedel lisa ema sünnipäev kalendrisse", "homme kell üheksa märgi hambaarst kalendrisse", "homme kell üheksa lisa meeldetuletus maksta üür",
+        "on Friday at ten schedule dentist", "on Friday at seven book a table for two", "tomorrow at 3 put lunch with Anna", "reedel kell kümme lisa hambaarst", "homme kell kaks broneeri laud kahele",
         "reedel kell üks kanna lõuna Annaga kalendrisse", "homme pane koosolek kirja kell üheksa", "ülehomme kell 10 broneeri koosolek Annaga", "reedel kell kümme kustuta kohtumine Annaga",
     ])
     func whatGoesInTheCalendarGoesThereNow(text: String) {

@@ -80,7 +80,7 @@ import Testing
         ("tell me when the update is ready to install", .later), ("let me know when the failed build passes", .later), ("anna teada, kui uuendus on valmis paigaldamiseks", .later),
         ("remind me when the build is done to email Anna", .later), ("when the build is done, remind me to email Anna", .later), ("turn off Bluetooth at ten at night", .later),
         ("google cats and dogs", .web), ("search the web for tents in two sizes", .web), ("google what to do on Friday at seven in Tallinn", .web),
-        ("remember that I work on Fridays", .memory), ("click Save", .click), ("type hello there", .type), ("press command S", .keys), ("next page", .keys),
+        ("remember that I work on Fridays", .memory), ("click Save", .click), ("push the Save button", .click), ("push the button to continue", .click), ("type hello there", .type), ("press command S", .keys), ("next page", .keys),
     ])
     func oneFamilyReadsIt(text: String, owner: Owner) {
         #expect(Self.readers(text) == [owner], "\(text)")
@@ -124,6 +124,7 @@ import Testing
         "when's the next train to Tartu", "make a playlist called Friday", "what does this error mean", "add this to my dictionary",
         // Half in one family and half in another, or a time that isn't all read.
         "on Friday at ten add dentist to my calendar", "tomorrow at 3 put lunch with Anna in my calendar", "reedel kell kümme lisa hambaarst kalendrisse", "homme kell kolm pane lõuna Annaga mu kalendrisse",
+        "push the meeting to Friday at one", "push the launch to next week", "push the meeting back an hour", "push the call back",
         "put lunch with Anna on Friday at one", "push lunch with Anna to Friday at one", "send the report by Friday at five", "send an email to Anna to confirm lunch tomorrow at one",
         "pane lõuna Annaga reedel kell üks", "saada kiri Annale kutsega õhtusöögile reedel kell seitse", "print pages 5 to 10", "download Python 3.12", "prindi leheküljed 5 kuni 10", "laadi alla Python 3.12",
         "do my weekly report every other Friday at four", "tee nädala aruanne igal teisel reedel kell neli", "remind me to call mum by nine", "tuleta mulle meelde emale helistada paari päeva pärast",

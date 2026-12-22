@@ -291,7 +291,7 @@ public enum LaterGrammar {
                 return nil
             }
         }
-        guard let when = timed.when, !isForCalendar(timed.rest, isLeading: isLeading) else { return nil }
+        guard let when = timed.when, !isForCalendar(timed.rest, isLeading: isLeading), !(isLeading && isAPlan(timed.rest, when: when)) else { return nil }
         return .schedule(request: timed.rest.text(from: 0), when: when, estonian: isEstonian(words))
     }
 
@@ -326,6 +326,14 @@ public enum LaterGrammar {
         // "Add dentist to my work calendar". "Put Calendar on the left" is about its window.
         guard let place = request.keys.lastIndex(where: { ["calendar", "agenda", "diary"].contains($0) }) else { return false }
         return request.keys[..<place].suffix(3).contains { ["to", "in", "into", "on", "onto", "from"].contains($0) }
+    }
+
+    /// "On Friday at ten | schedule dentist", "| book a table for two", "| put lunch with Anna": the time is most likely when it
+    /// is on. "In 20 minutes book a taxi" and "every Monday at nine book a desk" say when to do it.
+    private static func isAPlan(_ request: LaterWords, when: SpokenTime.When) -> Bool {
+        guard case .once = when, !isDelay(when), let verb = request.keys.first else { return false }
+        if ["schedule", "book", "plan", "arrange", "invite", "planeeri", "broneeri", "kutsu"].contains(verb) { return true }
+        return ["put", "add", "do", "set", "push", "pane", "lisa", "tee"].contains(verb) && request.keys.contains(where: isAnAppointment)
     }
 
     /// Whether the words before a time say outright that it is theirs: "tell Anna that dinner is | at seven", "open the

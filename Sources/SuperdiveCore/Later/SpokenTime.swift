@@ -176,6 +176,10 @@ public enum SpokenTime {
         if months.contains(word) { return isDayNumber(before(1)) || next.map(isDayNumber) == true || word != "mail" && openers.contains(before(1)) }
         // "Open Mail at 9 and Slack | at 10"
         if clockLeads.contains(before(1)), isNumeric(word) || ["noon", "midnight"].contains(word) { return true }
+        // "At the end of the day", "by end of June"
+        if word == "end", ["at", "by", "before"].contains(before(1)) || before(1) == "the" && ["at", "by", "before"].contains(before(2)) {
+            return next == nil || next == "of" && words[(index + 2)...].prefix(3).contains { isPeriod($0) || ["business", "play", "shift", "quarter"].contains($0) }
+        }
         // "On Christmas", "on my birthday", "on New Year's Eve"
         if holidays.contains(word) || word == "new" && next?.hasPrefix("year") == true {
             return openers.contains(before(1)) || ["my", "her", "his", "the"].contains(before(1)) && openers.contains(before(2))
@@ -203,7 +207,7 @@ public enum SpokenTime {
         "täna", "tänaseks", "homme", "homseks", "ülehomme", "ülehomseks", "eile", "kell", "kella", "pärast", "hiljem", "varsti", "peagi", "nüüd", "praegu", "kohe",
         "hommikul", "hommikuks", "hommikuti", "lõunal", "pärastlõunal", "õhtul", "õhtuks", "õhtuti", "öösel", "öösiti", "keskpäeval", "keskööl", "ajal",
         "igal", "igas", "sel", "järgmisel", "järgmiseks", "ülejärgmisel", "ülejärgmiseks", "nädalal", "kuul", "aastal", "nädalas", "päevas", "ülepäeviti",
-        "nädalavahetusel", "nädalavahetuseks", "nädalavahetuseti", "tööpäeviti", "tööpäeval", "iganädalaselt", "igakuiselt", "igapäevaselt", "igapäev",
+        "lõpus", "lõpuks", "alguses", "alguseks", "jooksul", "nädalavahetusel", "nädalavahetuseks", "nädalavahetuseti", "tööpäeviti", "tööpäeval", "iganädalaselt", "igakuiselt", "igapäevaselt", "igapäev",
         "hiljemalt", "alates", "enne", "reedet", "jõuludel", "jõululaupäeval", "jaanipäeval", "sünnipäeval", "aastavahetusel",
         "esmaspäeval", "teisipäeval", "kolmapäeval", "neljapäeval", "reedel", "laupäeval", "pühapäeval",
         "esmaspäevaks", "teisipäevaks", "kolmapäevaks", "neljapäevaks", "reedeks", "laupäevaks", "pühapäevaks",

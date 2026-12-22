@@ -206,6 +206,8 @@ public enum Grammar {
         case "hit", "push":
             if let rest = stripAfterSpace(textSub, spaceIdx: spaceIdx) {
                 if let chord = chordSlice(rest) { return .keys(chord) }
+                // "Push the launch to Friday" and "push the meeting back an hour" put it off.
+                if firstWord == "push", rest.hasSuffix(" back") || SpokenTime.saysMore(rest.split(separator: " ").map(String.init)) { return nil }
                 if rest.hasPrefix("the ") || rest.hasPrefix("on ") {
                     return target(rest).map { .click(target: $0, kind: .click) }
                 }
