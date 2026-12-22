@@ -77,12 +77,6 @@ import Testing
         #expect(InstalledApps.merge(running: [], installed: installed, limit: 254).count == 254)
     }
 
-    /// It isn't in an Applications folder, where macOS keeps only a hidden link to it, so it was known only while it ran.
-    @Test func safariIsFoundAlsoWhileItIsNotRunning() throws {
-        let safari = try #require(InstalledApps.scanFolders()["safari"])
-        #expect(Bundle(url: safari)?.bundleIdentifier == "com.apple.Safari")
-    }
-
     @Test func userAppsComeBeforeStockSystemApps() {
         let merged = InstalledApps.merge(
             running: ["Terminal", "Safari", "terminal"],
@@ -222,6 +216,29 @@ import Testing
         #expect(scanned["superdivedup"]?.standardizedFileURL == newerApp.standardizedFileURL)
         #expect(InstalledApps.isNewerAppBundle(newerApp, than: olderApp))
         #expect(!InstalledApps.isNewerAppBundle(olderApp, than: newerApp))
+    }
+
+    /// macOS keeps Safari on its own volume and puts a link to it, flagged hidden, in /Applications.
+    @Test func anAppFlaggedHiddenIsFoundLikeSafari() throws {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appendingPathComponent("superdive-hidden-\(UUID().uuidString)", isDirectory: true)
+        defer { try? files.removeItem(at: root) }
+        let shelf = root.appendingPathComponent("Applications", isDirectory: true)
+        let elsewhere = root.appendingPathComponent("Cryptex/Surfer.app", isDirectory: true)
+        try files.createDirectory(at: elsewhere.appendingPathComponent("Contents"), withIntermediateDirectories: true)
+        for name in ["Plain.app", ".Dotted.app", "Secret/Inner.app", "Suite/Part.app"] {
+            try files.createDirectory(at: shelf.appendingPathComponent(name), withIntermediateDirectories: true)
+        }
+        let link = shelf.appendingPathComponent("Surfer.app")
+        try files.createSymbolicLink(at: link, withDestinationURL: elsewhere)
+        // The flag goes on the link itself, as on Apple's, not on the app it points to.
+        #expect(lchflags(link.path, UInt32(UF_HIDDEN)) == 0)
+        #expect(chflags(shelf.appendingPathComponent("Secret").path, UInt32(UF_HIDDEN)) == 0)
+
+        #expect(Set(InstalledApps.scanFolders([shelf]).keys) == ["plain", "surfer", "part"])
+        // The real one, whether or not Safari is open now.
+        let safari = try #require(InstalledApps.scanFolders()["safari"])
+        #expect(Bundle(url: safari)?.bundleIdentifier == "com.apple.Safari")
     }
 }
 
