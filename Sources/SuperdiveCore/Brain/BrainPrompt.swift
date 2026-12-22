@@ -195,6 +195,9 @@ public enum BrainPrompt {
     - When a single installed app or visible control reasonably fits the user's words, act on it directly instead \
     of asking a clarifying question.
     - If the task is impossible, unsafe or unclear, return no steps and explain briefly in reply.
+    - You act now. Do nothing of a task meant for later or again and again ("every other Friday do my report"): reply \
+    to say it like "every Friday at four, …". A time inside it (a reminder, a booking, a message) is part of it. Asked \
+    only to tell when something happens, never do that thing.
 
     DRAWING. To draw a picture in a drawing or design app:
     - Split it into 5 to 12 simple parts (ovals, rectangles, lines, pencil strokes) and place each by its box in \
