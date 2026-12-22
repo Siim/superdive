@@ -763,7 +763,9 @@ import Testing
     }
 
     @Test(arguments: [("Send", true), ("Delete Forever", true), ("Reply All", true), ("Sender details", false),
-                      ("Compose", false), (nil, false), ("Empty Trash", true), ("Postpone", false)])
+                      ("Compose", false), (nil, false), ("Empty Trash", true), ("Postpone", false),
+                      ("Restart…", true), ("Shut Down…", true), ("Log Out Jane Appleseed…", true), ("Shut", false), ("Scroll Down", false),
+                      ("Log In", false), ("Login", false), ("Zoom Out", false), ("Restarted 5 minutes ago", false)])
     func riskWords(label: String?, risky: Bool) {
         #expect(RiskWords.isRisky(label) == risky)
     }

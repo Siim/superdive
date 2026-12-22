@@ -22,12 +22,14 @@ public enum SafetyRules {
     public static let finder = "com.apple.finder"
     public static let mail = "com.apple.mail"
 
-    /// Key chords that delete or send, by the bundle ID of the app in front (`anyApp`: everywhere).
+    /// Key chords that delete, send or log out, by the bundle ID of the app in front (`anyApp`: everywhere).
     static let riskyChords: [String: [String]] = [
         anyApp: [
             "cmd+option+delete",        // Finder: Delete Immediately
             "cmd+shift+option+delete",  // Finder: Empty Trash without asking
             "cmd+return",               // Sends in Outlook, Gmail, Slack and most web composers
+            "cmd+shift+q",              // Log Out
+            "cmd+shift+option+q",       // Log Out without asking
         ],
         "com.apple.finder": ["cmd+delete", "cmd+shift+delete"],  // Move to Trash, Empty Trash
         "com.apple.mail": ["cmd+shift+d", "cmd+delete"],         // Send, Delete

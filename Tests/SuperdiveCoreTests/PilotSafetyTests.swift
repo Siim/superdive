@@ -441,6 +441,7 @@ private let finder = AppInfo(name: "Finder", bundleID: "com.apple.finder", pid: 
         ("cmd+option+delete", "com.apple.finder"), ("cmd+shift+option+delete", "com.apple.finder"),
         ("cmd+delete", "com.apple.finder"), ("cmd+shift+delete", "com.apple.finder"),
         ("cmd+shift+d", "com.apple.mail"), ("cmd+return", "com.microsoft.Outlook"),
+        ("cmd+shift+q", "com.apple.finder"), ("cmd+shift+option+q", "com.apple.TextEdit"),
     ])
     func deleteAndSendChordsAreReviewedWhateverThePlanSays(keys: String, app: String) async {
         let rig = SafetyRig(plans: [Plan(steps: [Step(kind: .key, keys: keys, risky: false)])])

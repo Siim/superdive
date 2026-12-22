@@ -120,7 +120,7 @@ import Testing
         let process = try await Self.runner.start(Self.request("/bin/sleep", ["30"], timeout: .milliseconds(200)))
         let started = ContinuousClock.now
         _ = await process.waitForExit()
-        #expect(ContinuousClock.now - started < .seconds(4))
+        #expect(ContinuousClock.now - started < .milliseconds(200) + Starved.lag * 2, "sleep takes 30 s")
     }
 
     @Test(arguments: [

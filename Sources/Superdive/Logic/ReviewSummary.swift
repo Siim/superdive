@@ -253,6 +253,15 @@ struct ReviewSummary: Equatable, Sendable {
             if has("submit") {
                 return Verb(approve: "Submit", progressive: "Submitting", takesRecipient: true, isGeneric: false)
             }
+            if has("shut down") {
+                return Verb(approve: "Shut Down", progressive: "Shutting down", takesRecipient: false, isGeneric: false)
+            }
+            if has("restart", "reboot") {
+                return Verb(approve: "Restart", progressive: "Restarting", takesRecipient: false, isGeneric: false)
+            }
+            if has("log out") {
+                return Verb(approve: "Log Out", progressive: "Logging out", takesRecipient: false, isGeneric: false)
+            }
             let verb: String = switch step.kind {
             case .openApp: "Open \(step.app ?? "app")"
             case .type: "Type it"

@@ -284,6 +284,9 @@ import Testing
     @Test func verbsMatchWholeWordsOfTheControlOnly() {
         let unsubscribe = Step(kind: .click, target: "the Unsubscribe link", risky: true)
         #expect(ReviewSummary.make(step: unsubscribe, plan: nil, index: nil, app: nil).approve == "Click")
+        for (target, approve) in [("Shut Down… in the Apple menu", "Shut Down"), ("the Restart button", "Restart"), ("Log Out Jane…", "Log Out")] {
+            #expect(ReviewSummary.make(step: Step(kind: .click, target: target), plan: nil, index: nil, app: nil).approve == approve)
+        }
         let typed = Step(kind: .type, target: "the comment box", text: "please send me the report", risky: true)
         #expect(ReviewSummary.make(step: typed, plan: nil, index: nil, app: nil).approve != "Send")
         let post = Step(kind: .click, target: "the blue Post button", risky: true)

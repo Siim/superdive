@@ -64,6 +64,13 @@ import Testing
         }
     }
 
+    @Test func theSafetyPageListsEveryRiskyWord() throws {
+        let line = try #require(try read("docs/safety.md").split(separator: "\n").first { $0.contains("contains a risky word:") })
+        let listed = line.split(separator: ":", maxSplits: 1)[1].replacingOccurrences(of: " or ", with: ", ")
+            .split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces.union(.punctuationCharacters)) }
+        #expect(Set(listed) == Set(RiskWords.words))
+    }
+
     /// Whole rows, so a value on the wrong row fails.
     @Test func theSafetyPageStatesTheDefaultLimits() throws {
         let safety = try read("docs/safety.md")

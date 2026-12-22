@@ -15,8 +15,9 @@ import Foundation
 ///   only a broken test waits the whole time.
 enum Starved {
     private static let isCI = ProcessInfo.processInfo.environment["CI"] != nil
-    /// How late a starved runner may be: 2 s locally, 4 s on 3-core GitHub Actions runners running 1,000+ tests at once.
-    static let lag: Duration = isCI ? .seconds(4) : .seconds(2)
+    /// How late a starved runner may be: 3 s locally, on a Mac that builds something else meanwhile, and 4 s on 3-core
+    /// GitHub Actions runners. Some 2,000 tests start at once.
+    static let lag: Duration = isCI ? .seconds(4) : .seconds(3)
     /// How long to wait for something that should happen, or for a hang to show itself as one.
     static let patience: Duration = isCI ? .seconds(15) : .seconds(10)
 
