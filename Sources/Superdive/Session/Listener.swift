@@ -147,7 +147,7 @@ final class Listener {
     @ObservationIgnored private var soundTriggerSync: Task<Void, Never>?
 
     init(ears: Ears, keys: KeyStore, settings: SettingsStore, apps: any AppCatalog = InstalledApps.shared.outsideTask,
-         localModels: LocalSpeechModelManager = .shared) {
+         localModels: LocalSpeechModelManager = .shared, signals: MacSignals = .real) {
         self.ears = ears
         self.keys = keys
         self.settings = settings
@@ -196,16 +196,15 @@ final class Listener {
             }
         }
         syncSoundTriggers()
-        observeSystem()
+        observeSystem(signals)
     }
 
     // MARK: Lock and sleep
 
     /// The screen locking, the Mac or its displays going to sleep: the mic closes (and the orange dot with it). Unlocking
     /// and waking leave it closed: Talk opens it again.
-    private func observeSystem() {
-        let workspace = NSWorkspace.shared.notificationCenter
-        let distributed = DistributedNotificationCenter.default()
+    private func observeSystem(_ signals: MacSignals) {
+        let workspace = signals.workspace, distributed = signals.distributed
         let events: [(NotificationCenter, Notification.Name, VoiceRouting.SystemEvent)] = [
             (distributed, Notification.Name("com.apple.screenIsLocked"), .screenLocked),
             (distributed, Notification.Name("com.apple.screenIsUnlocked"), .screenUnlocked),

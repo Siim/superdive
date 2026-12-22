@@ -27,7 +27,7 @@ import enum SuperdiveCore.Venue
     )
 
     init() {
-        settings = SettingsStore(defaults: UserDefaults(suiteName: "superdive.tests.bghud.\(UUID().uuidString)")!)
+        settings = SettingsStore(defaults: MemoryDefaults(suiteName: "superdive.tests.bghud.\(UUID().uuidString)")!)
         hud = HUDModel(session: session, settings: settings)
         hud.autoHides = false
         hud.endTyping = { _ in }
@@ -194,7 +194,7 @@ import enum SuperdiveCore.Venue
 @Suite struct AppBackgroundSettingsTests {
     @Test func settingsStoreLoadsOlderUserDefaultsPayloadWithSafeBackgroundDefaults() throws {
         let suiteName = "superdive.tests.bgsettings.compat.\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        let defaults = try #require(MemoryDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         // Persist an older pre-BG10 PilotSettings payload lacking the three background keys.
@@ -211,7 +211,7 @@ import enum SuperdiveCore.Venue
 
     @Test func settingsStorePersistsBackgroundSettingsAndPreservesThemOnThresholdReset() throws {
         let suiteName = "superdive.tests.bgsettings.persist.\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        let defaults = try #require(MemoryDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let store = SettingsStore(defaults: defaults)

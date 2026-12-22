@@ -364,8 +364,7 @@ private typealias F = CalendarFixture
     /// It runs on every partial transcript.
     @Test func otherSentencesAreTurnedAwayAtOnce() {
         func each(_ text: String) -> Duration {
-            // The best of a few, as other tests run alongside.
-            (0..<5).map { _ in ContinuousClock().measure { for _ in 0..<200 { _ = CalendarCommand.phrase(text, now: F.now, calendar: F.tallinn) } } / 200 }.min() ?? .zero
+            Starved.cost { for _ in 0..<200 { _ = CalendarCommand.phrase(text, now: F.now, calendar: F.tallinn) } } / 200
         }
         // Measured: 2 and 31 µs unoptimised, 1 and 13 µs in a release build. The limits leave room for a busy Mac.
         let other = each("open Safari and search for flights to Lisbon on Friday"), question = each("what does this error message in the build log mean")

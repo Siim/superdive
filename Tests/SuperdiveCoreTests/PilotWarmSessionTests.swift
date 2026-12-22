@@ -15,13 +15,8 @@ private final class VirtualClock: Sendable {
     }
 }
 
-private func waitUntil(within limit: Duration = .seconds(2), _ condition: @Sendable () async -> Bool) async -> Bool {
-    let deadline = ContinuousClock.now + limit
-    while ContinuousClock.now < deadline {
-        if await condition() { return true }
-        try? await Task.sleep(for: .milliseconds(5))
-    }
-    return await condition()
+private func waitUntil(within limit: Duration = Starved.patience, _ condition: @Sendable () async -> Bool) async -> Bool {
+    await Starved.eventually(within: limit, condition)
 }
 
 private let terminalApp = AppInfo(name: "Terminal", bundleID: "com.apple.Terminal", pid: 501)
@@ -142,7 +137,7 @@ private func notes(_ rig: PilotRig) -> [String] {
         #expect(brain.sessions.get().first?.isClosed == false)
 
         // Without calling `hasWarmSession` or starting another task, the background expiry timer closes it.
-        let closed = await waitUntil(within: .seconds(2)) { brain.sessions.get().first?.isClosed == true }
+        let closed = await waitUntil { brain.sessions.get().first?.isClosed == true }
         #expect(closed)
         #expect(await !rig.pilot.hasWarmSession)
     }

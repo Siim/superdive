@@ -84,8 +84,9 @@ private struct SafetyRig {
     }
 
     func run(_ request: String) async -> Outcome {
+        let before = events.get().count
         let outcome = await pilot.run(request)
-        try? await Task.sleep(for: .milliseconds(10))
+        await events.ended(after: before)
         return outcome
     }
 
@@ -93,10 +94,7 @@ private struct SafetyRig {
     func resumeWhenPaused(after hold: Duration = .milliseconds(20), meanwhile: @escaping @Sendable () -> Void = {}) {
         let pilot = pilot
         Task {
-            for _ in 0..<400 {
-                if await pilot.isPaused { break }
-                try? await Task.sleep(for: .milliseconds(5))
-            }
+            _ = await Starved.eventually { await pilot.isPaused }
             try? await Task.sleep(for: hold)
             meanwhile()
             await pilot.resume()
@@ -110,10 +108,7 @@ private struct SafetyRig {
         let pilot = pilot
         Task {
             for _ in 0..<times {
-                for _ in 0..<400 {
-                    if await pilot.isPaused { break }
-                    try? await Task.sleep(for: .milliseconds(5))
-                }
+                _ = await Starved.eventually { await pilot.isPaused }
                 try? await Task.sleep(for: hold)
                 await pilot.resume()
             }
@@ -227,11 +222,11 @@ private let finder = AppInfo(name: "Finder", bundleID: "com.apple.finder", pid: 
             _ = await run.value
             ended.set(true)
         }
-        for _ in 0..<200 where !ended.get() { try? await Task.sleep(for: .milliseconds(5)) }
+        _ = await Starved.eventually { ended.get() }
         #expect(ended.get(), "the stopped run ended")
         guard ended.get() else { return await pilot.stop() }
         if case .stopped = await run.value {} else { Issue.record("not stopped: \(await run.value)") }
-        try? await Task.sleep(for: .milliseconds(10))
+        await events.ended(after: 0)
         #expect(!events.get().contains(.state(.paused)))
         #expect(hands.actions.get().count == 1)
     }
@@ -255,7 +250,7 @@ private let finder = AppInfo(name: "Finder", bundleID: "com.apple.finder", pid: 
             _ = await run.value
             ended.set(true)
         }
-        for _ in 0..<200 where !ended.get() { try? await Task.sleep(for: .milliseconds(5)) }
+        _ = await Starved.eventually { ended.get() }
         #expect(ended.get(), "the stopped run ended")
         guard ended.get() else { return await pilot.stop() }
         #expect(hands.actions.get() == [pressed("cmd+b")], "nothing after Stop")
@@ -268,10 +263,7 @@ private let finder = AppInfo(name: "Finder", bundleID: "com.apple.finder", pid: 
         rig.hands.cuts.set([ActionInterrupted(partial: false)])
         let pilot = rig.pilot
         let run = Task { await pilot.run(request) }
-        for _ in 0..<400 {
-            if await pilot.isPaused { break }
-            try? await Task.sleep(for: .milliseconds(5))
-        }
+        _ = await Starved.eventually { await pilot.isPaused }
         try? await Task.sleep(for: .milliseconds(50))
         await pilot.stopThenPause()
         let ended = Locked(false)
@@ -279,7 +271,7 @@ private let finder = AppInfo(name: "Finder", bundleID: "com.apple.finder", pid: 
             _ = await run.value
             ended.set(true)
         }
-        for _ in 0..<200 where !ended.get() { try? await Task.sleep(for: .milliseconds(5)) }
+        _ = await Starved.eventually { ended.get() }
         #expect(ended.get(), "the stopped run ended")
         guard ended.get() else { return await pilot.stop() }
         #expect(rig.hands.actions.get() == [pressed("cmd+b")], "nothing after Stop")
@@ -296,10 +288,7 @@ private let finder = AppInfo(name: "Finder", bundleID: "com.apple.finder", pid: 
         rig.hands.cuts.set([ActionInterrupted(partial: true)])
         let pilot = rig.pilot
         Task {
-            for _ in 0..<400 {
-                if await pilot.isPaused { break }
-                try? await Task.sleep(for: .milliseconds(5))
-            }
+            _ = await Starved.eventually { await pilot.isPaused }
             await pilot.stop()
         }
         #expect(await rig.run(request) == .stopped("Stopped."))
@@ -310,10 +299,7 @@ private let finder = AppInfo(name: "Finder", bundleID: "com.apple.finder", pid: 
         early.hands.cuts.set([ActionInterrupted(partial: false)])
         let earlyPilot = early.pilot
         Task {
-            for _ in 0..<400 {
-                if await earlyPilot.isPaused { break }
-                try? await Task.sleep(for: .milliseconds(5))
-            }
+            _ = await Starved.eventually { await earlyPilot.isPaused }
             await earlyPilot.stop()
         }
         #expect(await early.run(request) == .stopped("Stopped. Nothing sent."))

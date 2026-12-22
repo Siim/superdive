@@ -6,7 +6,7 @@ import Testing
 @Suite struct BrainClaudeCodeTests {
     static let claude = URL(fileURLWithPath: "/opt/fake/bin/claude")
 
-    static func brain(_ runner: FakeRunner, spare: Bool = false, timeout: Duration = .seconds(5),
+    static func brain(_ runner: FakeRunner, spare: Bool = false, timeout: Duration = Starved.never,
                       refillDelay: Duration? = nil) -> ClaudeCodeBrain {
         if let refillDelay {
             return ClaudeCodeBrain(model: "claude-sonnet-5-5", effort: "low", runner: runner, executable: claude,

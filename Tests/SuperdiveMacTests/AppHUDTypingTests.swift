@@ -22,7 +22,7 @@ import struct SuperdiveCore.Step
 
     init() {
         hud = HUDModel(session: session, settings: SettingsStore(
-            defaults: UserDefaults(suiteName: "superdive.tests.typing.\(UUID().uuidString)")!))
+            defaults: MemoryDefaults(suiteName: "superdive.tests.typing.\(UUID().uuidString)")!))
         hud.endTyping = { [session] _ in session.timeline.append("endTyping") }
     }
 
@@ -295,7 +295,7 @@ import struct SuperdiveCore.Step
 
     init() {
         let hud = HUDModel(session: HUDTestSession(), settings: SettingsStore(
-            defaults: UserDefaults(suiteName: "superdive.tests.hudfield.\(UUID().uuidString)")!))
+            defaults: MemoryDefaults(suiteName: "superdive.tests.hudfield.\(UUID().uuidString)")!))
         hud.endTyping = { _ in }
         self.hud = hud
         field = HUDDictationField(elsewhere: app) { hud }

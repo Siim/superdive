@@ -151,7 +151,7 @@ import Testing
                          "what does this error mean", "kirjuta Annale et ma hilinen", "find the cheapest flight to Berlin next week"]
         _ = sentences.map { MacCommand.phrase($0, apps: Self.apps) }
         let rounds = 2000
-        let took = ContinuousClock().measure {
+        let took = Starved.cost {
             for _ in 0..<rounds {
                 for sentence in sentences {
                     _ = SoundCommand.phrase(sentence)

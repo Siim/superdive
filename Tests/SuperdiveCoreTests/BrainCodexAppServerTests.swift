@@ -16,7 +16,7 @@ import Testing
     static let firstStepOnly = [CodexWire.delta(calculatorLines[0] + "\n")]
 
     /// A session on its own server over `process`.
-    static func open(_ process: CodexServerProcess, timeout: Duration = .seconds(5), interruptTimeout: Duration? = nil,
+    static func open(_ process: CodexServerProcess, timeout: Duration = Starved.never, interruptTimeout: Duration? = nil,
                      settleTimeout: Duration = .seconds(2)) async throws -> (CodexSession, CodexAppServer) {
         let server = CodexAppServer(executable: codex, runner: CodexServerRunner(process))
         let session = try await CodexSession.open(on: server, model: "gpt-6-sol", effort: "low", timeout: timeout,
@@ -26,7 +26,7 @@ import Testing
     }
 
     /// Another session on `server`.
-    static func session(on server: CodexAppServer, timeout: Duration = .seconds(5)) async throws -> CodexSession {
+    static func session(on server: CodexAppServer, timeout: Duration = Starved.never) async throws -> CodexSession {
         try await CodexSession.open(on: server, model: "gpt-6-sol", effort: "low", timeout: timeout, maxSteps: PlanSchema.maxSteps)
     }
 
@@ -154,7 +154,7 @@ import Testing
     /// A Brain that keeps a warm spare thread, on its own server.
     static func spareBrain(_ runner: CodexServerRunner, spareLifetime: Duration = .seconds(30 * 60),
                            refillDelay: Duration = .zero) -> CodexBrain {
-        CodexBrain(model: "gpt-6-sol", effort: "low", runner: runner, executable: codex, timeout: .seconds(5),
+        CodexBrain(model: "gpt-6-sol", effort: "low", runner: runner, executable: codex, timeout: Starved.never,
                    maxSteps: PlanSchema.maxSteps, home: FileManager.default.homeDirectoryForCurrentUser,
                    transport: .appServer, server: nil, keepsWarmSpare: true, spareLifetime: spareLifetime,
                    refillDelay: refillDelay)
@@ -788,14 +788,14 @@ import Testing
     /// grace (long here, so waiting for it shows).
     @Test func aLaterTurnSupersedesAnEarlierOne() async throws {
         let process = CodexServerProcess(turns: [Self.firstStepOnly, CodexWire.turn(Self.escapeLines, turn: "turn-2")])
-        let (session, _) = try await Self.open(process, settleTimeout: .seconds(30))
+        let (session, _) = try await Self.open(process, settleTimeout: Starved.never)
         let first = session.turn(BrainRequest(task: "x"))
         #expect(await brainEventually { process.turnStarts == 1 })
         let started = ContinuousClock.now
         let second = session.turn(BrainRequest(task: "x", replanReason: "second"))
         #expect(await brainCollect(first).error is CancellationError)
         #expect(await brainCollect(second).events == Self.escapeEvents)
-        #expect(ContinuousClock.now - started < .seconds(5))
+        #expect(ContinuousClock.now - started < Starved.hang)
         #expect(process.turnMethods == ["turn/start", "turn/interrupt", "turn/start"])
         #expect(process.prompt(1)?.hasPrefix("Re-plan reason: second") == true)
         await session.close()
@@ -828,7 +828,7 @@ import Testing
         let process = CodexServerProcess(turns: [Self.firstStepOnly, CodexWire.turn(Self.escapeLines, turn: "turn-2")],
                                          holdingTurnStart: 1)
         // Turn 1 never answered: it is interrupted at once, never left the (long) grace of an answered turn.
-        let (session, _) = try await Self.open(process, settleTimeout: .seconds(30))
+        let (session, _) = try await Self.open(process, settleTimeout: Starved.never)
         let consumer = Consumer(session.turn(BrainRequest(task: "x")))
         #expect(await brainEventually { process.isHoldingTurnStart })
         let started = ContinuousClock.now
@@ -841,7 +841,7 @@ import Testing
         let next = await brainCollect(try #require(second))
         #expect(next.error == nil)
         #expect(next.events == Self.escapeEvents)
-        #expect(ContinuousClock.now - started < .seconds(5))
+        #expect(ContinuousClock.now - started < Starved.hang)
         #expect(process.turnMethods == ["turn/start", "turn/interrupt", "turn/start"])
         #expect(await session.interruptsSent == 1)
         #expect(await brainEventually { await !session.isTurnRunning })
@@ -855,7 +855,7 @@ import Testing
             CodexWire.turn(Self.escapeLines, turn: "turn-2"),
         ])
         // A grace far longer than the test: the re-plan must start on the completion, not when the grace runs out.
-        let (session, _) = try await Self.open(process, settleTimeout: .seconds(30))
+        let (session, _) = try await Self.open(process, settleTimeout: Starved.never)
         #expect(await brainCollect(session.turn(BrainRequest(task: "x"))).events == Self.calculatorEvents)
         #expect(await session.isTurnRunning)
         let second = session.turn(BrainRequest(task: "x", replanReason: "r"))
@@ -865,7 +865,7 @@ import Testing
         let completed = ContinuousClock.now
         process.emit([CodexWire.completed()])
         #expect(await brainCollect(second).events == Self.escapeEvents)
-        #expect(ContinuousClock.now - completed < .seconds(5))
+        #expect(ContinuousClock.now - completed < Starved.hang)
         #expect(process.turnMethods == ["turn/start", "turn/start"])
         #expect(await session.interruptsSent == 0)
         await session.close()
@@ -1149,17 +1149,17 @@ import Testing
     /// A server that dies before answering fails what waits on it at once, with why, rather than at its deadline.
     @Test func aServerThatDiesDuringTheHandshakeFailsTheOpenAtOnce() async throws {
         let runner = CodexServerRunner(CodexServerProcess(stderr: "Error: Not logged in", dying: "initialize"))
-        let brain = Self.brain(runner, server: CodexAppServer(executable: Self.codex, runner: runner, handshakeTimeout: .seconds(20)))
+        let brain = Self.brain(runner, server: CodexAppServer(executable: Self.codex, runner: runner, handshakeTimeout: Starved.never))
         let started = ContinuousClock.now
         let session = await brain.open()
-        #expect(ContinuousClock.now - started < .seconds(5))
+        #expect(ContinuousClock.now - started < Starved.hang)
         #expect(session is FailedBrainSession)
         #expect(await brainCollect(session.turn(BrainRequest(task: "x"))).error as? SuperdiveError == .harnessSignedOut("Codex"))
     }
 
     @Test func aServerThatDiesBeforeAnsweringTurnStartFailsTheSessionAtOnce() async throws {
         let process = CodexServerProcess(turns: [Self.firstStepOnly], stderr: "Error: Not logged in", holdingTurnStart: 1)
-        let (session, _) = try await Self.open(process, timeout: .seconds(20))
+        let (session, _) = try await Self.open(process, timeout: Starved.never)
         let first = session.turn(BrainRequest(task: "x"))
         #expect(await brainEventually { process.isHoldingTurnStart })
         process.endStdout()
@@ -1167,7 +1167,7 @@ import Testing
         let started = ContinuousClock.now
         let next = await brainCollect(session.turn(BrainRequest(task: "y")))
         #expect(next.error as? SuperdiveError == .harnessSignedOut("Codex"))
-        #expect(ContinuousClock.now - started < .seconds(5))
+        #expect(ContinuousClock.now - started < Starved.hang)
     }
 
     /// A server that stops reading its stdin (or answering) is let go once a request passes its deadline; the next
@@ -1291,7 +1291,7 @@ import Testing
 
     /// `brainCollect`, or nil when the stream doesn't end within `limit` (its reader is then cancelled).
     static func collect(_ stream: AsyncThrowingStream<PlanEvent, any Error>,
-                        within limit: Duration = .seconds(5)) async -> (events: [PlanEvent], error: (any Error)?)? {
+                        within limit: Duration = Starved.patience) async -> (events: [PlanEvent], error: (any Error)?)? {
         await withTaskGroup(of: Optional<(events: [PlanEvent], error: (any Error)?)>.self) { group in
             group.addTask { await brainCollect(stream) }
             group.addTask {
@@ -1334,7 +1334,7 @@ import Testing
             Self.calculatorLines.map { CodexWire.delta($0 + "\n") }, // no turn/completed yet
             CodexWire.turn(Self.escapeLines, turn: "turn-2"),
         ])
-        let (session, _) = try await Self.open(process, settleTimeout: .seconds(30))
+        let (session, _) = try await Self.open(process, settleTimeout: Starved.never)
         #expect(await brainCollect(session.turn(BrainRequest(task: "x"))).events == Self.calculatorEvents)
         let second = Consumer(session.turn(BrainRequest(task: "x", replanReason: "second")))
         #expect(await brainEventually { await session.isWaitingForCompletion })
@@ -1504,13 +1504,13 @@ import Testing
     /// A request that can't be written (stdin closed under it) fails at once with why, not at its deadline.
     @Test func aRequestThatCantBeWrittenFailsAtOnce() async throws {
         let process = CodexServerProcess()
-        let (session, _) = try await Self.open(process, timeout: .seconds(20))
+        let (session, _) = try await Self.open(process, timeout: Starved.never)
         process.closeStdin()
         process.writeStderr("Error: Not logged in\n")
         let started = ContinuousClock.now
         let (_, error) = await brainCollect(session.turn(BrainRequest(task: "x")))
         #expect(error as? SuperdiveError == .harnessSignedOut("Codex"))
-        #expect(ContinuousClock.now - started < .seconds(5))
+        #expect(ContinuousClock.now - started < Starved.hang)
     }
 
     /// Only stderr written since the server last answered explains its end: a 401 it recovered from long ago doesn't
@@ -1728,10 +1728,10 @@ import Testing
 
     @Test func prewarmDiscardsExpiredSpareAndCancelsDelayedRefill() async throws {
         let process = CodexServerProcess()
-        let brain = Self.spareBrain(CodexServerRunner(process), spareLifetime: .milliseconds(80), refillDelay: .seconds(30))
+        let brain = Self.spareBrain(CodexServerRunner(process), spareLifetime: Starved.lag, refillDelay: Starved.never)
         await brain.prewarm()
         #expect(process.params("thread/start").count == 1)
-        try await Task.sleep(for: .milliseconds(120))
+        try await Task.sleep(for: Starved.lag + .milliseconds(40))
         // Prewarm validates and discards the expired spare, then refills immediately.
         await brain.prewarm()
         #expect(process.params("thread/start").count == 2)

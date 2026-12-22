@@ -61,13 +61,8 @@ import SuperdiveCore
         }
     }
 
-    private func waitUntil(within timeout: Duration = .seconds(2), _ check: @Sendable () async -> Bool) async -> Bool {
-        let deadline = ContinuousClock.now + timeout
-        while ContinuousClock.now < deadline {
-            if await check() { return true }
-            try? await Task.sleep(for: .milliseconds(10))
-        }
-        return await check()
+    private func waitUntil(within timeout: Duration = Starved.patience, _ check: @Sendable () async -> Bool) async -> Bool {
+        await Starved.eventually(within: timeout, check)
     }
 
     @Test func gateClosedCommitsPendingTranscriptWhenTurnProbabilityStaysBelowThreshold() async throws {

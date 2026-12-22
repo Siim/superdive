@@ -260,8 +260,8 @@ public final class WindowEyes: CapturingEyes, Sendable {
     }
 
     /// Captures back to back until the window has been quiet for `SettleConfig.quietDuration` after `after` (at least
-    /// one capture newer than `after`), or `timeout` passes. Never throws for a timeout, nor when a capture fails (the
-    /// next look reports that); only for cancellation.
+    /// one capture newer than `after`, and one newer than the last change), or `timeout` passes. Never throws for a timeout,
+    /// nor when a capture fails (the next look reports that); only for cancellation.
     public func settle(after: ContinuousClock.Instant, timeout: Duration) async throws {
         guard isRunning else { return }
         state.withLock { state in
@@ -286,16 +286,16 @@ public final class WindowEyes: CapturingEyes, Sendable {
             try Task.checkCancellation()
             let now = ContinuousClock.now
             guard now < deadline else { return }
-            let (running, evaluation, newest) = state.withLock { state -> (Bool, SettleEvaluation, ContinuousClock.Instant?) in
-                guard state.running else { return (false, .settled, nil) }
-                let newest = state.lastCapturedAt
-                if let newest, newest > after {
-                    return (true, state.settle.evaluateAndRecord(after: after, deadline: deadline, now: now), newest)
-                }
-                return (true, state.settle.evaluate(after: after, deadline: deadline, now: now), newest)
+            let (isOver, newest) = state.withLock { state -> (Bool, ContinuousClock.Instant?) in
+                guard state.running else { return (true, nil) }
+                guard let newest = state.lastCapturedAt, newest > after else { return (false, state.lastCapturedAt) }
+                // The newest capture is the one that shows the last change. A stream says when something changes, but here
+                // nobody has looked since: on a busy Mac one capture can take longer than the quiet time, and a window still
+                // moving would count as quiet.
+                if let changed = state.settle.lastChangeAt, changed >= newest { return (false, newest) }
+                return (state.settle.evaluateAndRecord(after: after, deadline: deadline, now: now) == .settled, newest)
             }
-            guard running else { return }
-            if evaluation == .settled, let newest, newest > after { return }
+            if isOver { return }
             if let newest {
                 let next = newest + shotSpacing
                 if next > now {

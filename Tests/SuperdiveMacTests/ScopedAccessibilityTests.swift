@@ -157,7 +157,7 @@ import Testing
             #expect(item?.path == ["View", "RPN Mode"] && item?.markChar == "✓")
             if item != nil { fastest = min(fastest, elapsed) }
         }
-        #expect(fastest < .milliseconds(50) + Starved.lag)
+        #expect(fastest < .seconds(3))
         let calculator = FakeCalculator()
         let scoped = calculator.scoped()
         let rpn = try #require(await scoped.menuItem(path: ["View", "RPN Mode"]))

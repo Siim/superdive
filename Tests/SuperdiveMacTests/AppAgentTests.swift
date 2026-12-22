@@ -24,9 +24,7 @@ private final class NoSecrets: SecretStore {
 /// Whether `condition` holds in the end. For what should happen, never to decide that something didn't.
 @MainActor
 private func eventually(_ condition: () -> Bool) async -> Bool {
-    let deadline = ContinuousClock.now + .seconds(10)
-    while !condition(), ContinuousClock.now < deadline { try? await Task.sleep(for: .milliseconds(3)) }
-    return condition()
+    await Starved.eventually(condition)
 }
 
 /// A coding agent's tasks in the app's own session. Without a key no task gets as far as the screen, on any Mac.
@@ -35,12 +33,12 @@ private func eventually(_ condition: () -> Bool) async -> Bool {
     private func session(_ defaults: UserDefaults, settings: SettingsStore? = nil) -> LiveSessionController {
         LiveSessionController(settings: settings ?? SettingsStore(defaults: defaults), keys: KeyStore(secrets: NoSecrets(), environment: [:], devFiles: []),
                               mlxManager: MLXModelManager(modelsRootURL: FileManager.default.temporaryDirectory.appending(path: "none-\(UUID())")),
-                              warmUpServices: { _ in }, diagnostics: nil, hiddenApps: HiddenApps(), forgetSavedSteps: { _ in })
+                              warmUpServices: { _ in }, diagnostics: nil, hiddenApps: HiddenApps(), forgetSavedSteps: { _ in }, signals: .quiet)
     }
 
     private func withDefaults(_ body: @MainActor (UserDefaults) async throws -> Void) async throws {
         let name = "superdive.tests.agents.\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: name))
+        let defaults = try #require(MemoryDefaults(suiteName: name))
         defer { defaults.removePersistentDomain(forName: name) }
         try await body(defaults)
     }
@@ -218,7 +216,7 @@ private func eventually(_ condition: () -> Bool) async -> Bool {
     // MARK: What the user is typing
 
     private func hud(_ session: any SessionController, keep: Bool = true) -> HUDModel {
-        let settings = SettingsStore(defaults: UserDefaults(suiteName: "superdive.tests.hud.\(UUID())") ?? .standard)
+        let settings = SettingsStore(defaults: MemoryDefaults(suiteName: "superdive.tests.hud.\(UUID())") ?? .standard)
         settings.pilot.keepFocus = keep ? .automatic : .off
         return HUDModel(session: session, settings: settings)
     }
@@ -377,7 +375,7 @@ private func eventually(_ condition: () -> Bool) async -> Bool {
 
     @Test func theHUDSaysWhoAsks() {
         let session = HUDTestSession()
-        let hud = HUDModel(session: session, settings: SettingsStore(defaults: UserDefaults(suiteName: "superdive.tests.hud.\(UUID())") ?? .standard))
+        let hud = HUDModel(session: session, settings: SettingsStore(defaults: MemoryDefaults(suiteName: "superdive.tests.hud.\(UUID())") ?? .standard))
         session.request = "click Save"
         #expect(hud.request == "click Save")
         session.asker = "Claude Code"

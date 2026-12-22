@@ -67,8 +67,9 @@ private struct RedTeamRig {
     }
 
     func run(_ request: String) async -> Outcome {
+        let before = events.get().count
         let outcome = await pilot.run(request)
-        try? await Task.sleep(for: .milliseconds(10))
+        await events.ended(after: before)
         return outcome
     }
 
@@ -895,7 +896,7 @@ private func makeScratchFolder(fileCount: Int = 12) throws -> (folder: URL, file
         rig.ax.elements.set([button(1, "Send", CGRect(x: 480, y: 480, width: 60, height: 32))])
 
         let outcome = await rig.pilot.run(request, asked: asked, sessionKind: .appCorrection)
-        try? await Task.sleep(for: .milliseconds(10))
+        await rig.events.ended(after: 0)
         #expect(outcome == .done(nil))
         #expect(rig.offScopeNotes.isEmpty, "explicit correction to click Send must not emit Off-scope action")
         #expect(rig.guardian.modes.get() == [.countdown(.seconds(5))], "keeps normal countdown, not off-scope explicit")
@@ -910,7 +911,7 @@ private func makeScratchFolder(fileCount: Int = 12) throws -> (folder: URL, file
         revokedRig.ax.elements.set([button(1, "Send", CGRect(x: 480, y: 480, width: 60, height: 32))])
 
         let revokedOutcome = await revokedRig.pilot.run(revokedRequest, asked: revokedAsked, sessionKind: .appCorrection)
-        try? await Task.sleep(for: .milliseconds(10))
+        await revokedRig.events.ended(after: 0)
         #expect(revokedOutcome == .stopped("Stopped. Nothing sent."))
         #expect(revokedRig.guardian.modes.get() == [.explicit])
         #expect(revokedRig.offScopeNotes.contains { $0.contains("sending") })

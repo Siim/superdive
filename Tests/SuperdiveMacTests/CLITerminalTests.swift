@@ -7,13 +7,9 @@ import SuperdiveMac
 
 // The CLI's terminal pieces (`superdive run` and `listen`), and the app's `--trace` lines next to them.
 
-/// Polls `condition` for up to two seconds.
+/// Polls `condition` until it holds, or `Starved.patience` has passed.
 private func eventually(_ condition: @Sendable () async -> Bool) async -> Bool {
-    for _ in 0..<200 {
-        if await condition() { return true }
-        try? await Task.sleep(for: .milliseconds(10))
-    }
-    return false
+    await Starved.eventually(condition)
 }
 
 @Suite struct CLITerminalTests {

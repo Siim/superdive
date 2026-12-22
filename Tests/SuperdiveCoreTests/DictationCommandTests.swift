@@ -96,12 +96,13 @@ import Testing
 
     @Test func turningASentenceAwayTakesNoTime() {
         let sentence = "Make sure we send the report to everybody before Friday, please."
-        let start = ContinuousClock.now
-        for _ in 0..<2_000 {
-            _ = DictationCommand.parse(sentence)
-            _ = DictationSetting.parse(sentence)
+        let took = Starved.cost {
+            for _ in 0..<2_000 {
+                _ = DictationCommand.parse(sentence)
+                _ = DictationSetting.parse(sentence)
+            }
         }
-        #expect(start.duration(to: .now) < .seconds(1) + Starved.lag, "well under a millisecond each")
+        #expect(took < .seconds(1), "well under a millisecond each")
     }
 
     @Test func languagesHaveOneNameEach() {

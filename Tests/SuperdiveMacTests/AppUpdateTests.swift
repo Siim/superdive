@@ -155,7 +155,7 @@ import Testing
 
     // MARK: The way back
 
-    private func defaults() -> UserDefaults { UserDefaults(suiteName: "superdive.tests.update.\(UUID().uuidString)")! }
+    private func defaults() -> UserDefaults { MemoryDefaults(suiteName: "superdive.tests.update.\(UUID().uuidString)")! }
 
     private func note(_ version: String = "0.3.0") -> UpdateHandoff {
         UpdateHandoff(version: version, sessionOpen: true, minimized: true, micOpen: true, savedAt: start)

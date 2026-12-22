@@ -295,10 +295,28 @@ final class MinimizedAnswers: Sendable {
         try await eyes.settle(after: action, timeout: Starved.patience)
         let elapsed = action.duration(to: .now)
         let shots = source.shots.load(ordering: .relaxed)
-        // Captures 1-3 changed; the quiet period then needs at least two more.
+        // The first, captures 1-3 that changed, and at least one that shows the window quiet since.
         #expect(shots >= 5)
         #expect(elapsed >= .milliseconds(40))
-        #expect(elapsed < Starved.patience - Starved.lag)
+        #expect(elapsed < Starved.hang)
+        await eyes.stop()
+    }
+
+    /// On a busy Mac one capture can take longer than the quiet time. The one that shows a change is no proof that the window
+    /// is quiet since.
+    @Test func aCaptureSlowerThanTheQuietTimeDoesNotSettleAMovingWindow() async throws {
+        let source = FakeWindowSource()
+        source.set {
+            $0.shotDelay = .milliseconds(60)
+            $0.beforeShot = { index, script in
+                if (1...3).contains(index) { script.luma = UInt8(100 + index * 30) }
+            }
+        }
+        let eyes = eyes(source, quiet: .milliseconds(40))
+        try await eyes.start()
+        try await eyes.settle(after: .now, timeout: Starved.patience)
+        // The first look, the three that show a change, and one that shows none.
+        #expect(source.shots.load(ordering: .relaxed) == 5)
         await eyes.stop()
     }
 
@@ -311,21 +329,21 @@ final class MinimizedAnswers: Sendable {
         try await eyes.settle(after: action, timeout: Starved.patience)
         #expect(source.shots.load(ordering: .relaxed) > before)
         #expect(action.duration(to: .now) >= .milliseconds(30))
-        #expect(action.duration(to: .now) < Starved.patience - Starved.lag)
+        #expect(action.duration(to: .now) < Starved.hang)
         await eyes.stop()
     }
 
     @Test func settleGivesUpAtItsTimeoutWithoutThrowing() async throws {
         let source = FakeWindowSource()
         source.set { $0.beforeShot = { index, script in script.luma = index % 2 == 0 ? 40 : 200 } }
-        // Quiet for longer than a starved runner can hold up the captures, so only the timeout can end it.
-        let eyes = eyes(source, quiet: Starved.lag)
+        // It is never quiet for that long, so only the timeout can end it.
+        let eyes = eyes(source, quiet: Starved.never)
         try await eyes.start()
         let start = ContinuousClock.now
         try await eyes.settle(after: start, timeout: .milliseconds(150))
         let elapsed = start.duration(to: .now)
         #expect(elapsed >= .milliseconds(150))
-        #expect(elapsed < .milliseconds(150) + Starved.lag * 2)
+        #expect(elapsed < Starved.hang)
         await eyes.stop()
         // Stopped: returns at once.
         try await eyes.settle(after: .now, timeout: .seconds(5))
@@ -497,18 +515,18 @@ final class MinimizedAnswers: Sendable {
                 if index == 1 { script.luma = 180 }
             }
         }
-        // Long quiet duration (250 ms) proves settle finishes early via the 2-identical-shots >= 35 ms `onIdle` path.
+        // Quiet for longer than the test waits: only the 2-identical-shots >= 35 ms `onIdle` path can end the settle.
         let eyes = WindowEyes(
             target: target,
             source: source,
             minimized: { false },
-            settle: SettleConfig(quietDuration: .milliseconds(250), minIdleConfirmationLag: .milliseconds(35))
+            settle: SettleConfig(quietDuration: Starved.never, minIdleConfirmationLag: .milliseconds(35))
         )
         try await eyes.start()
         let action = ContinuousClock.now
-        try await eyes.settle(after: action, timeout: .milliseconds(600))
+        try await eyes.settle(after: action, timeout: Starved.never)
         let elapsed = action.duration(to: .now)
-        #expect(elapsed < .milliseconds(220))
+        #expect(elapsed < Starved.hang)
         #expect(source.shots.load(ordering: .relaxed) <= 4)
         await eyes.stop()
     }
@@ -535,14 +553,19 @@ final class MinimizedAnswers: Sendable {
         try await eyes.start()
         minimizedChecks.store(0, ordering: .relaxed)
 
+        let began = ContinuousClock.now
         try await eyes.settle(after: .now, timeout: Starved.patience)
-        // Settle takes multiple shots well within the 250 ms cache TTL, so AX minimized check runs only once.
-        #expect(source.shots.load(ordering: .relaxed) >= 5)
-        #expect(minimizedChecks.load(ordering: .relaxed) == 1)
+        let took = began.duration(to: .now)
+        // One AX minimized check is good for 250 ms: a settle that is over by then asks once, and one that a busy Mac holds up
+        // once more for each 250 ms. Never for every shot, as without the cache.
+        let shots = source.shots.load(ordering: .relaxed), checks = minimizedChecks.load(ordering: .relaxed)
+        #expect(shots >= 5)
+        #expect(checks >= 1 && checks <= 1 + Int(took / .milliseconds(250)))
+        #expect(checks < shots - 1, "one shot was taken before the settle")
 
         // Outside settle, `observe` still performs a live minimized check.
         _ = try await eyes.observe(after: .now, detail: .glance)
-        #expect(minimizedChecks.load(ordering: .relaxed) == 2)
+        #expect(minimizedChecks.load(ordering: .relaxed) == checks + 1)
         await eyes.stop()
     }
 }

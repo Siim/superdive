@@ -416,7 +416,9 @@ import Testing
         await singleBrain.sessions.get().last?.turnFinished.wait()
         #expect(await run(singleRig, "bring my web browser up front") == .done(nil))
         #expect(singleRig.hands.actions.get() == [.openApp("Safari")])
-        #expect(singleBrain.opened == 1 && singleBrain.closed == 1)
+        // Its session is closed on the side, so that the user never waits for it.
+        #expect(await Starved.eventually { singleBrain.closed == 1 })
+        #expect(singleBrain.opened == 1)
 
         // Case 2: Complex Router upgrades buffered speech speculation to high effort + routeContext.
         let complexReflexes = ScriptedReflexes()

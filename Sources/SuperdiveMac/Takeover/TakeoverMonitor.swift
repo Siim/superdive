@@ -80,17 +80,22 @@ public final class TakeoverMonitor: Sendable {
         var tap: CFMachPort?
         var runLoop: CFRunLoop?
         var activationObserver: (any NSObjectProtocol)?
+        /// Started with signals that hear no input: there is no tap.
+        var isDeaf = false
     }
 
     private let windowServer: any WindowServerReads
     private let ownPID: Int32
+    private let signals: MacSignals
     private let state = Mutex(State())
     private let running = Mutex<Running?>(nil)
 
+    /// `signals`: with ones that hear no input, `start` makes no tap, and only what `handle` is given counts.
     public init(windowServer: any WindowServerReads = LiveWindowServer(),
-                ownPID: Int32 = ProcessInfo.processInfo.processIdentifier) {
+                ownPID: Int32 = ProcessInfo.processInfo.processIdentifier, signals: MacSignals = .real) {
         self.windowServer = windowServer
         self.ownPID = ownPID
+        self.signals = signals
     }
 
     /// Foreground (default) or scoped to one background target app (BG8).
@@ -317,7 +322,7 @@ public final class TakeoverMonitor: Sendable {
     /// True while the tap exists and is enabled.
     public var isArmed: Bool {
         running.withLock { running in
-            guard let tap = running?.tap else { return false }
+            guard let tap = running?.tap else { return running?.isDeaf == true }
             return CGEvent.tapIsEnabled(tap: tap)
         }
     }
@@ -331,8 +336,8 @@ public final class TakeoverMonitor: Sendable {
     /// starts over from where the pointer is now, as a new tap would; an Escape already pressed still counts.
     /// Throws `SuperdiveError.permission(Permission.inputMonitoring.title)` when macOS refuses the tap.
     public func start() throws {
-        let pointer = CGEvent(source: nil)?.location
-        let modifiers = CGEventSource.flagsState(.hidSystemState)
+        let pointer = signals.hearsInput ? CGEvent(source: nil)?.location : nil
+        let modifiers = signals.hearsInput ? CGEventSource.flagsState(.hidSystemState) : []
         state.withLock { state in
             state.filter.reset(anchor: pointer, modifiers: modifiers)
             state.windowCache = WindowListCache()
@@ -345,6 +350,18 @@ public final class TakeoverMonitor: Sendable {
         if running.withLock({ $0 != nil }) { return }
 
         let box = Running()
+        if signals.hearsInput { try listen(box) } else { box.isDeaf = true }
+        box.activationObserver = signals.workspace.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: nil
+        ) { [weak self] note in
+            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+            self?.handleActivation(pid: app.processIdentifier)
+        }
+        running.withLock { $0 = box }
+    }
+
+    /// Puts the tap in `box`, on a thread of its own.
+    private func listen(_ box: Running) throws {
         let ready = DispatchSemaphore(value: 0)
         let thread = Thread { [self] in
             // The tap thread owns a reference to the monitor until its run loop ends.
@@ -375,13 +392,6 @@ public final class TakeoverMonitor: Sendable {
         guard box.tap != nil else {
             throw SuperdiveError.permission(Permission.inputMonitoring.title)
         }
-        box.activationObserver = NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: nil
-        ) { [weak self] note in
-            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
-            self?.handleActivation(pid: app.processIdentifier)
-        }
-        running.withLock { $0 = box }
     }
 
     public func stop() {
@@ -390,7 +400,7 @@ public final class TakeoverMonitor: Sendable {
             return running
         }) else { return }
         if let observer = box.activationObserver {
-            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+            signals.workspace.removeObserver(observer)
         }
         if let tap = box.tap { CGEvent.tapEnable(tap: tap, enable: false) }
         if let runLoop = box.runLoop { CFRunLoopStop(runLoop) }

@@ -26,7 +26,7 @@ private func settled() async {
     init() {
         // Push to talk: Talk pressed again sends (the open mic, the default, has its own test). Settings are only read
         // here, never written.
-        let settings = SettingsStore(defaults: UserDefaults(suiteName: "superdive.tests.panel.pushToTalk")!)
+        let settings = SettingsStore(defaults: MemoryDefaults(suiteName: "superdive.tests.panel.pushToTalk")!)
         settings.app.voiceMode = .pushToTalk
         hud = HUDModel(session: session, settings: settings)
         hud.endTyping = { [session] restore in session.calls.append("endTyping \(restore)") }
@@ -65,7 +65,7 @@ private func settled() async {
     /// back to the idle bar. Talk never minimizes or brings the panel back, and never stops or pauses a task.
     @Test func theOpenMicsTalkOpensThePanelAndMutesWithoutMinimizing() throws {
         let suite = "superdive.tests.panel.openmic.\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suite))
+        let defaults = try #require(MemoryDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         let settings = SettingsStore(defaults: defaults)
         #expect(settings.app.voiceMode == .openMic, "the default")
@@ -598,10 +598,7 @@ private func settled() async {
         hud.minimize()
         #expect(!hud.isComposing)
         #expect(hud.showsOrb)
-        for _ in 0..<200 where !session.calls.contains("endTyping true") {
-            try? await Task.sleep(for: .milliseconds(5))
-        }
-        #expect(session.calls.contains("endTyping true"), "the keyboard goes back to the user's app")
+        #expect(await Starved.eventually { session.calls.contains("endTyping true") }, "the keyboard goes back to the user's app")
     }
 
     @Test func closingTheOrbEndsTheSessionOnlyWithNothingGoingOn() {
@@ -629,7 +626,7 @@ private func settled() async {
 
     @Test func theDockIconStartsListeningOrBringsThePanelBack() throws {
         let suite = "superdive.tests.dock.\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suite))
+        let defaults = try #require(MemoryDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         let settings = SettingsStore(defaults: defaults)
         settings.app.voiceMode = .pushToTalk
@@ -655,7 +652,7 @@ private func settled() async {
 
     @Test func openedAgainByAnythingButTheDockOnlyBringsThePanelBack() throws {
         let suite = "superdive.tests.reopen.\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suite))
+        let defaults = try #require(MemoryDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         let settings = SettingsStore(defaults: defaults)
         settings.app.showInDock = true
@@ -837,7 +834,7 @@ private func settled() async {
 
     @Test func theCornerItSnapsToIsWhereItOpensAfterARelaunch() throws {
         let suite = "superdive.tests.panel.\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suite))
+        let defaults = try #require(MemoryDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         let first = HUDModel(session: HUDTestSession(), settings: SettingsStore(defaults: defaults))
         #expect(first.panelFrame(size: strip, visible: visible, edge: .top).midX == visible.midX)
@@ -858,7 +855,7 @@ private func settled() async {
 
     @Test func freeDraggedPositionPersistsAcrossRelaunchInUpperAndLowerHalves() throws {
         let suite = "superdive.tests.panel.pin.\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suite))
+        let defaults = try #require(MemoryDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
 
         let first = HUDModel(session: HUDTestSession(), settings: SettingsStore(defaults: defaults))
@@ -892,7 +889,7 @@ private func settled() async {
 
     @Test func movedAsideReturnsToExactPinnedPositionNotTopCenter() throws {
         let suite = "superdive.tests.panel.aside.\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suite))
+        let defaults = try #require(MemoryDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
 
         let hud = HUDModel(session: HUDTestSession(), settings: SettingsStore(defaults: defaults))
@@ -944,7 +941,7 @@ private func settled() async {
 
     @Test func settingsHandThePilotItsSettingsAndTheCustomInstructions() async throws {
         let suite = "superdive.tests.pilot.\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suite))
+        let defaults = try #require(MemoryDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         let store = SettingsStore(defaults: defaults)
         store.pilot.maxSteps = 7
@@ -963,7 +960,7 @@ private func settled() async {
 
     @Test func settingsStorePersistsMaxTurnsAndDecodesOlderPayloads() throws {
         let suite = "superdive.tests.caps.\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suite))
+        let defaults = try #require(MemoryDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
 
         let store = SettingsStore(defaults: defaults)

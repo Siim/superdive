@@ -45,10 +45,7 @@ private final class Endpoint: KeyTestTransport {
 
     /// Waits for the key test Setup starts after a save.
     func tested(_ keys: KeyCenter, _ kind: KeyKind) async -> KeyCenter.Entry {
-        for _ in 0..<400 {
-            guard keys.entry(kind).isTesting else { break }
-            try? await Task.sleep(for: .milliseconds(5))
-        }
+        _ = await Starved.eventually { !keys.entry(kind).isTesting }
         return keys.entry(kind)
     }
 

@@ -135,8 +135,7 @@ import Testing
     /// Asked on every partial: no more than a few looks at the words.
     @Test func costsNextToNothing() {
         let texts = Self.later.map { "click \($0)" } + ["click the Friday tab", "click Save", "press next week"]
-        let clock = ContinuousClock()
-        let best = (0..<20).map { _ in clock.measure { for text in texts { _ = Grammar.parse(text, apps: Self.apps) } } }.min() ?? .zero
+        let best = Starved.cost(rounds: 20) { for text in texts { _ = Grammar.parse(text, apps: Self.apps) } }
         #expect(best / texts.count < .milliseconds(2), "\(best / texts.count) each, in a debug build")
     }
 }

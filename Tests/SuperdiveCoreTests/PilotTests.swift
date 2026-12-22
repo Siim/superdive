@@ -170,6 +170,8 @@ import Testing
     @Test func endlessLoadingReplansWithAReason() async {
         let rig = PilotRig(reflexes: ScriptedReflexes { _, obs, _ in .screen(obs, .loading) },
                            plans: [Plan(steps: [Step(kind: .click, target: "the Pay button")]), Plan(reply: "Gave up", steps: [])])
+        // Something moves all the while: a still screen isn't loading, whatever Jev calls it.
+        rig.eyes.changedAnswers.set(Array(repeating: true, count: 200))
         let outcome = await rig.run("pay my invoice now please and thanks")
         #expect(outcome == .done("Gave up"))
         #expect(rig.hands.actions.get().isEmpty)
@@ -422,9 +424,7 @@ import Testing
                 }
             }
             let opening = Task { await notes.run("open Notes and then start a new note") }
-            for _ in 0..<400 where !notes.events.get().contains(.stepFinished(index: 0)) {
-                try? await Task.sleep(for: .milliseconds(5))
-            }
+            await notes.finished(step: 0)
             notes.ax.focused.set(UIElement(id: 2, role: "AXTextArea", label: "Note body",
                                            frame: CGRect(x: 300, y: 100, width: 600, height: 700)))
             opened.open()

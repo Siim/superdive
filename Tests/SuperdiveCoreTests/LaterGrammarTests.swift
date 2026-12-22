@@ -288,8 +288,7 @@ enum LaterFixture {
     @Test func ordinaryRequestsAreReadInNoTime() {
         let texts = ["open Mail", "reply to Anna that I'm running late", "click Save", "open Calculator and compute 12 times 7", "scroll down",
                      "find the invoice from the hotel in Tallinn and forward it to the accountant", "ava Mail ja vasta Annale et ma jään hiljaks"]
-        let clock = ContinuousClock()
-        let best = (0..<20).map { _ in clock.measure { for text in texts { _ = LaterFixture.parse(text); _ = LaterGrammar.mayBecome(text) } } }.min() ?? .zero
+        let best = Starved.cost(rounds: 20) { for text in texts { _ = LaterFixture.parse(text); _ = LaterGrammar.mayBecome(text) } }
         #expect(best / texts.count < .milliseconds(1))
     }
 

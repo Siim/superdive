@@ -7,7 +7,7 @@ import struct SuperdiveCore.OwnSite
 @Suite struct WebSitesSettingsTests {
     @Test func theUsersSitesAreKeptAndHandedToTheCommands() throws {
         let suite = "superdive.tests.sites.\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suite))
+        let defaults = try #require(MemoryDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         let used = Mutex<[[OwnSite]]>([])
         let wiki = OwnSite(name: "wiki", address: "https://wiki.example.com/search?q={}")

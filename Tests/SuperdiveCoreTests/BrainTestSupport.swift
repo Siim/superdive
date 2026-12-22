@@ -100,13 +100,9 @@ func brainTempDirectory() -> URL {
 /// Lines of a multi-line fixture.
 func brainFixtureLines(_ text: String) -> [String] { text.split(separator: "\n").map(String.init) }
 
-/// Waits until `condition` holds, up to a second.
+/// Waits until `condition` holds, or `Starved.patience` has passed.
 func brainEventually(_ condition: @Sendable () async -> Bool) async -> Bool {
-    for _ in 0..<100 {
-        if await condition() { return true }
-        try? await Task.sleep(for: .milliseconds(10))
-    }
-    return false
+    await Starved.eventually(condition)
 }
 
 /// A started process for multi-turn sessions: the n-th user message releases `turns[n]` as stdout lines and the n-th

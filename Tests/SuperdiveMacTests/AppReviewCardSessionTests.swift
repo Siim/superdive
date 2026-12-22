@@ -182,7 +182,7 @@ private final class CardRig {
     private var reading: Task<Void, Never>?
 
     init(hiding apps: [HiddenApp] = [finder], keys: [String: String] = [:]) throws {
-        let defaults = try #require(UserDefaults(suiteName: suite))
+        let defaults = try #require(MemoryDefaults(suiteName: suite))
         settings = SettingsStore(defaults: defaults, memoryStore: MemoryStore(
             fileURL: FileManager.default.temporaryDirectory.appending(path: "\(suite).json")))
         settings.app.hiddenApps = apps
@@ -200,7 +200,7 @@ private final class CardRig {
                 scribes.mutate { $0.append(scribe) }
                 return scribe
             },
-            dictationField: field)
+            dictationField: field, signals: .quiet)
         hud = HUDModel(session: session, settings: settings)
         hud.autoHides = false
         hud.endTyping = { [forward] _ in forward.typingEnded += 1 }
@@ -213,7 +213,6 @@ private final class CardRig {
         session.stop()
         session.monitor.stop()
         reading?.cancel()
-        UserDefaults().removePersistentDomain(forName: suite)
     }
 
     func shows(_ phase: HUDPhase) async -> Bool { await Starved.eventually { hud.phase == phase } }
@@ -479,8 +478,7 @@ private struct Unlocked: SuiteTrait, TestTrait, TestScoping {
         let rig = try await pausedToTalk()
         defer { rig.end() }
         rig.hud.beginComposing()
-        try await Task.sleep(for: .milliseconds(40))
-        #expect(rig.session.monitor.hudFocused)
+        #expect(await Starved.eventually { rig.session.monitor.hudFocused })
         rig.hud.cancelComposing()
         // The session has let go of the field.
         #expect(await Starved.eventually { !rig.session.monitor.hudFocused })

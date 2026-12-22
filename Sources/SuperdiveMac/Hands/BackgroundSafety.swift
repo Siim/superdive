@@ -362,14 +362,15 @@ public final class FocusSentinel: Sendable {
         return theft
     }
 
-    /// Polls `checkOnce()` immediately and every `pollInterval` for up to `duration` (or until `stopWhen` returns true).
+    /// Polls `checkOnce()` immediately and every `pollInterval` for up to `duration` (or until `stopWhen` returns true). The
+    /// last look is at the end of that time or after it, never before, however late this runs on a busy Mac.
     @discardableResult
     public func watch(for duration: Duration, stopWhen: (@Sendable () async -> Bool)? = nil) async -> FocusTheft? {
         let deadline = ContinuousClock.now + max(duration, .zero)
         while true {
+            let now = ContinuousClock.now
             if let theft = await checkOnce() { return theft }
             if let stopWhen, await stopWhen() { return await checkOnce() }
-            let now = ContinuousClock.now
             guard now < deadline, !Task.isCancelled else { return nil }
             let next = min(deadline, now + pollInterval)
             do {

@@ -465,7 +465,7 @@ import Testing
 @MainActor
 @Suite struct DocsShortcutTests {
     let session = HUDTestSession()
-    let settings = SettingsStore(defaults: UserDefaults(suiteName: "superdive.tests.docs.\(UUID().uuidString)")!)
+    let settings = SettingsStore(defaults: MemoryDefaults(suiteName: "superdive.tests.docs.\(UUID().uuidString)")!)
     let hud: HUDModel
 
     init() {

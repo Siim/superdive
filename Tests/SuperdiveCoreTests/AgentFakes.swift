@@ -157,10 +157,5 @@ extension MCPValue {
 }
 
 func soon(within limit: Duration = Starved.patience, _ condition: () async -> Bool) async -> Bool {
-    let deadline = ContinuousClock.now + limit
-    while ContinuousClock.now < deadline {
-        if await condition() { return true }
-        try? await Task.sleep(for: .milliseconds(3))
-    }
-    return await condition()
+    await Starved.eventually(within: limit, condition)
 }

@@ -464,6 +464,9 @@ public final class BackgroundHands: Hands, @unchecked Sendable {
             // Pressed once: NEVER press again. Poll sentinel + observable effect for up to `menuEffectTimeout` (1 s).
             let deadline = ContinuousClock.now + max(config.menuEffectTimeout, .zero)
             while true {
+                // Read before the look, so the last look is never older than the deadline: on a busy Mac one look can outlast
+                // the whole time, and what it saw says nothing of now.
+                let now = ContinuousClock.now
                 if Task.isCancelled || brake?.isEngaged == true {
                     throw ActionInterrupted(partial: true)
                 }
@@ -474,7 +477,6 @@ public final class BackgroundHands: Hands, @unchecked Sendable {
                                             baselineSequence: baselineSequence) {
                     return
                 }
-                let now = ContinuousClock.now
                 guard now < deadline else {
                     if let theft = await sentinel.checkOnce() { throw FocusStolen(theft: theft) }
                     throw OutcomeUnknown(technique: .axMenuItem)

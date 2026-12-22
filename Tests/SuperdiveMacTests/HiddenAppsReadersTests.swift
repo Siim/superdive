@@ -185,7 +185,7 @@ import Testing
     @Test func bothProgramsFollowTheUsersList() throws {
         let session = try AppSource("Sources/Superdive/Session/LiveSessionController.swift")
         // The end of `init`'s parameters: some of them have a closure of their own.
-        let start = try #require(session.body(of: "dictationField: any DictationTyping = DictatingField())"))
+        let start = try #require(session.body(of: "signals: MacSignals = .real)"))
         #expect(AppSource.calls("hiddenApps.set(settings.app.hiddenApps)", before: ["Listener(ears:"], in: start))
         let cli = try AppSource("Sources/superdive-cli/CLI.swift")
         let main = try #require(cli.body(of: "static func main() async"))

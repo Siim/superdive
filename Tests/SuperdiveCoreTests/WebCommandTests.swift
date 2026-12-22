@@ -269,7 +269,7 @@ private func spec(_ request: String, apps: [String] = mac) -> String? {
         let sentences = ["tell me what this error means", "scroll down a bit", "reply to Anna that I am running late",
                          "make the heading bold", "kas sa saad selle kirja kokku võtta", "open the second result on the page"]
         _ = spec("open youtube")
-        let took = ContinuousClock().measure {
+        let took = Starved.cost {
             for _ in 0..<500 { for sentence in sentences { _ = WebCommand.phrase(sentence, apps: mac) } }
         }
         #expect(took / 3_000 < .microseconds(100), "\(took / 3_000) a sentence")

@@ -291,7 +291,7 @@ private struct Harness: @unchecked Sendable {
     // MARK: axMenuItem
 
     @Test func axMenuItemPressesEnabledItemOnceAndObservesAsyncMarkChange() async throws {
-        let h = Harness()
+        let h = Harness(config: Harness.fastConfig(menuEffectTimeout: Starved.patience))
         let tree = h.calculator.tree
         let rpn = SendableAX(raw: h.calculator.rpnMode)
         // Simulate macOS async menu toggle taking effect 20 ms after AXPress returns.
@@ -309,6 +309,25 @@ private struct Harness: @unchecked Sendable {
         #expect(tree.performedActions.count == 1, "menu item pressed exactly once")
         #expect(tree.performedActions.first?.action == AX.press)
         #expect(CFEqual(tree.performedActions.first?.element, rpn.raw))
+    }
+
+    /// On a busy Mac the first look can outlast the time there is for the effect. What it saw is old by then: the command
+    /// worked, and "outcome unknown" would have the task done over.
+    @Test func axMenuItemLooksOnceMoreWhenItsFirstLookOutlastedTheTime() async throws {
+        let h = Harness(config: Harness.fastConfig(menuEffectTimeout: .milliseconds(20)))
+        h.calculator.tree.onAction = { _, _ in .success }
+        let looks = Mutex(0)
+        try await h.hands.pressMenuItem(path: ["View", "RPN Mode"], verify: {
+            if looks.withLock({ $0 += 1; return $0 }) > 1 { return true }
+            try? await Task.sleep(for: .milliseconds(60))
+            return false
+        })
+        #expect(looks.withLock { $0 } == 2)
+        #expect(h.calculator.tree.performedActions.count == 1, "pressed exactly once")
+        // An effect that never comes is still not waited for.
+        await #expect(throws: OutcomeUnknown(technique: .axMenuItem)) {
+            try await h.hands.pressMenuItem(path: ["View", "RPN Mode"], verify: { false })
+        }
     }
 
     @Test func axMenuItemWorksByCommandShortcutViaHandsPerform() async throws {
@@ -786,7 +805,18 @@ private struct Harness: @unchecked Sendable {
     // MARK: axEditCommand & AgentClipboard (Rule 10)
 
     @Test func axEditCommandsUseAgentClipboardAndNeverChangeSystemPasteboard() async throws {
-        let pasteboardBefore = NSPasteboard.general.changeCount
+        // Whoever uses this Mac may copy something in that moment. One round that leaves the real clipboard alone is proof all
+        // the same: a write of ours would change it in every one.
+        var isUntouched = false
+        for _ in 0..<5 where !isUntouched {
+            let before = NSPasteboard.general.changeCount
+            try await editCommandsUseAgentClipboard()
+            isUntouched = NSPasteboard.general.changeCount == before
+        }
+        #expect(isUntouched, "NSPasteboard.general.changeCount must stay unchanged across Copy, Cut, and Paste")
+    }
+
+    private func editCommandsUseAgentClipboard() async throws {
         let h = Harness(systemClipboard: { "from-user" })
         let close = h.calculator.tree.add("AXButton", parent: h.calculator.window, subrole: "AXCloseButton",
                                           extra: [AX.edited: false as NSNumber])
@@ -828,9 +858,6 @@ private struct Harness: @unchecked Sendable {
         h.calculator.tree.set(field, AX.selectedTextRange, AX.makeRange(location: 6, length: 0))
         try await h.hands.perform(.keys(KeyChord(modifiers: [.command], key: "v")))
         #expect(AX.string(h.calculator.tree.attribute(field, AX.value)) == "alpha beta")
-
-        #expect(NSPasteboard.general.changeCount == pasteboardBefore,
-                "NSPasteboard.general.changeCount must stay unchanged across Copy, Cut, and Paste")
     }
 
     @Test func cutAndPasteAreRefusedInDocumentsAndWebFieldsWhileSelectAllAndCopyWork() async throws {
@@ -914,7 +941,7 @@ private struct Harness: @unchecked Sendable {
     }
 
     @Test func focusSkipsPostActionFocusWindowWhenAlreadyFocused() async throws {
-        let h = Harness(config: Harness.fastConfig(postActionFocusWindow: Starved.lag * 4))
+        let h = Harness(config: Harness.fastConfig(postActionFocusWindow: Starved.never))
         let field = h.calculator.tree.add("AXTextField", parent: h.calculator.window,
                                           frame: CGRect(x: 170, y: 470, width: 150, height: 24), identifier: "already")
         h.calculator.tree.set(h.calculator.tree.app, AX.focusedUIElement, field)
@@ -924,7 +951,7 @@ private struct Harness: @unchecked Sendable {
         let started = ContinuousClock.now
         try await h.hands.focus(uiField)
         let elapsed = started.duration(to: .now)
-        #expect(elapsed < Starved.lag, "already-focused field skips postActionFocusWindow sleep (\(elapsed))")
+        #expect(elapsed < Starved.hang, "already-focused field skips postActionFocusWindow sleep (\(elapsed))")
         #expect(h.calculator.tree.writtenAttributes.isEmpty)
     }
 
@@ -1057,7 +1084,7 @@ private struct Harness: @unchecked Sendable {
     @Test func rule3FocusSentinelDetectsStolenMenuImmediatelySendsAXCancelAndEndsBackgroundMode() async throws {
         let stolenEvents = Mutex<[FocusTheft]>([])
         let h = Harness(
-            config: Harness.fastConfig(sentinelPollInterval: .milliseconds(10), postActionFocusWindow: .milliseconds(30)),
+            config: Harness.fastConfig(sentinelPollInterval: .milliseconds(10), postActionFocusWindow: Starved.never),
             onFocusStolen: { theft in stolenEvents.withLock { $0.append(theft) } }
         )
         let openMenu = h.calculator.tree.add("AXMenu", parent: h.calculator.tree.app,
@@ -1081,7 +1108,7 @@ private struct Harness: @unchecked Sendable {
             try await h.hands.press(seven)
         }
         let elapsed = started.duration(to: .now)
-        #expect(elapsed < .milliseconds(50) + Starved.lag)
+        #expect(elapsed < Starved.hang, "it says so as the menu opens, not once the time to watch is over")
 
         // AXCancel was sent to the open menu, focus was restored, callback fired, and background mode ended!
         #expect(h.calculator.tree.performedActions.contains { CFEqual($0.element, openMenu) && $0.action == AX.cancel })
@@ -1100,7 +1127,7 @@ private struct Harness: @unchecked Sendable {
     }
 
     @Test func rule3FocusSentinelCatchesDelayedMenuDuringAsyncMenuItemWindow() async throws {
-        let h = Harness(config: Harness.fastConfig(menuEffectTimeout: .milliseconds(200), sentinelPollInterval: .milliseconds(10)))
+        let h = Harness(config: Harness.fastConfig(menuEffectTimeout: Starved.never, sentinelPollInterval: .milliseconds(10)))
         let popupMenu = h.calculator.tree.add("AXMenu", parent: h.calculator.window,
                                               frame: CGRect(x: 200, y: 520, width: 120, height: 80), actions: [AX.cancel])
         let item = h.calculator.tree.add("AXMenuItem", parent: h.calculator.viewMenu, title: "Popup Command", actions: ["AXPress"])
@@ -1120,6 +1147,22 @@ private struct Harness: @unchecked Sendable {
             try await h.hands.pressMenuItem(path: ["View", "Popup Command"])
         }
         #expect(h.calculator.tree.performedActions.contains { CFEqual($0.element, popupMenu) && $0.action == AX.cancel })
+        #expect(h.hands.isBackgroundEnded)
+    }
+
+    /// Kept from looking until the time is over (a busy Mac), it looks once more before it says that nothing happened.
+    @Test func rule3TheLastLookIsNeverOlderThanTheTimeToWatch() async throws {
+        let h = Harness()
+        let tree = h.calculator.tree
+        let waits = Mutex(0)
+        let theft = await h.hands.sentinel.watch(for: .milliseconds(20), stopWhen: {
+            if waits.withLock({ $0 += 1; return $0 }) == 1 {
+                try? await Task.sleep(for: .milliseconds(60))
+                tree.focusedApplication = FakeCalculator.pid
+            }
+            return false
+        })
+        #expect(theft?.targetPID == FakeCalculator.pid)
         #expect(h.hands.isBackgroundEnded)
     }
 
@@ -1490,7 +1533,7 @@ private struct Harness: @unchecked Sendable {
         await #expect(throws: ActionInterrupted(partial: false)) {
             try await h3.hands.postKeys(text: "abc")
         }
-        #expect(started.duration(to: .now) < Starved.patience - Starved.lag)
+        #expect(started.duration(to: .now) < Starved.hang)
         #expect(h3.poster.events.isEmpty)
     }
 

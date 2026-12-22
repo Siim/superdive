@@ -161,11 +161,7 @@ private final class LaterRig {
     }
 
     func until(_ condition: () -> Bool) async -> Bool {
-        for _ in 0..<1000 {
-            if condition() { return true }
-            try? await Task.sleep(for: .milliseconds(5))
-        }
-        return condition()
+        await Starved.eventually(condition)
     }
 
     private final class ClockBox: @unchecked Sendable {
@@ -965,10 +961,10 @@ private final class BusyWindow: WatchEyes {
 
     @Test func aTypedScheduleIsAnsweredWithoutATask() async throws {
         let suite = "superdive.tests.later.\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suite))
+        let defaults = try #require(MemoryDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         let settings = SettingsStore(defaults: defaults)
-        let controller = LiveSessionController(settings: settings, keys: KeyStore(secrets: Secrets(), environment: [:], devFiles: []))
+        let controller = LiveSessionController(settings: settings, keys: KeyStore(secrets: Secrets(), environment: [:], devFiles: []), signals: .quiet)
         let rig = LaterRig()
         await rig.launch()
         controller.later = rig.center
@@ -994,12 +990,12 @@ private final class BusyWindow: WatchEyes {
     @Test func aTaskPausedToAskAboutLaterGoesOn() async throws {
         for sentence in ["what's scheduled", "Mis on plaanis?", "in 20 minutes check the build"] {
             let suite = "superdive.tests.later.\(UUID().uuidString)"
-            let defaults = try #require(UserDefaults(suiteName: suite))
+            let defaults = try #require(MemoryDefaults(suiteName: suite))
             defer { defaults.removePersistentDomain(forName: suite) }
             let controller = LiveSessionController(
                 settings: SettingsStore(defaults: defaults),
                 keys: KeyStore(secrets: Secrets(), environment: ["JEV_API_KEY": "test-key"], devFiles: []),
-                makeBrain: { _ in NoBrain() }, warmUpServices: { _ in }, diagnostics: nil, t3CodeTokens: .inMemory(), screenIsLocked: { false })
+                makeBrain: { _ in NoBrain() }, warmUpServices: { _ in }, diagnostics: nil, t3CodeTokens: .inMemory(), screenIsLocked: { false }, signals: .quiet)
             let rig = LaterRig()
             await rig.launch()
             controller.later = rig.center
@@ -1020,11 +1016,11 @@ private final class BusyWindow: WatchEyes {
     /// A schedule counts down in a session with nothing running. `memory`: not the user's own.
     private func counting() async throws -> (controller: LiveSessionController, settings: SettingsStore, rig: LaterRig, cleanup: () -> Void) {
         let suite = "superdive.tests.later.\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suite))
+        let defaults = try #require(MemoryDefaults(suiteName: suite))
         let memory = FileManager.default.temporaryDirectory.appending(path: "superdive-later-memory-\(UUID().uuidString).json")
         let settings = SettingsStore(defaults: defaults, memoryStore: MemoryStore(fileURL: memory))
         let controller = LiveSessionController(settings: settings, keys: KeyStore(secrets: Secrets(), environment: [:], devFiles: []),
-                                               warmUpServices: { _ in }, diagnostics: nil, hiddenApps: HiddenApps(), forgetSavedSteps: { _ in })
+                                               warmUpServices: { _ in }, diagnostics: nil, hiddenApps: HiddenApps(), forgetSavedSteps: { _ in }, signals: .quiet)
         let rig = LaterRig()
         await rig.launch()
         controller.later = rig.center
@@ -1071,12 +1067,12 @@ private final class BusyWindow: WatchEyes {
 
     @Test func askedForAfterACodingAgentsTaskItIsTheUsers() async throws {
         let suite = "superdive.tests.later.\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suite))
+        let defaults = try #require(MemoryDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         // With neither a key nor a model, no task gets as far as the screen.
         let models = MLXModelManager(modelsRootURL: FileManager.default.temporaryDirectory.appending(path: "none-\(UUID())"))
         let controller = LiveSessionController(settings: SettingsStore(defaults: defaults), keys: KeyStore(secrets: Secrets(), environment: [:], devFiles: []),
-                                               mlxManager: models, warmUpServices: { _ in }, diagnostics: nil)
+                                               mlxManager: models, warmUpServices: { _ in }, diagnostics: nil, signals: .quiet)
         let rig = LaterRig()
         await rig.launch()
         controller.later = rig.center
@@ -1090,10 +1086,10 @@ private final class BusyWindow: WatchEyes {
     /// The countdown shows with no session open, over the orb too, and one Escape skips it.
     @Test func theCountdownOpensTheHUDByItself() async throws {
         let suite = "superdive.tests.later.\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suite))
+        let defaults = try #require(MemoryDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         let settings = SettingsStore(defaults: defaults)
-        let controller = LiveSessionController(settings: settings, keys: KeyStore(secrets: Secrets(), environment: [:], devFiles: []))
+        let controller = LiveSessionController(settings: settings, keys: KeyStore(secrets: Secrets(), environment: [:], devFiles: []), signals: .quiet)
         let hud = HUDModel(session: controller, settings: settings)
         let rig = LaterRig()
         await rig.launch()
@@ -1114,7 +1110,7 @@ private final class BusyWindow: WatchEyes {
     /// when the session says it can't be meant for something else.
     @Test func escapeSkipsTheCountdownBeforeACardThatIsAway() async throws {
         let suite = "superdive.tests.later.\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suite))
+        let defaults = try #require(MemoryDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         let session = HUDTestSession()
         let hud = HUDModel(session: session, settings: SettingsStore(defaults: defaults))

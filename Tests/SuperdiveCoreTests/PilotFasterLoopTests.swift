@@ -40,6 +40,7 @@ import Testing
             return verdict
         }, plans: [plan])
         rig.ax.elements.set([newNote])
+        rig.settlesOnceThePlanIsIn()
         rig.hands.onPerform.set { [front = rig.ax.front, seen = rig.eyes.app] action in
             if case .openApp(let name) = action {
                 let notes = AppInfo(name: name, bundleID: "com.apple.Notes", pid: 9)
@@ -84,6 +85,7 @@ import Testing
             return verdict
         }, plans: [plan])
         rig.ax.elements.set([newMsg, toField])
+        rig.settlesOnceThePlanIsIn()
         rig.hands.onPerform.set { [front = rig.ax.front, seen = rig.eyes.app] action in
             if case .openApp(let name) = action {
                 let mail = AppInfo(name: name, bundleID: "com.apple.mail", pid: 10)
@@ -132,6 +134,7 @@ import Testing
             return verdict
         }, plans: [plan])
         rig.ax.elements.set([newNote])
+        rig.settlesOnceThePlanIsIn()
         rig.hands.onPerform.set { [front = rig.ax.front, seen = rig.eyes.app] action in
             if case .openApp(let name) = action {
                 let notes = AppInfo(name: name, bundleID: "com.apple.Notes", pid: 9)
@@ -183,6 +186,7 @@ import Testing
             }
             return .found(obs, x: 0.5, y: 0.5)
         }, plans: [plan])
+        lowVis.settlesOnceThePlanIsIn()
         lowVis.hands.onPerform.set { [front = lowVis.ax.front, seen = lowVis.eyes.app] action in
             if case .openApp(let name) = action {
                 let notes = AppInfo(name: name, bundleID: "com.apple.Notes", pid: 9)
@@ -206,6 +210,7 @@ import Testing
             }
             return .found(obs, x: 0.75, y: 0.75)
         }, plans: [plan])
+        shifted.settlesOnceThePlanIsIn()
         shifted.hands.onPerform.set { [front = shifted.ax.front, seen = shifted.eyes.app] action in
             if case .openApp(let name) = action {
                 let notes = AppInfo(name: name, bundleID: "com.apple.Notes", pid: 9)
@@ -231,6 +236,7 @@ import Testing
         let skippedLookahead = PilotRig(reflexes: ScriptedReflexes { ask, obs, _ in
             ask.target != nil ? .found(obs, x: 0.5, y: 0.5) : .done(obs)
         }, plans: [riskyPlan])
+        skippedLookahead.settlesOnceThePlanIsIn()
         skippedLookahead.hands.onPerform.set { [front = skippedLookahead.ax.front, seen = skippedLookahead.eyes.app] action in
             if case .openApp(let name) = action {
                 let mail = AppInfo(name: name, bundleID: "com.apple.mail", pid: 10)
@@ -255,6 +261,7 @@ import Testing
             }
             return verdict
         }, plans: [hiddenRiskPlan])
+        guarded.settlesOnceThePlanIsIn()
         guarded.hands.onPerform.set { [front = guarded.ax.front, seen = guarded.eyes.app] action in
             if case .openApp(let name) = action {
                 let notes = AppInfo(name: name, bundleID: "com.apple.Notes", pid: 9)
@@ -569,8 +576,7 @@ import Testing
         ax.find([compose])
         let reflexes = ScriptedReflexes()
         let hands = RecordingHands()
-        // Far longer than a loaded CI runner takes for the rest of the run (2.3 s seen).
-        let slowOCR = DelayedOCR(delay: .seconds(20), lines: [])
+        let slowOCR = DelayedOCR(delay: Starved.never, lines: [])
         let brain = ScriptedBrain([Plan(steps: [Step(kind: .click, target: "the Compose button")])])
         var settings = PilotSettings()
         settings.settleTimeout = .milliseconds(5)
@@ -587,7 +593,7 @@ import Testing
         #expect(outcome == .done(nil))
         #expect(reflexes.asks.get().isEmpty, "unambiguous AX match skips Jev completely")
         #expect(hands.actions.get() == [.click(at: compose.frame.center, button: .left, count: 1)])
-        #expect(elapsed < .seconds(10), "AX-first race must not wait for slow Vision OCR (took \(elapsed))")
+        #expect(elapsed < Starved.hang, "AX-first race must not wait for slow Vision OCR (took \(elapsed))")
     }
 
     @Test func tier0LookupUsesNearHintToDisambiguateDuplicateWindowButtons() async {
@@ -626,7 +632,7 @@ import Testing
             // Poll 1 (seq 1): not done yet; Poll 2 (seq 2 after screen changes): done!
             call == 1 ? .done(obs, 0.1) : .done(obs, 0.95)
         }, plans: [plan]) {
-            $0.verifyTimeout = .milliseconds(900)
+            $0.verifyTimeout = Starved.patience
         }
         // Enable active change sequences (> 0), matching real FrameStore/LumaChangeGrid behavior.
         rig.eyes.markScreenChanged()
