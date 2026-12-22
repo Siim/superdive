@@ -4147,7 +4147,9 @@ public actor Pilot {
     private func fire(_ action: Action, ending end: SessionEnd?, pauseMark: Int, begun: Bool = false, cursorHint: CGRect? = nil) async throws {
         guard let end else { return try await fire(action, pauseMark: pauseMark, begun: begun, cursorHint: cursorHint) }
         let before = (approvedEnd, sessionDialogMayBeUp)
+        // An earlier no may still be looking for its question. Waited for, so that it doesn't take this one off the screen.
         withdrawal?.cancel()
+        await withdrawal?.value
         (approvedEnd, sessionDialogMayBeUp) = (end, true)
         do {
             try await fire(action, pauseMark: pauseMark, begun: begun, cursorHint: cursorHint)
