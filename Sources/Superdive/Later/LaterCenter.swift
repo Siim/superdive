@@ -408,7 +408,7 @@ final class LaterCenter {
         let front = ports.frontApp()
         let now = ports.now()
         func make(_ place: Watch.Place) -> Watch {
-            Watch(condition: request.condition, followUp: request.followUp, place: place, estonian: request.estonian, startedAt: now,
+            Watch(condition: request.condition, followUp: request.followUp, reminder: request.reminder, place: place, estonian: request.estonian, startedAt: now,
                   until: now + Double(book.watchHours) * 3600)
         }
         var place: Watch.Place?

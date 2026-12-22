@@ -14,6 +14,7 @@ struct LaterMenuSection: View {
                 Menu(later.line(for: watch)) {
                     Text(watch.condition)
                     if let followUp = watch.followUp { Text("Then: \(followUp)") }
+                    if let reminder = watch.reminder { Text("Reminder: \(reminder)") }
                     Button("Stop Watching") { later.stop(watch) }
                 }
             }
