@@ -172,7 +172,7 @@ final class HUDModel {
     private(set) var countdownLeft: Double?
     /// The card on screen, as voice can answer it. Nil with no card, and with a session that takes no spoken answers.
     private(set) var spokenReview: SpokenReview?
-    /// True while paused after stepping away from a waiting review card, so Resume shows the card again.
+    /// True while paused with a review card that waits (`review`) and isn't on screen, so Resume shows the card again.
     private(set) var hasHeldReview = false
     private(set) var teachLabel: String?
     @ObservationIgnored private var _stats = TaskStats()
@@ -909,13 +909,13 @@ final class HUDModel {
         if stateIsTerminal, runningReminder != nil { runningReminder = nil }
         if stateIsTerminal, isComposing { cancelComposing() }
         if state == .paused {
-            if activeReview != nil, !hasHeldReview { hasHeldReview = true }
-            cancelCountdown()
+            putReviewAway()
         } else if hasHeldReview {
             hasHeldReview = false
         }
         if state != .confirming, review != nil || spokenReview != nil, state != .paused { clearReview() }
         if state == .confirming, review == nil, let request = session.foregroundRequest {
+            closeFieldForReview()
             showSpokenReview(ReviewSummary.question(request), step: request.step, bringsForward: request.kind == .bringForward)
         }
         // Idle after a finished task keeps the outcome on screen until dismissed.
@@ -977,19 +977,22 @@ final class HUDModel {
 
     // MARK: Review
 
-    private func showReview(for step: Step) {
-        if isComposing {
-            // A review card replaces the correction field: hand focus back without discarding the user's draft.
-            isComposing = false
-            composeGeneration += 1
-            let generation = composeGeneration
-            let releaseFocus = sessionKnowsHUDFocus
-            sessionKnowsHUDFocus = false
-            Task {
-                await endTyping(true)
-                if releaseFocus, generation == composeGeneration { session.setHUDFocused(false) }
-            }
+    /// A review card replaces the correction field: hand focus back without discarding the user's draft.
+    private func closeFieldForReview() {
+        guard isComposing else { return }
+        isComposing = false
+        composeGeneration += 1
+        let generation = composeGeneration
+        let releaseFocus = sessionKnowsHUDFocus
+        sessionKnowsHUDFocus = false
+        Task {
+            await endTyping(true)
+            if releaseFocus, generation == composeGeneration { session.setHUDFocused(false) }
         }
+    }
+
+    private func showReview(for step: Step) {
+        closeFieldForReview()
         // Kept until answered, stopped or the step finishes, so a review re-shown after a pause keeps its warning.
         if hasHeldReview { hasHeldReview = false }
         let nextReview = ReviewSummary.make(step: step, plan: plan, index: currentIndex,
@@ -1078,12 +1081,14 @@ final class HUDModel {
     var hearsEscape: Bool { phase == .needsYou || later?.escapeSkips == true }
 
     func escaped() {
-        if activeReview != nil { answer(false) } else if later?.escapeSkips == true { later?.skip() }
+        // A card that a pause put away isn't what the user looks at.
+        if activeReview != nil, !hasHeldReview { answer(false) } else if later?.escapeSkips == true { later?.skip() }
     }
 
-    /// Approve or cancel the risky step or bring-forward request. Escape and Cancel decline; nothing approves by keyboard.
+    /// Approve or cancel the risky step or bring-forward request. Escape and Cancel decline; nothing approves by keyboard,
+    /// nor anything a card that a pause has put away.
     func answer(_ approved: Bool) {
-        guard activeReview != nil else { return }
+        guard activeReview != nil, !(approved && (hasHeldReview || session.reviewIsAway)) else { return }
         if !approved { session.stopSpeaking() }
         pendingOffScopeWarning = nil
         if hasHeldReview { hasHeldReview = false }
@@ -1110,11 +1115,15 @@ final class HUDModel {
         if previewImage != nil { previewImage = nil }
     }
 
-    private func cancelCountdown() {
-        guard countdown != nil, review != nil else { return }
-        // Any takeover cancels a countdown: the step doesn't go ahead by itself. It isn't declined either, which would
-        // end the task (Talk's own modifier is a takeover): the session holds it for an explicit answer after Resume.
-        clearReview()
+    /// A pause takes the card off the screen, whatever paused the task. The step doesn't go ahead by itself any more, and
+    /// isn't declined either, which would end the task (Talk's own modifier is a takeover): the session holds it for an
+    /// explicit answer after Resume.
+    private func putReviewAway() {
+        guard activeReview != nil else { return }
+        if !hasHeldReview { hasHeldReview = true }
+        endCountdown()
+        if countdownStopped { countdownStopped = false }
+        if spokenReview != nil { spokenReview = nil }
     }
 
     // MARK: Buttons

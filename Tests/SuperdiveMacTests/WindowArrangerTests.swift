@@ -283,6 +283,6 @@ private enum WindowLayoutFixtures {
         }
         let beside = try #require(source.body(of: "private func runMacAlongside("))
         #expect(!beside.contains("corrections") && !beside.contains("pause") && !beside.contains("steer("), "the task doesn't hear of it")
-        #expect(beside.contains("MacController(besideTaskIn:"))
+        #expect(beside.contains("makeMac(usesScreen ?") && source.text.contains("{ MacController(besideTaskIn: $0) }"))
     }
 }

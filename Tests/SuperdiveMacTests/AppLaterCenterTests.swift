@@ -482,4 +482,28 @@ private final class BusyWindow: WatchEyes {
         #expect(hud.phase == .hidden && !hud.hearsEscape)
         #expect(rig.submitted.isEmpty)
     }
+
+    /// Escape skips what counts down on screen. It never answers a card that a pause has put away.
+    @Test func escapeSkipsTheCountdownAndLeavesACardThatIsAwayAlone() async throws {
+        let suite = "superdive.tests.later.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let session = HUDTestSession()
+        let hud = HUDModel(session: session, settings: SettingsStore(defaults: defaults))
+        let rig = LaterRig()
+        await rig.launch()
+        hud.later = rig.center
+        session.reviewRequest = 1
+        for event in [PilotEvent.state(.routing), .state(.acting), .confirm(Step(kind: .click, target: "the Send button", risky: true)),
+                      .state(.confirming), .state(.paused)] { hud.apply(event) }
+        #expect(hud.hasHeldReview && !hud.hearsEscape)
+        _ = await rig.ask("in 20 minutes check the build")
+        rig.center.dismissLoginOffer()
+        rig.set(start + 1200)
+        rig.center.tick()
+        #expect(hud.hearsEscape)
+        hud.escaped()
+        #expect(session.calls.isEmpty && hud.hasHeldReview)
+        #expect(!hud.hearsEscape)
+    }
 }

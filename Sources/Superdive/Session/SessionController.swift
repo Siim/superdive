@@ -78,10 +78,10 @@ protocol SessionController: AnyObject {
     var onStop: (() -> Void)? { get set }
     /// Whether the HUD is composing or submitting a request, so double-Escape stays armed (`StopWatch`) with no task or mic.
     func setComposing(_ composing: Bool)
-    /// Freezes the running task while the user corrects it. Never resumes by itself.
+    /// Freezes the running task because the user asked for it ("wait", a paired phone's Pause). Never resumes by itself.
     func pause()
-    /// `pause()` for the time the user types or says what should change. When what they say isn't about the task
-    /// ("louder"), it goes on by itself.
+    /// Freezes the running task for the time the user types or says what should change. When what they say isn't about the
+    /// task ("louder"), it goes on by itself; when they say nothing after all, it waits for Resume.
     func pauseToCorrect()
     /// Stops the task (or listening) now.
     func stop()
@@ -99,6 +99,9 @@ protocol SessionController: AnyObject {
     /// that an answer by voice goes to that card and no other. Nil when cards can't be answered by voice.
     var reviewRequest: Int? { get }
     var reviewHand: ReviewHand? { get }
+    /// A pause took the card off the screen, or is about to: it can still be declined, but nothing approves it until Resume
+    /// has shown it again.
+    var reviewIsAway: Bool { get }
     /// Someone is talking to the open microphone, or was just now and it isn't clear yet what they said: a review's
     /// countdown waits for it.
     var hearsSpeech: Bool { get }
@@ -150,6 +153,7 @@ extension SessionController {
     var foregroundRequest: ForegroundRequest? { nil }
     var reviewRequest: Int? { nil }
     var reviewHand: ReviewHand? { nil }
+    var reviewIsAway: Bool { false }
     var hearsSpeech: Bool { false }
     var pauseReason: String? { nil }
     var micStaysOpen: Bool { false }

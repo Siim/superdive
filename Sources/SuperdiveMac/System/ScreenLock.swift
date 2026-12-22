@@ -9,9 +9,12 @@ public enum ScreenLock {
     /// The paused HUD once the Mac is unlocked again: the task waits for Resume.
     public static let unlockedMessage = "Paused while your Mac was locked. Resume when you're ready."
 
+    /// What a test says of the lock, for itself and the tasks it starts: the Mac it runs on may be locked. Nil in the app.
+    @TaskLocal static var assumed: Bool?
+
     /// From the login session's dictionary (`CGSessionCopyCurrentDictionary`), about a millisecond.
     public static func isLocked() -> Bool {
-        isLocked(session: CGSessionCopyCurrentDictionary() as? [String: Any])
+        assumed ?? isLocked(session: CGSessionCopyCurrentDictionary() as? [String: Any])
     }
 
     /// `session` is the current login session's dictionary: `CGSSessionScreenIsLocked` is set while the screen is

@@ -43,6 +43,7 @@ final class HUDTestSession: SessionController {
     var foregroundRequest: ForegroundRequest?
     var reviewRequest: Int?
     var reviewHand: ReviewHand?
+    var reviewIsAway = false
     var hearsSpeech = false
     var pauseReason: String?
     var frontApp: String?

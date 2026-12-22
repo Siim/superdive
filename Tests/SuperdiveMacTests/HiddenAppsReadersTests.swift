@@ -168,6 +168,6 @@ import Testing
         let main = try #require(cli.body(of: "static func main() async"))
         #expect(AppSource.calls("HiddenApps.shared.set(HiddenApps.saved(", before: ["switch command"], in: main))
         let services = try AppSource("Sources/SuperdiveMac/Composition.swift")
-        #expect(services.text.contains("hiddenApps: .shared"))
+        #expect(services.text.contains("hiddenApps: HiddenApps = .shared"))
     }
 }
