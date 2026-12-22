@@ -1,5 +1,7 @@
 import struct SuperdiveCore.HiddenApp
 import enum SuperdiveCore.HiddenAppsCommand
+import enum SuperdiveCore.RequestOrigin
+import enum SuperdiveCore.SpeechEngine
 
 /// What "hide Signal from Superdive", "stop hiding Signal" and "which apps are hidden from Superdive" come to. Decided
 /// here, carried out by the session: hiding at once, showing again only after a click.
@@ -68,13 +70,19 @@ enum HiddenAppsAnswer: Equatable {
 extension HiddenAppsCommand {
     /// Whether the answer may be read aloud, which gives it to the voice service: not with a name in it that the service
     /// hasn't heard, because the request was typed or was heard by a model on this Mac, or only said "this app".
-    /// `saidAloud`: said to the voice service (`LiveSessionController.voiceServiceHeard`).
+    /// `saidAloud`: said to the voice service (`voiceServiceHeard`).
     func mayReadAnswerAloud(saidAloud: Bool) -> Bool {
         switch self {
         case .hide(nil, _): false
         case .hide, .show: saidAloud
         case .list: true
         }
+    }
+
+    /// Whether the voice service has heard a request that came this way: said aloud, with none of it typed, while the service
+    /// listens and not a model on this Mac.
+    static func voiceServiceHeard(_ origin: RequestOrigin, typedPart: String, engine: SpeechEngine) -> Bool {
+        (origin == .openMic || origin == .pushToTalk) && typedPart.isEmpty && engine == .elevenLabs
     }
 }
 

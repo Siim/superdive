@@ -280,20 +280,14 @@ private func eventually(_ condition: () -> Bool) async -> Bool {
         }
     }
 
-    @Test func theUsersOwnTaskStillClosesItsCorrectionField() async {
+    /// A card of their own that is on screen is answered before the field opens, and an agent's isn't.
+    @Test func theUsersOwnCardIsAnsweredBeforeTheFieldOpens() async {
         let session = HUDTestSession()
         let hud = hud(session)
-        for event in [PilotEvent.state(.routing), .state(.acting)] { hud.apply(event) }
+        for event in [PilotEvent.state(.routing), .state(.acting), .confirm(risky), .state(.confirming)] { hud.apply(event) }
+        #expect(hud.phase == .needsYou)
         hud.beginComposing()
-        hud.draft = "no, the other"
-        hud.apply(.state(.done))
-        #expect(!hud.isComposing && hud.draft.isEmpty)
-        for event in [PilotEvent.state(.routing), .state(.acting)] { hud.apply(event) }
-        hud.beginComposing()
-        for event in [PilotEvent.confirm(risky), .state(.confirming)] { hud.apply(event) }
-        #expect(!hud.isComposing && hud.phase == .needsYou)
-        hud.beginComposing()
-        #expect(!hud.isComposing, "their own card is answered first")
+        #expect(!hud.isComposing)
     }
 
     @Test func anAgentsCardWaitsBehindTheField() async {
@@ -373,7 +367,7 @@ private func eventually(_ condition: () -> Bool) async -> Bool {
         for wait in ["await engine.hands.idle()", "while await engine.pilot.isBringingForward"] {
             try expect(wait, in: "func untilKeyboardActionsFinish() async", "a click in flight would take the keyboard back")
         }
-        try expect("if agent != nil, hudFocusHeld { await pilot.setHUDFocused(true) }", in: "private func drive(",
+        try expect("if hudFocusHeld { await pilot.setHUDFocused(true) }", in: "private func drive(",
                    "the field opened before there was a Pilot")
         try expect("let needsBringBack = agent == nil &&", in: "private func prepare(", "nobody is taken out of Superdive's Settings")
         try expect("if !agentTaskRunning { stopSpeaking() }", in: "private func begin(", "the user's answer is read to its end")

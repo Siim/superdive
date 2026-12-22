@@ -413,6 +413,7 @@ final class LiveSessionController: SessionController {
     private(set) var isFinishingDictation = false
     /// Types what is dictated and changes it ("scratch that", "make it shorter").
     @ObservationIgnored private var dictation: Dictation!
+    @ObservationIgnored private var hudDictationField: HUDDictationField!
     /// The language dictation translates into now, nil when it types what is said.
     private var dictationTarget: DictationLanguage?
     /// The change a model is making to dictated text now ("Making it shorter…").
@@ -551,7 +552,11 @@ final class LiveSessionController: SessionController {
          screenIsLocked: @escaping () -> Bool = { ScreenLock.isLocked() },
          capture: (any CapturingEyes)? = nil,
          makeMac: @escaping @Sendable (Int32?) -> any MacControl = { MacController(besideTaskIn: $0) },
-         activate: @escaping (NSRunningApplication) -> Void = { $0.activate() },
+         activate: @escaping (NSRunningApplication) -> Void = {
+             // Cooperative activation: Superdive hands over its own activation (when it has it) to the app first.
+             NSApp.yieldActivation(to: $0)
+             $0.activate()
+         },
          ears customEars: Ears? = nil,
          dictationField: any DictationTyping = DictatingField()) {
         self.settings = settings
@@ -609,7 +614,8 @@ final class LiveSessionController: SessionController {
             )
         listener = Listener(ears: ears, keys: keys, settings: settings)
         (events, continuation) = AsyncStream.makeStream(of: PilotEvent.self)
-        dictation = Dictation(field: HUDDictationField(elsewhere: dictationField) { [weak self] in self?.hud }) { [weak self] in await self?.makeDictationRewriter() }
+        hudDictationField = HUDDictationField(elsewhere: dictationField) { [weak self] in self?.hud }
+        dictation = Dictation(field: hudDictationField) { [weak self] in await self?.makeDictationRewriter() }
         voice.host = self
         listener.isBusy = { [weak self] in self?.runner != nil }
         listener.keepsOpen = { [weak self] in self?.taskActing ?? false }
@@ -1001,10 +1007,8 @@ final class LiveSessionController: SessionController {
         syncStopWatch()
     }
 
-    /// Whether the voice service has heard a request that came this way: said aloud, with none of it typed, while ElevenLabs
-    /// listens and not a model on this Mac.
     private func voiceServiceHeard(_ origin: RequestOrigin) -> Bool {
-        (origin == .openMic || origin == .pushToTalk) && voice.typedPart.isEmpty && speechEngine == .elevenLabs
+        HiddenAppsCommand.voiceServiceHeard(origin, typedPart: voice.typedPart, engine: speechEngine)
     }
 
     /// What turns speech into text now.
@@ -1200,8 +1204,10 @@ final class LiveSessionController: SessionController {
         pauseToDictate()
         lookWhereDictating()
         let previous = dictationInsertTask, dictation = dictation!, translates = dictationTarget != nil
+        let field = hudDictationField!, inHUD = hud?.takesDictation == true
         dictationInsertTask = Task {
             await previous?.value
+            field.beganInHUD = inHUD
             await dictation.begin()
             // Its first sentence needs the model: that starts now, not once it is said, and nothing waits for it.
             if translates { Task { await dictation.warmUp() } }
@@ -3371,8 +3377,6 @@ final class LiveSessionController: SessionController {
         if let app, app.isTerminated { return false }
         let target = app ?? userApp.flatMap { $0.isTerminated ? nil : $0 }
         if let target {
-            // Cooperative activation: Superdive hands over its own activation (when it has it) to the app first.
-            NSApp.yieldActivation(to: target)
             activate(target)
         } else {
             NSApp.deactivate()
@@ -3557,7 +3561,7 @@ final class LiveSessionController: SessionController {
             self.dictationOwesOpenMic = false
             // The task that waited for these words goes on.
             self.carryOn()
-            if !self.hasTask, self.runner == nil, self.hud?.isTaskActive == false {
+            if !self.hasTask, self.runner == nil, self.hud?.isTaskActive == false, self.hud?.isComposing == false {
                 self.hud?.dismiss()
             }
             if let problem {
@@ -4585,8 +4589,8 @@ extension LiveSessionController: SpokenRouterHost {
     func runSpoken(_ run: SpokenRun, origin: RequestOrigin) {
         let plannedAhead = planningAhead
         planningAhead = false
-        // Talk pressed again already: the pause goes on for what they say now.
-        defer { if !listener.micLive || listener.staysOpen { correctionOver() } }
+        // Talk pressed again already, or dictated words still on their way: the pause goes on for those.
+        defer { if !isFinishingDictation, !listener.micLive || listener.staysOpen { correctionOver() } }
         // `submit` asks everything below, and starts a task of the user's own in place of an agent's.
         if agentTaskRunning {
             switch run {

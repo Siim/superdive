@@ -475,6 +475,10 @@ private func parseJSONObject(_ data: Data?) throws -> [String: Any] {
         let answer = try JSONDecoder().decode(RemoteControlRequest.self, from: Data(#"{"action":"decline"}"#.utf8))
         #expect(answer == RemoteControlRequest(action: .decline))
         #expect(try parseJSONObject(try JSONEncoder().encode(RemoteControlRequest(action: .pause))).count == 1)
+        // An older phone app doesn't say how the answer was given, and an older Mac doesn't mind that this one does.
+        #expect(answer.spoken == nil)
+        let said = RemoteControlRequest(action: .approve, review: "a-1", spoken: true)
+        #expect(try JSONDecoder().decode(RemoteControlRequest.self, from: JSONEncoder().encode(said)) == said)
     }
 
     @Test func healthChecksEndpointWithoutAuthAndHandlesHealthyAndUnhealthyResponses() async throws {

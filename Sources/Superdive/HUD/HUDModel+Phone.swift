@@ -69,7 +69,8 @@ extension HUDModel {
             summary: byAsker(review.title),
             app: review.rows.first(where: { $0.label == "In" })?.value ?? session.reviewPlace?.app,
             warning: review.rows.first(where: { $0.emphasized })?.value,
-            isExplicit: session.confirmMode == .explicit
+            isExplicit: session.confirmMode == .explicit,
+            askedBy: session.asker
         )
     }
 

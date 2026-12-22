@@ -553,6 +553,32 @@ private struct NoSecrets: SecretStore {
         }
     }
 
+    /// Dictate with the HUD's text field open: the words go into it, after what is typed there.
+    @Test func dictatedWordsGoIntoTheOpenField() async throws {
+        try await run { controller, settings, box in
+            let hud = HUDModel(session: controller, settings: settings)
+            controller.hud = hud
+            hud.beginComposing()
+            hud.draft = "Tell Anna"
+            hud.dictate()
+            #expect(controller.isDictating && hud.isComposing && hud.draft == "Tell Anna")
+            #expect(await waitUntil { box.recogniser != nil })
+            await box.mic.feed()
+            let recogniser = try #require(box.recogniser)
+            recogniser.say("I'm running late.")
+            #expect(await waitUntil { hud.draft == "Tell Anna I'm running late." })
+            recogniser.say("See you at six.")
+            #expect(await waitUntil { hud.draft == "Tell Anna I'm running late. See you at six." })
+            recogniser.say("Scratch that.")
+            #expect(await waitUntil { hud.draft == "Tell Anna I'm running late." })
+            hud.dictate()
+            #expect(await waitUntil { !controller.isDictating && !controller.isFinishingDictation })
+            #expect(hud.isComposing && hud.draft == "Tell Anna I'm running late.")
+            #expect(box.app.text.isEmpty && box.app.now.pastes.isEmpty)
+            hud.cancelComposing()
+        }
+    }
+
     /// A task in front types and clicks where the dictated words go; one behind the user's windows doesn't.
     @Test func dictationHoldsUpOnlyATaskInTheSameApp() {
         let mail = Venue.background(TargetWindow(app: AppInfo(name: "Mail", pid: 7), windowID: 1))

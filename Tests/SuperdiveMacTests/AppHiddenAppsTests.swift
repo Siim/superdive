@@ -9,6 +9,7 @@ import struct SuperdiveCore.HiddenAppInTheWay
 import class SuperdiveCore.HiddenApps
 import enum SuperdiveCore.HiddenAppsCommand
 import enum SuperdiveCore.PilotEvent
+import enum SuperdiveCore.RequestOrigin
 import struct SuperdiveCore.RemoteMacStatus
 import struct SuperdiveCore.RemotePendingReview
 import struct SuperdiveCore.PilotSettings
@@ -78,6 +79,16 @@ private let onePassword = HiddenApp(bundleID: "com.1password.1password", name: "
         }
     }
 
+    /// With On-Device recognition the sentence stayed on this Mac, and what was typed before Talk was pressed did too.
+    @Test func onlyWhatElevenLabsHeardWasSaidToTheVoiceService() {
+        for origin in [RequestOrigin.typed, .pushToTalk, .openMic, .cli, .agent, .later, .laterOverheard] {
+            let aloud = origin == .openMic || origin == .pushToTalk
+            #expect(HiddenAppsCommand.voiceServiceHeard(origin, typedPart: "", engine: .elevenLabs) == aloud, "\(origin)")
+            #expect(!HiddenAppsCommand.voiceServiceHeard(origin, typedPart: "", engine: .local), "\(origin)")
+            #expect(!HiddenAppsCommand.voiceServiceHeard(origin, typedPart: "hide Signal", engine: .elevenLabs), "\(origin)")
+        }
+    }
+
     @Test func superdiveItselfIsNotOnTheList() {
         let itself = HiddenApp(bundleID: "com.haugas.superdive", name: "Superdive")
         #expect(answer("hide this app from Superdive", front: itself)
@@ -134,7 +145,10 @@ private let onePassword = HiddenApp(bundleID: "com.1password.1password", name: "
         let body = try #require(model.body(of: "func buildRemoteMacStatus() -> RemoteMacStatus"))
         let code = body.split(separator: "\n").filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("//") }.joined(separator: "\n")
         #expect(!code.contains("hud.appName"))
-        #expect(code.contains("leavingOut(settings.app.hiddenApps, showedHiddenApp: session.showedHiddenApp)"))
+        #expect(code.contains("return hud.phoneStatus("))
+        let phone = try AppSource("Sources/Superdive/HUD/HUDModel+Phone.swift")
+        #expect(try #require(phone.body(of: "func phoneStatus("))
+            .contains("leavingOut(settings.app.hiddenApps, showedHiddenApp: showsHiddenAppsAnswer)"))
     }
 }
 
