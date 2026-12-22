@@ -300,9 +300,9 @@ public enum RequestOrigin: String, Sendable, Equatable {
 }
 
 /// A task that ended, as the next tasks' Brain hears of it: what was asked, how it ended, where, and the steps that
-/// worked. A task that touched a sensitive app (a password manager, a terminal) keeps only what was asked and how it
-/// ended; a stopped or user-declined task leaves only a wordless tombstone (`isTombstone`) that ends any follow-up
-/// chain (keeping no steps or pointed target).
+/// worked. A task that touched a sensitive app (a password manager, a terminal), or read the user's calendar or
+/// reminders, keeps only what was asked and how it ended; a stopped or user-declined task leaves only a wordless
+/// tombstone (`isTombstone`) that ends any follow-up chain (keeping no steps or pointed target).
 public struct TaskRecap: Sendable, Equatable {
     /// What the user asked. Empty for a tombstone (a stopped or declined task keeps no words).
     public var request: String

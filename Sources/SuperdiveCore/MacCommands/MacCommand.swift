@@ -50,6 +50,16 @@ public enum MacCommand: Sendable, Equatable {
         }
     }
 
+    /// Whether it reads, or may tell of, what is only the user's: their events and reminders. An added event says what it
+    /// overlaps, and a refusal may name their calendars, so all of a family counts. What comes of it stays in the task
+    /// that asked for it (`Pilot.staysInTask`).
+    var readsTheUsersOwn: Bool {
+        switch self {
+        case .calendar: true
+        case .web, .sound, .windows: false
+        }
+    }
+
     /// Reads a whole request that is one such command, in English or Estonian, before the Grammar's own commands. These
     /// words can't mean an app or a control.
     static func phrase(_ request: String, apps: [String], now: Date = .now, calendar: Calendar = .current) -> MacCommand? {

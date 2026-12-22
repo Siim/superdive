@@ -151,6 +151,14 @@ public actor Pilot {
     /// This task was in, acted in or was asked about a sensitive app (`isSensitive`), or handled sensitive data: its
     /// recap keeps only what was asked and how it ended.
     private var touchedSensitive = false
+    /// This task read the user's calendar or reminders (`MacCommand.readsTheUsersOwn`).
+    private var readTheUsersOwn = false
+    /// What this task saw, read or said stays in it. Everything that keeps a task's words for a later one asks this
+    /// before it keeps them, so whoever sends them on later has nothing to leave out: the recent tasks and the quick
+    /// answers (`remember`), the warm session (`finishConversation`) and the saved steps (`keepableRecipe`).
+    private var staysInTask: Bool { touchedSensitive || readTheUsersOwn }
+    /// The apps the user hid as this run began. One hidden since may have been seen by it.
+    private var hiddenAtStart: Set<HiddenApp.ID> = []
     /// This run ended because the user declined a review card (as opposed to cancellation/Stop).
     private var userDeclined = false
     /// This task was an explicit memory command (remember/forget/reset): kept out of `recent` task recaps so a
@@ -1563,7 +1571,7 @@ public actor Pilot {
             return false
         }
         guard generation == speculationGeneration, !Task.isCancelled else { return false }
-        if isSensitive(candidate.app, owners: []) { touchedSensitive = true }
+        if isSensitive(candidate.app, owners: [candidate.focus.owner, candidate.focus.app]) { touchedSensitive = true }
         emit(.note("Planned while you spoke"))
         emit(.plan(Plan(steps: [step])))
         applyCompletedSpeculativeSteps([SpeculatedStep(
@@ -1641,7 +1649,7 @@ public actor Pilot {
             return nil
         }
 
-        if isSensitive(candidate.app, owners: []) { touchedSensitive = true }
+        if isSensitive(candidate.app, owners: [candidate.focus.owner, candidate.focus.app]) { touchedSensitive = true }
 
         switch relation {
         case .contradiction:
@@ -1775,13 +1783,15 @@ public actor Pilot {
     /// Keeps the `task` the user `asked` for, whose run just ended with `outcome`, for the next tasks' Brain and for
     /// quick read-only Jev follow-ups. A task the user stopped or declined leaves only a wordless tombstone for the
     /// Brain (ending any earlier follow-up chain) and keeps only its ground-truth send ledger for `"is it sent?"`; one
-    /// that touched a sensitive app keeps only what was asked and a bare outcome.
+    /// that touched a sensitive app, or read the calendar, keeps only what was asked and a bare outcome (`staysInTask`).
     private func remember(_ asked: String, outcome: Outcome, task: Int?, origin: RequestOrigin) {
-        let sensitive = touchedSensitive
+        let sensitive = staysInTask
         let recap: TaskRecap
         switch outcome {
         case .done(let reply):
-            var entry = TaskRecap(request: asked, outcome: "done", origin: origin)
+            // "Which of those is the longest?" asked next needs them read again, so it says that it can be.
+            var entry = TaskRecap(request: asked, outcome: readTheUsersOwn && !touchedSensitive ? Self.doneReading : "done",
+                                  origin: origin)
             if !sensitive {
                 entry.reply = reply
                 entry.app = taskAppName
@@ -1836,6 +1846,9 @@ public actor Pilot {
         lastRun = task.map { ($0, sensitive, origin) }
         if recent.count > Self.recentLimit { recent.removeFirst(recent.count - Self.recentLimit) }
     }
+
+    /// How a task that read the calendar or the reminders ended, for the next ones.
+    static let doneReading = "done (what it read isn't kept: read it again if the task needs it)"
 
     /// The app the task ended in, for the next tasks. A hidden one has no name to tell.
     private var taskAppName: String? { taskApp?.isHiddenApp == true ? nil : taskApp?.name }
@@ -1898,6 +1911,8 @@ public actor Pilot {
         lastAction = nil
         firedRisky = false
         touchedSensitive = false
+        readTheUsersOwn = false
+        hiddenAtStart = Set(ports.hiddenApps.apps.map(\.id))
         ranMemoryCommand = false
         typedSensitive = []
         recipeRun = nil
@@ -1965,6 +1980,8 @@ public actor Pilot {
         ports.hiddenApps.endAllowances()
         if let task, let lastAllowed, lastAllowed.task == task {
             for app in lastAllowed.apps { ports.hiddenApps.allow(app) }
+            // Whatever became of the run that asked (`lastRun` isn't kept for one the Brain couldn't start on).
+            touchedSensitive = true
         }
         lastAllowed = nil
         resumedFromPause = false
@@ -2015,6 +2032,9 @@ public actor Pilot {
         let outcome = await plan(request, isCorrection: isCorrection, isContinuation: isContinuation, preset: preset)
         taskRunning = false
         cancelReminder()
+        // Hidden while it ran, and maybe seen before that: nothing of it is kept, as nothing from before it is
+        // (`forgetRecentTasks`).
+        if ports.hiddenApps.apps.contains(where: { !hiddenAtStart.contains($0.id) }) { touchedSensitive = true }
         await finishConversation(outcome: outcome)
         // Hidden again before anything else can look. What the task saw there stays out of the next ones: it counts as
         // sensitive (`handleHiddenApp`), so no warm session, recap or saved steps come of it.
@@ -2109,7 +2129,7 @@ public actor Pilot {
 
     private func keepableRecipe(_ run: RecipeRun, outcome: Outcome) -> Recipe? {
         guard case .done(let reply) = outcome, venue == .foreground, recipeCleanRun, !firedRisky,
-              !recipeSteps.contains(where: { $0.risky }), !touchedSensitive, typedSensitive.isEmpty,
+              !recipeSteps.contains(where: { $0.risky }), !staysInTask, typedSensitive.isEmpty,
               !userDeclined, !fatalBrainError, appliedSteers.isEmpty, !answeredQuickly, !ranMemoryCommand,
               !(reply != nil && recipeLastActionTurn < turns), !Recipe.asksForAnAnswer(run.request) else { return nil }
         let steps = recipeSteps.map { Recipe.replayable($0, request: run.request) }
@@ -2445,7 +2465,7 @@ public actor Pilot {
             }
             return
         }
-        guard case .done = outcome, turns > 0, venue == .foreground, !touchedSensitive, !ranMemoryCommand, !Task.isCancelled,
+        guard case .done = outcome, turns > 0, venue == .foreground, !staysInTask, !ranMemoryCommand, !Task.isCancelled,
               agentScope == nil,
               sessionGeneration == warmGeneration, let currentSession = session, currentSession.supportsWarmCarryOver,
               sessionTurnsStarted < Self.maxWarmCarryOverTurns,
@@ -2821,7 +2841,7 @@ public actor Pilot {
                                           patient: false, carriedSession: isWarmCarry, emit: emitter)
             if Task.isCancelled {
                 _ = await windowTask
-                return SpeculativeTurn(session: opened, feed: feed, look: nil, looked: nil, mark: mark, effort: nil)
+                return SpeculativeTurn(session: opened, feed: feed, look: nil, looked: looked, mark: mark, effort: nil)
             }
             let window = await windowTask
             let look = looked.map { TurnLook(frame: $0.observation.frame, window: window) }
@@ -2848,6 +2868,7 @@ public actor Pilot {
         if let route, let routedPlan = singleStepPlan(from: route) {
             brainTask.cancel()
             if let spec = await brainTask.value {
+                noteUnused(spec)
                 await spec.feed.cancelAndWait()
                 if spec.feed.failure == nil, await spec.session.isOpen {
                     if isWarmCarry {
@@ -2889,6 +2910,7 @@ public actor Pilot {
             brainTask.cancel()
             var canReuseWarm = false
             if let spec = await brainTask.value {
+                noteUnused(spec)
                 await spec.feed.cancelAndWait()
                 if isWarmCarry, spec.session.supportsPerTurnEffort, spec.feed.failure == nil,
                    await spec.session.isOpen {
@@ -2939,6 +2961,14 @@ public actor Pilot {
         emit(.state(.planning))
         spec.feed.adopt()
         return spec.feed
+    }
+
+    /// The Brain heard of the screen for a turn that isn't used. Its session goes on (for this task, or back to the pool
+    /// for the next), so a sensitive app in that look counts as one the task was in.
+    private func noteUnused(_ turn: SpeculativeTurn) {
+        guard let looked = turn.looked,
+              isSensitive(looked.observation.app, owners: [looked.place.owner, looked.place.app]) else { return }
+        touchedSensitive = true
     }
 
     /// Effort selected for a routed task: Jev's complexity score when present (replacing the "think hard" heuristic),
@@ -4449,6 +4479,8 @@ public actor Pilot {
             return .declined
         }
         try await waitIfPaused()
+        // Before it answers: a refusal may name their calendars too.
+        if command.readsTheUsersOwn { readTheUsersOwn = true }
         do {
             macOutcome = try await mac.perform(command)
         } catch let error as SuperdiveError {
