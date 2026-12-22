@@ -10,13 +10,17 @@ public struct DictationSpot: Sendable, Equatable {
     /// Something is selected there, which typing would replace.
     public var selects: Bool
     public var isSecure: Bool
+    /// In a terminal the caret is the cursor's place in all it has printed: output moves it, not only the user.
+    public var isTerminal: Bool
 
-    public init(pid: Int32, field: UInt? = nil, caret: Int? = nil, selects: Bool = false, isSecure: Bool = false) {
+    public init(pid: Int32, field: UInt? = nil, caret: Int? = nil, selects: Bool = false, isSecure: Bool = false,
+                isTerminal: Bool = false) {
         self.pid = pid
         self.field = field
         self.caret = caret
         self.selects = selects
         self.isSecure = isSecure
+        self.isTerminal = isTerminal
     }
 
     /// The same app and field, as far as both are known.
@@ -27,10 +31,11 @@ public struct DictationSpot: Sendable, Equatable {
     }
 
     /// Whether the user, who said a sentence at `said`, has gone elsewhere: to another app or field, or to a selection that
-    /// wasn't there, which the sentence would replace.
+    /// wasn't there, which the sentence would replace. In a terminal typing goes to the shell's own line, whatever is
+    /// selected.
     public func isElsewhere(than said: DictationSpot) -> Bool {
         guard isSameField(as: said) else { return true }
-        return selects && (!said.selects || caret != said.caret)
+        return !isTerminal && selects && (!said.selects || caret != said.caret)
     }
 }
 
