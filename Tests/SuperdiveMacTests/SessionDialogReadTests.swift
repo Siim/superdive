@@ -25,7 +25,7 @@ import Testing
         #expect(titles.end(in: ["Neu starten", "Ausschalten", "Abbrechen"]) == nil)
         #expect(titles.end(in: ["Shut Down", "Cancel"]) == .shutDown, "English always")
         let pressed = Mutex<[String]>([])
-        func button(_ title: String) -> @Sendable () -> Bool { { pressed.withLock { $0.append(title) }; return true } }
+        @Sendable func button(_ title: String) -> @Sendable () -> Bool { { pressed.withLock { $0.append(title) }; return true } }
         let dialog = MacSessionDialog(buttons: { ["Ausschalten": button("Ausschalten"), "Abbrechen": button("Abbrechen")] }, titles: titles)
         #expect(await dialog.asks() == .shutDown)
         #expect(await dialog.answer(true))
