@@ -72,11 +72,24 @@ public enum AgentAppMatch {
     }
 
     private static func notRunning(_ query: String, apps: [RunningApp]) -> AgentProblem {
-        let isPath = query.contains("/")
-        let start = isPath ? "open -g \(CodingAgentSetup.shellQuoted(query))" : "open -g -a \(CodingAgentSetup.shellQuoted(query))"
+        let missing = query.contains("/") ? "Nothing from \(query) is running." : "\"\(query)\" isn't running."
+        let start = startCommand(for: query).map { "Start it first, for example `\($0)`, then try again." } ?? "Start it first, then try again."
         let running = apps.filter(\.isRegular).map(\.name).sorted().prefix(20).joined(separator: ", ")
-        return AgentProblem("\(isPath ? "Nothing from \(query)" : "\"\(query)\"") is running. Start it first, for example `\(start)`, then "
-                            + "try again. Running now: \(running.isEmpty ? "no apps" : running).")
+        return AgentProblem("\(missing) \(start) Running now: \(running.isEmpty ? "no apps" : running).")
+    }
+
+    /// How to start it behind the user's windows. Nil for a folder or a program without a bundle: `open` shows the one in
+    /// Finder and runs the other in Terminal.
+    private static func startCommand(for query: String) -> String? {
+        guard query.contains("/") else {
+            // A bundle id has at least three parts; "draw.io" is a name.
+            let isBundleID = !query.contains(" ") && query.split(separator: ".", omittingEmptySubsequences: false).count > 2
+            return "open -g \(isBundleID ? "-b" : "-a") \(CodingAgentSetup.shellQuoted(query))"
+        }
+        // A shell doesn't write out a quoted "~".
+        let path = (query as NSString).expandingTildeInPath
+        guard let end = (path + "/").range(of: ".app/")?.upperBound else { return nil }
+        return "open -g \(CodingAgentSetup.shellQuoted(String((path + "/")[..<end].dropLast())))"
     }
 
     // MARK: Ways to match

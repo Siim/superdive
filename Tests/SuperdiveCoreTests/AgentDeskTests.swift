@@ -163,6 +163,20 @@ import Testing
         #expect(host.runs.get().map(\.client) == ["Claude Code", "Codex"])
     }
 
+    @Test(arguments: [("Press OK.", "Your task is running: Press OK. Starting."), ("press OK", "Your task is running: press OK. Starting."),
+                      ("Is it open?", "Your task is running: Is it open? Starting.")])
+    func statusSaysTheTaskWithOneFullStop(words: String, says: String) async throws {
+        host.runsUntilStopped()
+        let client = await connect()
+        await client.call("do", ["task": .string(words)], id: 1)
+        #expect(await soon { host.runs.get().count == 1 })
+        await client.call("status", id: 2)
+        let text = try #require(await client.answer(to: 2)?.toolText)
+        #expect(text.contains(says) && !text.contains(".."))
+        host.released.set(true)
+        _ = await client.answer(to: 1)
+    }
+
     @Test func tasksOfOneClientRunInTheOrderSent() async throws {
         var timing = AgentDesk.Timing.quick
         timing.patience = .seconds(10)

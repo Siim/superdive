@@ -165,9 +165,10 @@ enum AgentSteps {
         guard let kind = Kind(rawValue: action.lowercased().replacingOccurrences(of: "-", with: "_")) else {
             throw problem("there is no action \"\(action.prefix(40))\" (use one of \(names)).")
         }
-        let target = try text("target"), expect = try text("expect")
+        func isBlank(_ text: String) -> Bool { text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        let target = try text("target"), expect = try text("expect").flatMap { isBlank($0) ? nil : $0 }
         func needsTarget() throws(AgentProblem) -> String {
-            guard let target, !target.trimmingCharacters(in: .whitespaces).isEmpty else {
+            guard let target, !isBlank(target) else {
                 throw problem("`target` is missing: say what to click as it looks on screen.")
             }
             return target
