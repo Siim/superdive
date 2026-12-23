@@ -9,6 +9,7 @@ import struct SuperdiveCore.LocalVisionModelPreset
 import struct SuperdiveCore.LocalVisionModelProgress
 import struct SuperdiveCore.LocalVisionSettings
 import enum SuperdiveCore.ReflexBackend
+import enum SuperdiveCore.StartupVisionPromptPolicy
 
 /// Live observable state for on-device Apple Silicon (MLX) vision models and local Ollama detection.
 ///
@@ -404,11 +405,11 @@ struct VisionModelPromptView: View {
                 .accessibilityHidden(true)
 
             VStack(alignment: .leading, spacing: 6) {
-                Text("Local Vision for Instant Control")
+                Text("Local Vision on This Mac")
                     .font(.title2.weight(.semibold))
                     .fixedSize(horizontal: false, vertical: true)
 
-                Text("Superdive runs directly on Apple Silicon — fast UI clicks, zero cloud screenshot uploads, and no Jev API key needed.")
+                Text("Finding controls and checking steps happens on this Mac, with no Jev key. When your Brain (Claude Code, Codex or Antigravity) plans a task, it still gets a screenshot.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -453,7 +454,7 @@ struct VisionModelPromptView: View {
                     badgeText: "Recommended",
                     badgeTone: .accent,
                     specText: "\(LocalVisionModelPreset.qwen3VL4B.shortName) · \(unifiedSizeLabel)",
-                    description: "One compact model for clicking, verifying steps, and instant 1–3 step commands. Fast and light on memory.",
+                    description: "One compact model for finding controls, checking steps and planning 1–3 step commands. Lighter on memory.",
                     isSelected: selectedProfile == .unified,
                     isInstalled: visionState.areReady(modelIDs(for: .unified)),
                     isDownloadingThisCard: isDownloading && activeProfileForDownload == .unified,
@@ -463,10 +464,10 @@ struct VisionModelPromptView: View {
 
                 ProfileOptionCard(
                     title: "Dual-Model Turbo",
-                    badgeText: systemRAMGB >= 24 ? "Great fit for your \(systemRAMGB) GB Mac" : "Best with 24 GB+ RAM",
-                    badgeTone: systemRAMGB >= 24 ? .positive : .neutral,
+                    badgeText: StartupVisionPromptPolicy.dualTurboNote(systemRAMGB: systemRAMGB),
+                    badgeTone: StartupVisionPromptPolicy.fitsDualTurbo(systemRAMGB: systemRAMGB) ? .positive : .neutral,
                     specText: "\(LocalVisionModelPreset.gemma4E2B.shortName) + \(LocalVisionModelPreset.qwen3VL4B.shortName) · \(dualTurboSizeLabel)",
-                    description: "Ultra-fast ~150 ms screen reflexes plus dedicated precision UI grounding.",
+                    description: "A small model for quick screen checks plus a larger one for finding controls.",
                     isSelected: selectedProfile == .dualTurbo,
                     isInstalled: visionState.areReady(modelIDs(for: .dualTurbo)),
                     isDownloadingThisCard: isDownloading && activeProfileForDownload == .dualTurbo,
@@ -805,7 +806,7 @@ struct VisionModelPromptView: View {
         if ids.count > 1 && installedCount > 0 && installedCount < ids.count {
             return "\(installedCount) of \(ids.count) models already cached — only the missing model downloads."
         }
-        return "Downloads once and stays private on your Mac."
+        return "Downloads once from Hugging Face and stays on your Mac."
     }
 
     private var readySubtitle: String {

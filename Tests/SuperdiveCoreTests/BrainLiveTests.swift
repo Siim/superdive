@@ -38,7 +38,7 @@ struct BrainLiveTests {
 
     @Test func claudeCodeColdAndWarm() async throws {
         let brain = ClaudeCodeBrain(model: "claude-sonnet-5-5", effort: "low", runner: Self.runner)
-        guard await Self.ready(brain) else { return }
+        guard await Self.ready(brain) else { try skipLive("\(brain.kind.label) isn't ready") }
         let (cold, coldTime) = try await Self.timed(brain)
         Self.show("Claude Code cold (warm spare used: \(await brain.lastPlanUsedWarmSpare))", cold, coldTime)
         for round in 1...2 {
@@ -81,11 +81,11 @@ struct BrainLiveTests {
     /// Streams turn 1 on the warm spare, then a re-plan on the same process.
     @Test func claudeCodeSession() async throws {
         let brain = ClaudeCodeBrain(model: "claude-sonnet-5-5", effort: "low", runner: Self.runner)
-        guard await Self.ready(brain) else { return }
+        guard await Self.ready(brain) else { try skipLive("\(brain.kind.label) isn't ready") }
         await brain.prewarm()
         try await Task.sleep(for: .seconds(3)) // let the spare boot
         let session = try await brain.openSession()
-        print("[live] session on warm spare: \(session.usedWarmSpare)")
+        #expect(session.usedWarmSpare)
         let first = try await Self.timedTurn(session, BrainRequest(task: Self.task), label: "Claude session turn 1")
         #expect(first.contains { if case .step(let step) = $0 { step.kind == .openApp } else { false } })
         #expect(first.last.map { if case .end = $0 { true } else { false } } == true)
@@ -108,7 +108,7 @@ struct BrainLiveTests {
     @Test(arguments: [false, true])
     func claudeCodeSessionSurvivesADroppedTurn(atOnce: Bool) async throws {
         let brain = ClaudeCodeBrain(model: "claude-sonnet-5-5", effort: "low", runner: Self.runner, keepsWarmSpare: false)
-        guard await Self.ready(brain) else { return }
+        guard await Self.ready(brain) else { try skipLive("\(brain.kind.label) isn't ready") }
         let session = try await brain.openSession()
         let started = ContinuousClock.now
         let feed = TurnFeed.streaming(session.turn(BrainRequest(
@@ -197,7 +197,7 @@ struct BrainLiveTests {
     /// Turn 1 with a screenshot on the prewarmed spare thread, then a re-plan on the same thread.
     @Test func codexSession() async throws {
         let brain = CodexBrain(model: "gpt-6-sol", effort: "low", runner: Self.runner)
-        guard await Self.ready(brain) else { return }
+        guard await Self.ready(brain) else { try skipLive("\(brain.kind.label) isn't ready") }
         #expect(try await brain.usesAppServer())
         let warming = ContinuousClock.now
         await brain.prewarm()
@@ -207,6 +207,7 @@ struct BrainLiveTests {
         let session = try await brain.openSession()
         print("[live] Codex session opened in \(Self.ms(ContinuousClock.now - opening)) ms "
               + "(warm spare: \(await brain.lastPlanUsedWarmSpare))")
+        #expect(await brain.lastPlanUsedWarmSpare)
         let screen = Observation(frame: BrainClaudeSessionTests.pngFrame(width: 1600, height: 1000),
                                  app: AppInfo(name: "Finder", bundleID: "com.apple.finder"))
         let (first, firstStep, _, usage) = try await Self.timedTurn(session, BrainRequest(task: Self.task, observation: screen),
@@ -242,7 +243,7 @@ struct BrainLiveTests {
     @Test(arguments: [false, true])
     func codexSessionSurvivesADroppedTurn(atOnce: Bool) async throws {
         let brain = CodexBrain(model: "gpt-6-sol", effort: "low", runner: Self.runner)
-        guard await Self.ready(brain) else { return }
+        guard await Self.ready(brain) else { try skipLive("\(brain.kind.label) isn't ready") }
         let session = try await brain.openSession()
         let started = ContinuousClock.now
         let feed = TurnFeed.streaming(session.turn(BrainRequest(
@@ -289,7 +290,7 @@ struct BrainLiveTests {
     /// call. Then, on the same thread, today's date comes from the environment context.
     @Test func codexSessionCallsNoToolAndKnowsTheDate() async throws {
         let brain = CodexBrain(model: "gpt-6-sol", effort: "low", runner: Self.runner)
-        guard await Self.ready(brain) else { return }
+        guard await Self.ready(brain) else { try skipLive("\(brain.kind.label) isn't ready") }
         let session = try await brain.openSession()
         let tempting = try await Self.timedTurn(session, BrainRequest(
             task: "open TextEdit and type the current date and time, exactly as it is right now"),
@@ -346,7 +347,7 @@ struct BrainLiveTests {
     /// Targets: turn 1 first step ~2 s, re-plan ~1.5 s, baseline input ~10k tokens.
     @Test func codexSessionOnTheRealScreen() async throws {
         let brain = CodexBrain(model: "gpt-6-sol", effort: "low", runner: Self.runner)
-        guard await Self.ready(brain) else { return }
+        guard await Self.ready(brain) else { try skipLive("\(brain.kind.label) isn't ready") }
         #expect(try await brain.usesAppServer())
         let screen = try Self.realScreen()
         let warming = ContinuousClock.now
@@ -429,7 +430,7 @@ struct BrainLiveTests {
 
     /// Tries every suggested model: an account may not offer all of them.
     @Test func codex() async throws {
-        guard await Self.ready(CodexBrain(runner: Self.runner)) else { return }
+        guard await Self.ready(CodexBrain(runner: Self.runner)) else { try skipLive("Codex isn't ready") }
         var planned = 0
         for model in BrainFactory.suggestedModels(for: .codex) {
             let brain = CodexBrain(model: model, effort: "low", runner: Self.runner)
@@ -447,7 +448,7 @@ struct BrainLiveTests {
 
     @Test func antigravity() async throws {
         let brain = AntigravityBrain(model: "flash", runner: Self.runner)
-        guard await Self.ready(brain) else { return }
+        guard await Self.ready(brain) else { try skipLive("\(brain.kind.label) isn't ready") }
         let (plan, latency) = try await Self.timed(brain)
         Self.show("Antigravity flash", plan, latency)
         #expect(plan.steps.contains { $0.kind == .openApp })

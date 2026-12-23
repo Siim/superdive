@@ -43,6 +43,7 @@ struct SystemLiveTests {
     }
 
     @Test func calculatorEndToEnd() async throws {
+        try await LiveMac.requireCalculatorIsNotOpen()
         let hands = self.hands
         let userPointer = CGEventHands.cursorLocation()
         defer {
@@ -199,9 +200,12 @@ struct SystemLiveTests {
         }
     }
 
-    @Test func permissionsAndCatalog() async {
+    @Test func permissionsAndCatalog() async throws {
         let statuses = Permissions.statuses()
-        log("permissions: " + Permission.allCases.map { "\($0.rawValue)=\(statuses[$0]!.rawValue)" }.joined(separator: ", "))
+        log("permissions: " + Permission.allCases.map { "\($0.rawValue)=\(statuses[$0]?.rawValue ?? "?")" }.joined(separator: ", "))
+        #expect(Set(statuses.keys) == Set(Permission.allCases))
+        #expect((statuses[.accessibility] == .granted) == AXIsProcessTrusted())
+        #expect((statuses[.screenRecording] == .granted) == CGPreflightScreenCaptureAccess())
         let start = ContinuousClock.now
         let names = await InstalledApps().appNames()
         log("InstalledApps: \(names.count) names in \(ContinuousClock.now - start); first: \(names.prefix(5).joined(separator: ", "))")

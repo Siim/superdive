@@ -5,7 +5,7 @@ import Synchronization
 import Testing
 @testable import SuperdiveMac
 
-// StopWatch, TalkShortcut and AutoResume come from the AppUIShared*.swift symlinks (Sources/Superdive/Logic).
+// StopWatch and AutoResume come from the AppUIShared*.swift symlinks (Sources/Superdive/Logic).
 
 @Suite struct AppStopControlsTests {
     private let start = ContinuousClock.now
@@ -81,11 +81,18 @@ import Testing
         #expect(stop.contains("onStop?()"))
     }
 
-    @Test func theTalkShortcutListensThenSendsAndNeverStopsOrDiscards() {
-        #expect(TalkShortcut.action(micLive: false, taskActive: false) == .listen, "a new request")
-        #expect(TalkShortcut.action(micLive: true, taskActive: false) == .send, "the request being dictated goes at once")
-        #expect(TalkShortcut.action(micLive: false, taskActive: true) == .correct, "the task pauses for a correction")
-        #expect(TalkShortcut.action(micLive: true, taskActive: true) == .send, "the correction goes; the task isn't stopped")
+    /// The hand on the mouse reaches the card: the monitor watches only while one counts down, and what it hears turns the
+    /// review into one that waits, without answering or pausing.
+    @Test func aStoppedCountdownIsWiredFromTheMonitorToTheCard() throws {
+        let live = try AppSource("Sources/Superdive/Session/LiveSessionController.swift")
+        #expect(live.text.contains("monitor.onStoppedCountdown = { [weak self] in Task { @MainActor in self?.stopCountdown() } }"))
+        let update = try #require(live.body(of: "private func updateMonitor()"))
+        #expect(update.contains("monitor.countingDown = reviewing != nil && countdownReview != nil"))
+        let stop = try #require(live.body(of: "func stopCountdown()"))
+        #expect(stop.contains("review = held"))
+        #expect(stop.contains("confirmMode = .explicit"))
+        #expect(stop.contains("hud?.stopCountdown()"))
+        for never in ["answer(", "pause()", "takeOver", "gate."] { #expect(!stop.contains(never), "\(never)") }
     }
 }
 
@@ -187,6 +194,18 @@ import Testing
         on.autoResumeSeconds = 5
         let saved = try JSONDecoder().decode(AppPreferences.self, from: JSONEncoder().encode(on))
         #expect(saved.autoResume && saved.autoResumeSeconds == 5)
+    }
+
+    @Test func answeringCardsByVoiceIsOnUnlessTurnedOff() throws {
+        #expect(AppPreferences().voiceReviews)
+        // Preferences saved before the setting existed, or that can't be read, keep the default and lose nothing else.
+        for json in [#"{"showDebugStrip": true}"#, #"{"showDebugStrip": true, "voiceReviews": "maybe"}"#] {
+            let older = try JSONDecoder().decode(AppPreferences.self, from: Data(json.utf8))
+            #expect(older.voiceReviews && older.showDebugStrip)
+        }
+        var off = AppPreferences()
+        off.voiceReviews = false
+        #expect(try JSONDecoder().decode(AppPreferences.self, from: JSONEncoder().encode(off)).voiceReviews == false)
     }
 
     @Test func thePausedStripCountsDown() {
@@ -328,7 +347,7 @@ import Testing
     @Test func hudNeverCountsDownOnSensitiveReviewAndMasksReplies() {
         let session = HUDTestSession()
         session.confirmMode = .countdown(.seconds(5))
-        let hud = HUDModel(session: session, settings: SettingsStore(defaults: UserDefaults(suiteName: "superdive.tests.sensitive.\(UUID().uuidString)")!))
+        let hud = HUDModel(session: session, settings: SettingsStore(defaults: MemoryDefaults(suiteName: "superdive.tests.sensitive.\(UUID().uuidString)")!))
         let step = Step(kind: .type, text: "email the card number 4111 1111 1111 1111")
         [PilotEvent.state(.routing), .state(.acting), .confirm(step), .state(.confirming)].forEach(hud.apply)
         #expect(hud.phase == .needsYou)
@@ -358,8 +377,7 @@ import Testing
         let watch = ScreenLockWatch.start(every: .milliseconds(2), isLocked: {
             states.withLock { list in list.count > 1 ? list.removeFirst() : list[0] }
         }, onLock: { heard.withLock { $0 += 1 } })
-        for _ in 0..<200 where states.withLock({ $0.count }) > 1 { try? await Task.sleep(for: .milliseconds(5)) }
-        try? await Task.sleep(for: .milliseconds(20))
+        _ = await Starved.eventually { heard.withLock { $0 } == 2 }
         watch.cancel()
         #expect(heard.withLock { $0 } == 2)
     }

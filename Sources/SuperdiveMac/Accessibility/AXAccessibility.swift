@@ -28,6 +28,9 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
         "com.operasoftware.Opera", "ai.perplexity.comet", "company.thebrowser.dia",
     ]
 
+    /// The apps the user hides from Superdive. Nothing of theirs is read: not their focused element and window
+    /// (`focusedAppElement`), not what is under a point (`elementAtPosition`), not their status items (`readExtras`).
+    let hidden: HiddenApps
     public let messagingTimeout: Float
     /// Wall-clock budget for `summary` and `lookalikes` walks.
     public let walkDeadline: Duration
@@ -111,7 +114,9 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
         case skip
     }
 
-    public init(messagingTimeout: Float = 0.12, registrySnapshots: Int = 64, walkDeadline: Duration = .milliseconds(80)) {
+    public init(messagingTimeout: Float = 0.12, registrySnapshots: Int = 64, walkDeadline: Duration = .milliseconds(80),
+                hidden: HiddenApps = .shared) {
+        self.hidden = hidden
         self.messagingTimeout = messagingTimeout
         self.walkDeadline = walkDeadline
         registry = ElementRegistry(capacity: registrySnapshots)
@@ -154,16 +159,140 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
     }
 
     /// `focusedElement` leaves password fields out, so it can't tell one from no focus at all: this can.
+    ///
+    /// The one read in a hidden app: the user dictates into it themselves, and what this says (a password field or not,
+    /// the character before the caret, a terminal or not) only decides here, on this Mac, how their words are put in.
     public func dictationTarget() async -> DictationTarget? {
         await onQueue {
-            guard let focused = self.focusedAXElement(), !AX.isOwnProcess(focused) else { return nil }
+            guard let focused = self.focusedAXElement(forDictation: true), !AX.isOwnProcess(focused) else {
+                // Some terminals tell Accessibility nothing of what is in them.
+                guard Self.isTerminal(owner: self.keyboardPID().flatMap { self.ownerBundleID(pid: $0) }, label: nil) else { return nil }
+                return DictationTarget(isSecure: false, caret: .unknown, isTerminal: true)
+            }
             guard Self.isSecure(focused) != true else { return DictationTarget(isSecure: true, caret: .unknown) }
+            let isTerminal = Self.isTerminal(owner: self.ownerBundleID(of: focused),
+                                             label: self.label(focused, info: AXNodeInfo(focused)))
             guard let text = AX.string(AX.attribute(focused, AX.value)),
                   let selection = AX.range(AX.attribute(focused, AX.selectedTextRange)) else {
-                return DictationTarget(isSecure: false, caret: .unknown)
+                return DictationTarget(isSecure: false, caret: .unknown, isTerminal: isTerminal)
             }
-            return DictationTarget(isSecure: false, caret: DictationTarget.caret(in: text, at: selection.location))
+            return DictationTarget(isSecure: false, caret: DictationTarget.caret(in: text, at: selection.location),
+                                   place: Self.place(in: focused, at: selection.location), isTerminal: isTerminal)
         }
+    }
+
+    static func isTerminal(owner: String?, label: @autoclosure () -> String?) -> Bool {
+        owner.map(DictatingField.terminals.contains) == true || SafetyRules.isEditorTerminal(label: label(), owner: owner)
+    }
+
+    /// In a hidden app too, as `dictationTarget`: it says only which app and field, not what is in them.
+    public func dictationSpot() async -> DictationSpot? {
+        await onQueue {
+            let secureInput = IsSecureEventInputEnabled()
+            guard let pid = self.keyboardPID() else { return nil }
+            // The field may be another process's than the keyboard's app: Safari's pages have their own.
+            guard pid != AX.ownPID, let focused = self.focusedAXElement(forDictation: true) else {
+                return DictationSpot(pid: pid, isSecure: secureInput)
+            }
+            let selection = AX.range(AX.attribute(focused, AX.selectedTextRange))
+            let isTerminal = Self.isTerminal(owner: self.ownerBundleID(of: focused),
+                                             label: self.label(focused, info: AXNodeInfo(focused)))
+            return DictationSpot(pid: pid, field: CFHash(focused), caret: selection?.location, selects: (selection?.length ?? 0) > 0,
+                                 isSecure: secureInput || Self.isSecure(focused) == true, isTerminal: isTerminal)
+        }
+    }
+
+    /// On `queue`: the process keys go to, Superdive itself while its text field has the keyboard.
+    private func keyboardPID() -> pid_t? {
+        AX.element(AX.attribute(systemWide, AX.cfFocusedApplication)).flatMap { AX.pid($0) }
+            ?? frontPID
+    }
+
+    private var frontPID: pid_t? { NSWorkspace.shared.frontmostApplication?.processIdentifier }
+
+    // MARK: Dictated text
+
+    /// The focused field's text and selection, for telling whether something dictated still stands there.
+    private struct FocusedText {
+        let element: AXUIElement
+        let value: String
+        let selection: CFRange
+        let caret: DictationPlace
+    }
+
+    /// On `queue`. Fails with why the text can't be told.
+    private func focusedText() -> Result<FocusedText, DictationRefusal> {
+        guard !IsSecureEventInputEnabled() else { return .failure(.secure) }
+        guard let focused = focusedAXElement(), let secure = Self.isSecure(focused) else { return .failure(.unreadable) }
+        guard !secure else { return .failure(.secure) }
+        guard let value = AX.string(AX.attribute(focused, AX.value)),
+              let selection = AX.range(AX.attribute(focused, AX.selectedTextRange)),
+              let caret = Self.place(in: focused, at: selection.location) else { return .failure(.unreadable) }
+        return .success(FocusedText(element: focused, value: value, selection: selection, caret: caret))
+    }
+
+    private enum DictationRefusal: Error {
+        case unreadable, secure
+
+        var standing: DictationStanding { self == .secure ? .secure : .unreadable }
+    }
+
+    private static func place(in element: AXUIElement, at location: Int) -> DictationPlace? {
+        AX.pid(element).map { DictationPlace(pid: $0, field: CFHash(element), location: location) }
+    }
+
+    public func dictatedStanding(of piece: DictatedPiece) async -> DictationStanding {
+        guard piece.place != nil else { return isSecureInputActive() ? .secure : .unreadable }
+        return await onQueue {
+            switch self.focusedText() {
+            case .failure(let why): why.standing
+            case .success(let text):
+                text.selection.length == 0 && piece.stands(in: text.value, caret: text.caret) ? .stands : .changed
+            }
+        }
+    }
+
+    public func selectDictated(_ piece: DictatedPiece) async -> DictationStanding {
+        guard let start = piece.place, let end = piece.end, end.location > start.location else { return .unreadable }
+        let asked = await onQueue { () -> DictationStanding in
+            switch self.focusedText() {
+            case .failure(let why): return why.standing
+            case .success(let text):
+                guard text.selection.length == 0, piece.stands(in: text.value, caret: text.caret) else { return .changed }
+                return Self.select(start.location..<end.location, in: text.element) ? .stands : .unreadable
+            }
+        }
+        guard asked == .stands else { return asked }
+        // Browsers take a selection a moment later, and some editors say yes and don't: it counts once it reads back.
+        for _ in 0..<20 {
+            if await onQueue({ self.isSelected(piece) }) { return .stands }
+            try? await Task.sleep(for: .milliseconds(15))
+        }
+        await deselectDictated(piece)
+        return .unreadable
+    }
+
+    public func deselectDictated(_ piece: DictatedPiece) async {
+        await onQueue {
+            guard let end = piece.end, let text = try? self.focusedText().get(), Self.selection(of: text, is: piece) else { return }
+            _ = Self.select(end.location..<end.location, in: text.element)
+        }
+    }
+
+    /// On `queue`: exactly `piece` is selected, by its place and by the selected text itself.
+    private func isSelected(_ piece: DictatedPiece) -> Bool {
+        guard let text = try? focusedText().get(), Self.selection(of: text, is: piece),
+              let selected = AX.string(AX.attribute(text.element, AX.selectedText)) else { return false }
+        return DictatedPiece.same(selected, piece.text)
+    }
+
+    private static func selection(of text: FocusedText, is piece: DictatedPiece) -> Bool {
+        text.caret == piece.place && text.selection.length == piece.text.utf16.count
+    }
+
+    private static func select(_ range: Range<Int>, in element: AXUIElement) -> Bool {
+        guard let value = AX.makeRange(location: range.lowerBound, length: range.count) else { return false }
+        return AXUIElementSetAttributeValue(element, AX.selectedTextRange as CFString, value) == .success
     }
 
     /// How many items the focused list, outline, table or icon view has selected (Finder's files), nil when unknown. The
@@ -218,12 +347,20 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
         return await onQueue { self.walkFocusedWindow(limit: limit) }
     }
 
+    /// Also a hidden app's: it is what the Pilot and Hands ask `HiddenApps` about before they act there.
     public func windowOwner(at point: CGPoint) async -> String? {
         guard point.x.isFinite, point.y.isFinite else { return nil }
         guard let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) else {
             return nil
         }
         return Self.windowOwnerPID(at: point, inCFWindows: windows, excluding: AX.ownPID).flatMap { self.ownerBundleID(pid: $0) }
+    }
+
+    public func ownersOnTop() async -> [String] {
+        let server = LiveWindowServer(hidden: hidden)
+        guard let front = server.frontmostPID() else { return [] }
+        return WindowsOnTop.pids(in: server.onScreenWindows(), front: front, own: AX.ownPID)
+            .compactMap { ownerBundleID(pid: $0) }
     }
 
     public func isSecureInputActive() -> Bool {
@@ -286,7 +423,8 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
         return await onQueue {
             let deadline = ContinuousClock.now + Self.scrollPaneDeadline
             guard let found = self.findScrollArea(at: point, deadline: deadline) else { return nil }
-            return ScrollPane(position: found.position, holdsFocus: self.focusIsInside(found.area, deadline: deadline))
+            let height = AX.frame(origin: AX.attribute(found.area, AX.position), extent: AX.attribute(found.area, AX.size))?.height
+            return ScrollPane(position: found.position, holdsFocus: self.focusIsInside(found.area, deadline: deadline), height: height)
         }
     }
 
@@ -422,6 +560,7 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
     /// Cached by immutable bundle path so filesystem probes never repeat on the serial AX queue.
     static func preparationAttributes(bundleID: String?, bundleURL: URL?) -> [String] {
         guard let bundleURL else {
+            if AppClassifier.isKnownElectron(bundleID) { return ["AXManualAccessibility", "AXEnhancedUserInterface"] }
             if let bundleID, chromiumBundleIDs.contains(bundleID) {
                 return ["AXEnhancedUserInterface"]
             }
@@ -432,7 +571,7 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
             return cached
         }
         let result: [String]
-        if isElectron(bundleURL: bundleURL) {
+        if AppClassifier.isKnownElectron(bundleID) || isElectron(bundleURL: bundleURL) {
             result = ["AXManualAccessibility", "AXEnhancedUserInterface"]
         } else if let bundleID, chromiumBundleIDs.contains(bundleID) {
             result = ["AXEnhancedUserInterface"]
@@ -464,10 +603,11 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
         return false
     }
 
-    func focusedAppElement() -> AXUIElement? {
+    /// The app the keyboard is in, for reading it. Nil for a hidden one, but `forDictation`.
+    func focusedAppElement(forDictation: Bool = false) -> AXUIElement? {
         if let app = AX.element(AX.attribute(systemWide, AX.cfFocusedApplication)), let pid = AX.pid(app),
            pid != AX.ownPID {
-            if isCircuitOpen(for: pid) { return nil }
+            if isCircuitOpen(for: pid) || (!forDictation && hidden.hides(pid: pid)) { return nil }
             prepare(pid)
             AXUIElementSetMessagingTimeout(app, messagingTimeout)
             return app
@@ -475,17 +615,16 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
         // When Superdive's non-activating HUD panel holds key focus (`KeepFocusMode.automatic`),
         // `AXFocusedApplication` is Superdive while `NSWorkspace.shared.frontmostApplication` remains the
         // target app. Fall through to the frontmost app (still returning nil if Superdive itself is frontmost).
-        guard let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier,
-              pid != AX.ownPID else { return nil }
-        if isCircuitOpen(for: pid) { return nil }
+        guard let pid = frontPID, pid != AX.ownPID else { return nil }
+        if isCircuitOpen(for: pid) || (!forDictation && hidden.hides(pid: pid)) { return nil }
         prepare(pid)
         return appElement(pid)
     }
 
     /// The focused element, asked of the focused app (never Superdive): the system-wide focused element would be
     /// Superdive's own when its panel took the keyboard meanwhile, read off the main thread.
-    private func focusedAXElement() -> AXUIElement? {
-        guard let app = focusedAppElement(),
+    private func focusedAXElement(forDictation: Bool = false) -> AXUIElement? {
+        guard let app = focusedAppElement(forDictation: forDictation),
               let focused = AX.element(AX.attribute(app, AX.focusedUIElement)),
               !AX.isOwnProcess(focused) else { return nil }
         return focused
@@ -499,6 +638,7 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
         }
         let running = pid.flatMap { NSRunningApplication(processIdentifier: $0) } ?? NSWorkspace.shared.frontmostApplication
         guard let running else { return nil }
+        if hidden.hides(pid: running.processIdentifier) { return .hiddenApp(pid: running.processIdentifier) }
         let name = running.localizedName ?? running.bundleURL?.deletingPathExtension().lastPathComponent ?? "App"
         return AppInfo(name: name, bundleID: running.bundleIdentifier, pid: running.processIdentifier,
                        ownerBundleID: ownerBundleID(pid: running.processIdentifier))
@@ -714,6 +854,21 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
         return displays.prefix(Int(count)).map(CGDisplayBounds)
     }
 
+    /// Whether `element` is a hidden app's.
+    func isHidden(_ element: AXUIElement) -> Bool {
+        guard hidden.isActive, let pid = AX.pid(element) else { return false }
+        return hidden.hides(pid: pid)
+    }
+
+    /// The processes keys go to: the app in front, and the one whose panel took the keyboard without coming to the front
+    /// (a password manager's quick search).
+    func keyboardPIDs() async -> Set<pid_t> {
+        await onQueue {
+            let focused = AX.element(AX.attribute(self.systemWide, AX.cfFocusedApplication)).flatMap(AX.pid)
+            return Set([focused, NSWorkspace.shared.frontmostApplication?.processIdentifier].compactMap { $0 })
+        }
+    }
+
     private func elementAtPosition(_ point: CGPoint) -> AXUIElement? {
         guard point.x.isFinite, point.y.isFinite else { return nil }
         // The displays first, so the window list is read as close to the hit-test as can be. Without it, whether
@@ -726,14 +881,14 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
         case .systemWide:
             root = systemWide
         case .application(let pid):
-            guard pid > 0, pid != AX.ownPID, !isCircuitOpen(for: pid) else { return nil }
+            guard pid > 0, pid != AX.ownPID, !isCircuitOpen(for: pid), !hidden.hides(pid: pid) else { return nil }
             root = appElement(pid)
         case .skip:
             return nil
         }
         var raw: AXUIElement?
         guard AXUIElementCopyElementAtPosition(root, Float(point.x), Float(point.y), &raw) == .success,
-              let hit = raw, !AX.isOwnProcess(hit), !isCircuitOpen(for: hit) else { return nil }
+              let hit = raw, !AX.isOwnProcess(hit), !isCircuitOpen(for: hit), !isHidden(hit) else { return nil }
         return hit
     }
 
@@ -1203,7 +1358,7 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
                   let known = registry.value(snapshot: found.snapshot, id: found.id) else { return [] }
             live = known
         }
-        guard ContinuousClock.now < deadline, !isCircuitOpen(for: live) else { return [] }
+        guard ContinuousClock.now < deadline, !isCircuitOpen(for: live), !isHidden(live) else { return [] }
 
         // Ancestors up to the window: start near the element (siblings, cousins) and widen to the window if time allows.
         var ancestors: [AXUIElement] = []
@@ -1277,9 +1432,12 @@ public struct ScrollPane: Sendable, Equatable {
     public var position: Double?
     /// Whether the keyboard focus is in it, so Home, End and cmd+arrow reach it.
     public var holdsFocus: Bool
+    /// How much of it shows; nil when it can't be read.
+    public var height: CGFloat?
 
-    public init(position: Double?, holdsFocus: Bool) {
+    public init(position: Double?, holdsFocus: Bool, height: CGFloat? = nil) {
         self.position = position
         self.holdsFocus = holdsFocus
+        self.height = height
     }
 }

@@ -46,14 +46,14 @@ import Testing
 
     @Test func aMacOSShortcutIsAConflict() {
         var askedCarbon = false
-        let problem = ShortcutCheck.problem(space(Shortcut.Modifier.control), other: .type, otherName: "Type",
+        let problem = ShortcutCheck.problem(space(Shortcut.Modifier.control), others: [(.type, "Type")],
                                             system: Self.mac) { askedCarbon = true; return true }
         #expect(problem == "⌃Space is a macOS shortcut. Pick another, or turn it off in System Settings › Keyboard › Keyboard Shortcuts.")
         #expect(!askedCarbon, "a system shortcut is refused before trying to register it")
     }
 
     @Test func theOtherSlotsShortcutIsAConflict() {
-        let problem = ShortcutCheck.problem(.type, other: .type, otherName: "Type", system: Self.mac) { true }
+        let problem = ShortcutCheck.problem(.type, others: [(.type, "Type")], system: Self.mac) { true }
         #expect(problem == "⌥⇧Space is already the Type shortcut.")
     }
 
@@ -63,10 +63,10 @@ import Testing
     @Test func sameKeysUnderAnotherLabelAndModifiedEscapeAreRefused() {
         let typeK = Shortcut(keyCode: 40, modifiers: Shortcut.Modifier.control | Shortcut.Modifier.option, key: "K")
         let relabelled = Shortcut(keyCode: 40, modifiers: typeK.modifiers, key: "Ķ")
-        #expect(ShortcutCheck.problem(relabelled, other: typeK, otherName: "Type", system: Self.mac) { true }
+        #expect(ShortcutCheck.problem(relabelled, others: [(typeK, "Type")], system: Self.mac) { true }
                 == "⌃⌥Ķ is already the Type shortcut.")
         let escape = Shortcut(keyCode: 53, modifiers: Shortcut.Modifier.option, key: "Esc")
-        #expect(ShortcutCheck.problem(escape, other: .type, otherName: "Type", system: Self.mac) { true }
+        #expect(ShortcutCheck.problem(escape, others: [(.type, "Type")], system: Self.mac) { true }
                 == "Escape is for stopping a task. Pick another key.")
     }
 
@@ -76,25 +76,25 @@ import Testing
         var preferences = AppPreferences()
         let k = Shortcut(keyCode: 40, modifiers: Shortcut.Modifier.control | Shortcut.Modifier.option, key: "K")
         preferences.typeShortcut = k
-        #expect(ShortcutCheck.problem(k, talk: true, in: preferences, system: Self.mac) { true }
+        #expect(ShortcutCheck.problem(k, slot: .talk, in: preferences, system: Self.mac) { true }
                 == "⌃⌥K is already the Type shortcut.")
-        #expect(ShortcutCheck.problem(k, talk: false, in: preferences, system: Self.mac) { true } == nil,
+        #expect(ShortcutCheck.problem(k, slot: .type, in: preferences, system: Self.mac) { true } == nil,
                 "Type may keep its own keys")
-        #expect(ShortcutCheck.problem(.talk, talk: false, in: preferences, system: Self.mac) { true }
+        #expect(ShortcutCheck.problem(.talk, slot: .type, in: preferences, system: Self.mac) { true }
                 == "⌥Space is already the Talk shortcut.")
         // The macOS and app-menu rules apply to both slots.
-        #expect(ShortcutCheck.problem(space(Shortcut.Modifier.control), talk: true, in: preferences, system: Self.mac) { true }?
+        #expect(ShortcutCheck.problem(space(Shortcut.Modifier.control), slot: .talk, in: preferences, system: Self.mac) { true }?
                     .contains("is a macOS shortcut") == true)
         let paste = Shortcut(keyCode: 9, modifiers: Shortcut.Modifier.command, key: "V")
-        #expect(ShortcutCheck.problem(paste, talk: false, in: preferences, system: Self.mac) { true }?
+        #expect(ShortcutCheck.problem(paste, slot: .type, in: preferences, system: Self.mac) { true }?
                     .contains("is a menu shortcut in apps") == true)
     }
 
     @Test func anotherAppsShortcutIsAConflict() {
         let taken = Shortcut(keyCode: 40, modifiers: Shortcut.Modifier.control | Shortcut.Modifier.option, key: "K")
-        #expect(ShortcutCheck.problem(taken, other: .type, otherName: "Type", system: Self.mac) { false }
+        #expect(ShortcutCheck.problem(taken, others: [(.type, "Type")], system: Self.mac) { false }
                 == "⌃⌥K is taken by another app.")
-        #expect(ShortcutCheck.problem(taken, other: .type, otherName: "Type", system: Self.mac) { true } == nil)
+        #expect(ShortcutCheck.problem(taken, others: [(.type, "Type")], system: Self.mac) { true } == nil)
     }
 
     /// ⌘V, ⌘C, ⌘W, ⌘Q and ⌘⇧Z aren't in macOS's list and RegisterEventHotKey takes them, so only this check stops a
@@ -103,7 +103,7 @@ import Testing
     func anAppMenuShortcutIsAConflict(keyCode: Int, key: String) {
         var askedCarbon = false
         let shortcut = Shortcut(keyCode: UInt32(keyCode), modifiers: Shortcut.Modifier.command, key: key)
-        let problem = ShortcutCheck.problem(shortcut, other: .type, otherName: "Type", system: Self.mac) {
+        let problem = ShortcutCheck.problem(shortcut, others: [(.type, "Type")], system: Self.mac) {
             askedCarbon = true
             return true
         }
@@ -118,8 +118,7 @@ import Testing
         #expect(!ShortcutCheck.isAppMenuShortcut(z(Shortcut.Modifier.command | Shortcut.Modifier.control)))
         #expect(!ShortcutCheck.isAppMenuShortcut(z(Shortcut.Modifier.option)))
         #expect(!ShortcutCheck.isAppMenuShortcut(.talk) && !ShortcutCheck.isAppMenuShortcut(.type))
-        #expect(ShortcutCheck.problem(z(Shortcut.Modifier.command | Shortcut.Modifier.option), other: .type,
-                                      otherName: "Type", system: Self.mac) { true } == nil)
+        #expect(ShortcutCheck.problem(z(Shortcut.Modifier.command | Shortcut.Modifier.option), others: [(.type, "Type")], system: Self.mac) { true } == nil)
     }
 
     /// Whether Carbon lists any shortcuts here, read directly (the tests below read it through the app's code).
@@ -149,7 +148,7 @@ import Testing
             $0.keyCode != 53 && $0.modifiers & (Shortcut.Modifier.control | Shortcut.Modifier.option) != 0
         })
         let shortcut = Shortcut(keyCode: combo.keyCode, modifiers: combo.modifiers, key: "K")
-        let problem = ShortcutCheck.problem(shortcut, other: .type, otherName: "Type") { true }
+        let problem = ShortcutCheck.problem(shortcut, others: [(.type, "Type")]) { true }
         #expect(problem?.contains("is a macOS shortcut") == true, "\(shortcut.display): \(problem ?? "accepted")")
     }
 }
@@ -164,7 +163,7 @@ import Testing
     /// CodexBrain falls back to `codex exec` (a screenshot file) when the app-server check says no or can't tell, so
     /// the note names the mechanism, not a Codex version.
     @Test func thePrivacyNoteSaysWhenAScreenshotTouchesDisk() {
-        #expect(SetupCopy.privacy.contains(
+        #expect(SetupCopy.diskPrivacy.contains(
             "except when Superdive has to run Codex through codex exec (a Codex without app-server, or when checking for it fails)"))
     }
 
@@ -179,7 +178,20 @@ import Testing
 
     /// PrivacyNote shows these paragraphs, the Brain-account rule among them.
     @Test func thePrivacyNoteShowsWhoGetsWhatThenWhoseRulesApply() {
-        #expect(SetupCopy.privacyNote == [SetupCopy.privacy, SetupCopy.brainAccount])
+        #expect(SetupCopy.privacyNote == [SetupCopy.screenPrivacy, SetupCopy.voicePrivacy, SetupCopy.brainPrivacy,
+                                          SetupCopy.diskPrivacy, SetupCopy.brainAccount])
+    }
+
+    /// The engines are choices, and the note says where the data goes with each. Every Brain gets the screenshot: also
+    /// Antigravity, through its `agy` tool.
+    @Test func thePrivacyNoteNamesTheChoicesAndEverythingTheBrainGets() {
+        #expect(SetupCopy.screenPrivacy.contains("or to the vision engine you pick"))
+        #expect(SetupCopy.screenPrivacy.contains("with Built-in Local these checks stay on this Mac"))
+        #expect(SetupCopy.voicePrivacy.contains("unless you choose On-Device speech, which stays on this Mac"))
+        #expect(SetupCopy.voicePrivacy.contains("With spoken replies on, the text of the answers goes to ElevenLabs."))
+        for part in ["a screenshot", "saved facts", "text you have selected", "your last 3 tasks", "apps and displays"] {
+            #expect(SetupCopy.brainPrivacy.contains(part), "\(part)")
+        }
     }
 
     /// G23: the sections, in order; the shortcut picker is one of them. SetupView shows every one of them

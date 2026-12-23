@@ -7,16 +7,21 @@ import SuperdiveMac
 
 // The CLI's terminal pieces (`superdive run` and `listen`), and the app's `--trace` lines next to them.
 
-/// Polls `condition` for up to two seconds.
+/// Polls `condition` until it holds, or `Starved.patience` has passed.
 private func eventually(_ condition: @Sendable () async -> Bool) async -> Bool {
-    for _ in 0..<200 {
-        if await condition() { return true }
-        try? await Task.sleep(for: .milliseconds(10))
-    }
-    return false
+    await Starved.eventually(condition)
 }
 
 @Suite struct CLITerminalTests {
+    /// "superdive bench --help" started the bench, which looks at the screen and clicks.
+    @Test func askingForHelpStartsNothing() {
+        for command in ["point", "run", "listen", "bench", "bgcheck", "mcp"] {
+            #expect(CLI.asksForHelp(command, ["--help"]) && CLI.asksForHelp(command, ["--samples", "2", "-h"]))
+            #expect(!CLI.asksForHelp(command, []) && !CLI.asksForHelp(command, ["open the help menu", "--samples", "2"]))
+        }
+        #expect(!CLI.asksForHelp("eval", ["--help"]), "it lists its own options")
+    }
+
     /// Text to type shows as its length only, as `EventTrace` shows a typing step: in the app's `--trace` line, whose
     /// request may hold it, and in the CLI's plan and step lines.
     @MainActor
@@ -242,6 +247,26 @@ private func eventually(_ condition: @Sendable () async -> Bool) async -> Bool {
             await guardian.allowForeground(Step(kind: .rightClick, target: "the display"),
                                            app: "Calculator", reason: "a right-click opens a menu")
         }
+        #expect(await eventually { monitor.passive })
+        asking.cancel()
+        #expect(await asking.value == false)
+        #expect(!monitor.passive)
+    }
+
+    /// A hidden app is asked about like that too, and its name stays out of redirected output.
+    @Test func terminalGuardAsksBeforeATaskSeesAHiddenApp() async throws {
+        let signal = HiddenApp(bundleID: "org.whispersystems.signal-desktop", name: "Signal")
+        let terminal = TerminalGuard(lines: TerminalLines(), monitor: TakeoverMonitor(), interactive: true)
+        let redirected = TerminalGuard(lines: TerminalLines(), monitor: TakeoverMonitor(), interactive: false)
+        #expect(terminal.hiddenQuestion(HiddenAppInTheWay(app: signal, wanted: true))
+                == "\n  ⚠︎ Signal is hidden from Superdive.\n    Allow it for this task? [y/N] ")
+        #expect(terminal.hiddenQuestion(HiddenAppInTheWay(app: signal))
+                == "\n  ⚠︎ Signal is in the way, and it is hidden from Superdive.\n    Allow it for this task? [y/N] ")
+        #expect(!redirected.hiddenQuestion(HiddenAppInTheWay(app: signal)).contains("Signal"))
+
+        let monitor = TakeoverMonitor()
+        let guardian = TerminalGuard(lines: TerminalLines(), monitor: monitor)
+        let asking = Task { await guardian.allowHidden(Step(kind: .openApp, app: "Signal"), HiddenAppInTheWay(app: signal)) }
         #expect(await eventually { monitor.passive })
         asking.cancel()
         #expect(await asking.value == false)

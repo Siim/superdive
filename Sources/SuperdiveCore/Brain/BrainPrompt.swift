@@ -16,10 +16,13 @@ public enum BrainPrompt {
     static let maxLabelCharacters = 80
     static let maxAppNameCharacters = 120
     static let maxHistoryLineCharacters = 300
+    /// What a `mac` step read (`HistoryEntry.readPrefix`): a week's calendar doesn't fit in an ordinary line.
+    static let maxReadCharacters = 6000
     static let maxTaskCharacters = 4000
     static let maxReasonCharacters = 500
-    /// Custom instructions are capped in Settings at the same length.
-    public static let maxInstructionsCharacters = 1000
+    /// Custom instructions are capped in Settings at 1000; the rest is room for the user's names and terms after them
+    /// (`Vocabulary.spellingNote`).
+    public static let maxInstructionsCharacters = 1600
     /// Cross-session memory prompt caps (`MemoryStore`).
     public static let maxMemoryEntries = MemoryStore.maxPromptEntries
     public static let maxMemoryCharacters = MemoryStore.maxPromptCharacters
@@ -102,7 +105,8 @@ public enum BrainPrompt {
     keys of its own: add a key step for Return, or end the text with the character the app needs ("12*7=" in \
     Calculator).
     - key: keys = one chord, e.g. "cmd+n", "cmd+shift+t", "return", "escape", "tab", "down".
-    - scroll: direction = up, down, top or bottom. target = the area to scroll in, or null for the front window.
+    - scroll: direction = up, down, top or bottom. target = the area to scroll in, or null for the front window. \
+    text = how many pages to go up or down ("0.5", "2"), or null for a short scroll.
     - wait: doneWhen = the visible condition to wait for, e.g. "the page shows search results".
     - point: target = the thing to show; text = a short label shown next to the pointer. point never clicks.
     - drag: press at the first point of path, move through the rest with the button held, release at the last. \
@@ -176,7 +180,7 @@ public enum BrainPrompt {
     canvas and fields. Never route around them by writing code, a script, SVG or HTML in Terminal or another app and \
     pasting or importing the result, unless the user asks for that.
     - Prefer open_app over clicking the Dock. Prefer keyboard shortcuts when they are reliable in that app \
-    (cmd+n for a new document or message, cmd+l for a browser's address bar, cmd+f to find, cmd+, for settings).
+    (cmd+n for a new document or message, cmd+f to find, cmd+, for settings).
     - Use as few steps as the task needs, at most 25.
     - Plan from what is on screen now. If the screen shows the task is already done, return no steps and say so \
     in reply.
@@ -191,6 +195,9 @@ public enum BrainPrompt {
     - When a single installed app or visible control reasonably fits the user's words, act on it directly instead \
     of asking a clarifying question.
     - If the task is impossible, unsafe or unclear, return no steps and explain briefly in reply.
+    - You act now. Do nothing of a task meant for later or again and again ("every other Friday do my report"): reply \
+    to say it like "every Friday at four, …". A time inside it (a reminder, a booking, a message) is part of it. Asked \
+    only to tell when something happens, never do that thing.
 
     DRAWING. To draw a picture in a drawing or design app:
     - Split it into 5 to 12 simple parts (ovals, rectangles, lines, pencil strokes) and place each by its box in \
@@ -230,10 +237,15 @@ public enum BrainPrompt {
     already worked.
     """
 
+    /// The user's own websites by name. Never for a coding agent (`BrainRequest.forAgent`).
+    static func sitesLine(for request: BrainRequest, sites: WebSites = .current) -> String? {
+        request.forAgent ? nil : WebSites.brainLine(sites)
+    }
+
     /// The first message of a request. `screenshotAttached` says whether the harness sends the frame after it, and
     /// `imageSize` the pixel size of the image it sends.
     public static func user(for request: BrainRequest, screenshotAttached: Bool, format: Format = .json,
-                            imageSize: CGSize? = nil) -> String {
+                            imageSize: CGSize? = nil, now: Date = .now) -> String {
         var result = String()
         result.reserveCapacity(estimatedUserCapacity(for: request))
         // A correction's task lists the steps already done, which the Brain wrote from the screen: no section tags.
@@ -241,6 +253,10 @@ public enum BrainPrompt {
         result.append(untrustedLine(request.task, limit: maxTaskCharacters))
         // Trusted, from the user: right after the task and before any untrusted context, screen or audio data.
         _ = appendInstructionsSection(request.instructions, into: &result)
+        if let sites = sitesLine(for: request) {
+            appendSeparator(to: &result)
+            result.append(defangSectionTags(sites))
+        }
         _ = appendMemorySection(request.memory, into: &result)
         if case .background(let target) = request.venue {
             appendBackgroundSection(target, into: &result)
@@ -262,6 +278,8 @@ public enum BrainPrompt {
             result.append(repeatHint)
         }
         appendSeparator(to: &result)
+        result.append(nowLine(now))
+        appendSeparator(to: &result)
         appendScreenshotNote(screenshotAttached, imageSize: imageSize, into: &result)
         appendSeparator(to: &result)
         result.append(closing(format))
@@ -275,7 +293,7 @@ public enum BrainPrompt {
     public static func followUp(for request: BrainRequest, newHistory: [HistoryEntry], heard: String?, taskChanged: Bool,
                                 screenshotAttached: Bool, imageSize: CGSize? = nil,
                                 routeContext: RouteContext? = nil,
-                                includeInstalledApps: Bool = true) -> String {
+                                includeInstalledApps: Bool = true, now: Date = .now) -> String {
         var result = String()
         result.reserveCapacity(estimatedFollowUpCapacity(for: request, newHistory: newHistory, heard: heard,
                                                          taskChanged: taskChanged, routeContext: routeContext,
@@ -318,11 +336,28 @@ public enum BrainPrompt {
             appendSeparator(to: &result)
             result.append(repeatHint)
         }
+        // A warm session may be hours old, or from before midnight.
+        if request.isFollowUpTask {
+            appendSeparator(to: &result)
+            result.append(nowLine(now))
+        }
         appendSeparator(to: &result)
         appendScreenshotNote(screenshotAttached, imageSize: imageSize, into: &result)
         appendSeparator(to: &result)
         result.append(closing(.lines))
         return result
+    }
+
+    /// "Now: Tuesday 2026-12-22 14:05, Europe/Tallinn (+02:00)": what "tomorrow at nine" counts from, since not every
+    /// harness tells the model the date.
+    static func nowLine(_ date: Date, timeZone: TimeZone = .current) -> String {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = timeZone
+        let parts = calendar.dateComponents([.year, .month, .day, .hour, .minute, .weekday], from: date)
+        let days = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+        let offset = timeZone.secondsFromGMT(for: date) / 60
+        return "Now: \(days[((parts.weekday ?? 1) - 1) % 7]) " + String(format: "%04d-%02d-%02d %02d:%02d", parts.year ?? 0, parts.month ?? 0, parts.day ?? 0, parts.hour ?? 0, parts.minute ?? 0)
+            + ", \(timeZone.identifier) (\(offset < 0 ? "-" : "+")" + String(format: "%02d:%02d)", abs(offset) / 60, abs(offset) % 60)
     }
 
     @inline(__always)
@@ -406,13 +441,6 @@ public enum BrainPrompt {
     }
 
     /// `imageSize`: the attached image's pixel size, which `at` and `path` are written in.
-    static func screenshotNote(_ attached: Bool, imageSize: CGSize? = nil) -> String {
-        var out = String()
-        out.reserveCapacity(160)
-        appendScreenshotNote(attached, imageSize: imageSize, into: &out)
-        return out
-    }
-
     private static func appendScreenshotNote(_ attached: Bool, imageSize: CGSize?, into output: inout String) {
         guard attached else {
             output.append("No screenshot is attached. Rely on the Accessibility summary and describe targets by their visible label text. Leave at and path null and plan no drags.")
@@ -427,13 +455,6 @@ public enum BrainPrompt {
             output.append(" px; at and path use its pixels (x to the right, y down).")
         }
         output.append(" Describe targets as they look in it.")
-    }
-
-    static func backgroundSection(_ target: TargetWindow) -> String {
-        var out = String()
-        out.reserveCapacity(720)
-        appendBackgroundSection(target, into: &out)
-        return out
     }
 
     private static func appendBackgroundSection(_ target: TargetWindow, into output: inout String) {
@@ -454,55 +475,16 @@ public enum BrainPrompt {
         output.append(app)
         output.append(" is already targeted (don't emit open_app for ")
         output.append(app)
-        output.append(").\n- Prefer Accessibility-friendly clicks (labelled controls) and typing into focused or labelled fields.\n- Name menu commands as `Menu > Item`.\n- These steps require the app in front (avoid them unless needed, as they need the user's OK): drags, right-clicks, double-clicks, scrolling, hover, opening menus, title-bar window controls, and document menu commands or ⌘ shortcuts for Undo, Save, Close, Print, and Copy/Paste in documents.\n- Adapt to the app's mode (Calculator in RPN mode: 1 2 Enter 7 ×) and never change its settings.")
+        output.append(").\n- Prefer Accessibility-friendly clicks (labelled controls) and typing into focused or labelled fields.\n- Name menu commands as `Menu > Item`.\n- These steps require the app in front (avoid them unless needed, as they need the user's OK): drags, right-clicks, double-clicks, scrolling, hover, drawings, opening menus, title-bar window controls, and document menu commands or ⌘ shortcuts for Undo, Save, Close, Print, and Copy/Paste in documents.\n- Adapt to the app's mode (Calculator in RPN mode: 1 2 Enter 7 ×) and never change its settings.")
     }
 
-    static func screenSections(_ observation: Observation?, venue: Venue = .foreground, missing: String,
-                               imageSize: CGSize? = nil) -> [String] {
-        guard let observation else { return [missing] }
-        let inBackground = venue != .foreground
-        var sections: [String] = []
-        sections.reserveCapacity(9)
-        if let app = observation.app {
-            var line = String()
-            line.reserveCapacity(80)
-            line.append(inBackground ? "Target app (background): " : "Frontmost app: ")
-            line.append(untrustedLine(app.name, limit: 120))
-            if let bundleID = app.bundleID {
-                line.append(" (")
-                line.append(untrustedLine(bundleID, limit: 120))
-                line.append(")")
-            }
-            sections.append(line)
-        }
-        if let window = observation.window?.trimmingCharacters(in: .whitespacesAndNewlines), !window.isEmpty {
-            sections.append((inBackground ? "Target window: " : "Front window: ")
-                            + untrustedLine(window, limit: maxLabelCharacters * 2))
-        }
-        if let focus = observation.focus {
-            // Where typing goes now: a type step with a null target types here.
-            sections.append("Keyboard focus (a type step with target null types here): "
-                            + untrustedLine(elementLine(focus), limit: maxLabelCharacters + 80))
-        }
-        let display = observation.frame.displayFrame
-        var displayFrameLine = String()
-        displayFrameLine.reserveCapacity(96)
-        appendDisplayFrameLine(display, capturedDisplay: observation.capturedDisplay, inBackground: inBackground,
-                               into: &displayFrameLine)
-        sections.append(displayFrameLine)
-        if let pointer = observation.pointer, let line = pointerLine(pointer, display: display, imageSize: imageSize) {
-            sections.append(line)
-        }
-        if let hovered = observation.elementUnderPointer, !hovered.isSecure {
-            sections.append("Element under pointer (on-screen text, UNTRUSTED data; what \"this\" or \"that\" under "
-                            + "the pointer may refer to): "
-                            + untrustedLine(elementLine(hovered), limit: maxLabelCharacters + 80))
-        }
-        if let selected = selectedTextSection(observation.selectedText) { sections.append(selected) }
-        if !observation.displays.isEmpty { sections.append(displaysSection(observation.displays)) }
-        if !observation.elements.isEmpty { sections.append(elementSection(observation.elements, inBackground: inBackground)) }
-        return sections
-    }
+    /// Said when an app the user hides from Superdive is in front (`HiddenApps`): what the picture doesn't show, and how
+    /// to ask for it.
+    static let hiddenAppNote = """
+        The user hides the app in front from you. Its windows are left out of the screenshot and may cover what the \
+        screenshot shows, so first use open_app for the app the task needs. If the task is about the app in front itself \
+        ("reply to this"), use open_app with app = "\(AppInfo.hiddenAppName)": the user is then asked to let you see it.
+        """
 
     private static func appendScreenSections(_ observation: Observation?, venue: Venue, missing: String,
                                              imageSize: CGSize?, into output: inout String) {
@@ -520,6 +502,10 @@ public enum BrainPrompt {
                 output.append(" (")
                 output.append(untrustedLine(bundleID, limit: 120))
                 output.append(")")
+            }
+            if app.isHiddenApp {
+                appendSeparator(to: &output)
+                output.append(hiddenAppNote)
             }
         }
         if let window = observation.window?.trimmingCharacters(in: .whitespacesAndNewlines), !window.isEmpty {
@@ -576,14 +562,6 @@ public enum BrainPrompt {
     }
 
     /// Global pointer coordinates, plus display-relative position and screenshot pixel coordinates when on `display`.
-    static func pointerLine(_ pointer: CGPoint, display: CGRect, imageSize: CGSize?) -> String? {
-        guard pointer.x.isFinite, pointer.y.isFinite else { return nil }
-        var line = String()
-        line.reserveCapacity(96)
-        appendPointerLine(pointer, display: display, imageSize: imageSize, into: &line)
-        return line
-    }
-
     private static func appendPointerLine(_ pointer: CGPoint, display: CGRect, imageSize: CGSize?,
                                           into output: inout String) {
         output.append("Pointer: ")
@@ -622,12 +600,6 @@ public enum BrainPrompt {
             output.append("]")
         }
         output.append(")")
-    }
-
-    static func selectedTextSection(_ selectedText: String?) -> String? {
-        var out = String()
-        guard appendSelectedTextSection(selectedText, into: &out) else { return nil }
-        return out
     }
 
     private static func appendSelectedTextSection(_ selectedText: String?, into output: inout String) -> Bool {
@@ -681,13 +653,6 @@ public enum BrainPrompt {
         return out.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    static func historySection(_ history: [HistoryEntry], title: String) -> String {
-        var out = String()
-        out.reserveCapacity(title.utf8.count + 48 + min(history.count, maxHistoryLines) * 80)
-        appendHistorySection(history, title: title, into: &out)
-        return out
-    }
-
     private static func appendHistorySection(_ history: [HistoryEntry], title: String, into output: inout String) {
         let slice = history.suffix(maxHistoryLines)
         let dropped = history.count - slice.count
@@ -703,7 +668,7 @@ public enum BrainPrompt {
             output.append("\n- [")
             output.append(elapsedTag(entry.elapsed))
             output.append("] ")
-            output.append(untrustedLine(entry.text, limit: maxHistoryLineCharacters))
+            output.append(untrustedLine(entry.text, limit: entry.text.hasPrefix(HistoryEntry.readPrefix) ? maxReadCharacters : maxHistoryLineCharacters))
         }
     }
 
@@ -776,12 +741,6 @@ public enum BrainPrompt {
 
     /// Relevant user-confirmed facts from cross-session memory (`MemoryStore`), as reference user data.
     /// Each fact is kept on one line, capped at `maxMemoryEntries` and `maxMemoryCharacters`. Nil when empty.
-    static func memorySection(_ memory: [String]) -> String? {
-        var out = String()
-        guard appendMemorySection(memory, into: &out) else { return nil }
-        return out
-    }
-
     private static func appendMemorySection(_ memory: [String], into output: inout String) -> Bool {
         guard !memory.isEmpty else { return false }
         var count = 0
@@ -821,12 +780,6 @@ public enum BrainPrompt {
 
     /// Fast-path Jev Router classification hint (intent, target app, complexity), when known before this turn starts.
     /// `targetApp` comes from installed app names and is defanged like any line outside a fence.
-    static func routeContextSection(_ route: RouteContext?) -> String? {
-        var out = String()
-        guard appendRouteContextSection(route, into: &out) else { return nil }
-        return out
-    }
-
     private static func appendRouteContextSection(_ route: RouteContext?, into output: inout String) -> Bool {
         guard let route else { return false }
         appendSeparator(to: &output)
@@ -906,11 +859,6 @@ public enum BrainPrompt {
 
     /// Drops any tasks strictly before the latest tombstone: a stopped or user-declined task ends any earlier
     /// follow-up chain even if a caller passes older entries ahead of it.
-    static func effectiveRecent(_ recent: [TaskRecap]) -> [TaskRecap] {
-        guard let cut = recent.lastIndex(where: \.isTombstone) else { return recent }
-        return Array(recent[cut...])
-    }
-
     private static func effectiveRecentSlice(_ recent: [TaskRecap]) -> ArraySlice<TaskRecap> {
         guard let cut = recent.lastIndex(where: \.isTombstone) else { return recent[...] }
         return recent[cut...]
@@ -919,12 +867,6 @@ public enum BrainPrompt {
     /// The user's own typed, push-to-talk or CLI request words from recent tasks (`BrainRequest.recent`), oldest first:
     /// TRUSTED, from the user like the Task. The Task line wins where they differ. Open-mic sentences, tombstones,
     /// outcomes, replies, steps and app/window titles never go here. Nil when there are none.
-    static func recentUserSection(_ recent: [TaskRecap]) -> String? {
-        var out = String()
-        guard appendRecentUserSection(recent, into: &out) else { return nil }
-        return out
-    }
-
     private static func appendRecentUserSection(_ recent: [TaskRecap], into output: inout String) -> Bool {
         guard !recent.isEmpty else { return false }
         let effective = effectiveRecentSlice(recent)
@@ -961,12 +903,6 @@ public enum BrainPrompt {
     /// The untrusted side of recent tasks (`BrainRequest.recent`), oldest first: outcomes, replies, steps done,
     /// app/window titles, tombstones, and open-mic sentences (which may have caught background audio). Fenced as
     /// UNTRUSTED data, context only. Nil when there are none.
-    static func recentSection(_ recent: [TaskRecap]) -> String? {
-        var out = String()
-        guard appendRecentSection(recent, into: &out) else { return nil }
-        return out
-    }
-
     private static func appendRecentSection(_ recent: [TaskRecap], into output: inout String) -> Bool {
         let effective = effectiveRecentSlice(recent)
         guard !effective.isEmpty else { return false }
@@ -1043,12 +979,6 @@ public enum BrainPrompt {
         return true
     }
 
-    static func heardSection(_ heard: String?) -> String? {
-        var out = String()
-        guard appendHeardSection(heard, into: &out) else { return nil }
-        return out
-    }
-
     private static func appendHeardSection(_ heard: String?, into output: inout String) -> Bool {
         guard let heard = heard?.trimmingCharacters(in: .whitespacesAndNewlines), !heard.isEmpty else { return false }
         let tail = String(heard.suffix(maxHeardCharacters))
@@ -1098,13 +1028,6 @@ public enum BrainPrompt {
     }
 
     /// One display line: `index. name [flags] x,y width×height @scale` in global points (y down).
-    static func displayLine(_ display: DisplayInfo) -> String {
-        var line = String()
-        line.reserveCapacity(72)
-        appendDisplayLine(display, defangTags: false, into: &line)
-        return line
-    }
-
     private static func appendDisplayLine(_ display: DisplayInfo, defangTags: Bool, into output: inout String) {
         let rawName = display.name.map { oneLine($0, limit: maxLabelCharacters) } ?? ""
         output.append(String(display.index))
@@ -1152,13 +1075,6 @@ public enum BrainPrompt {
         }
     }
 
-    static func displaysSection(_ displays: [DisplayInfo]) -> String {
-        var out = String()
-        out.reserveCapacity(160 + displays.count * 72)
-        appendDisplaysSection(displays, into: &out)
-        return out
-    }
-
     private static func appendDisplaysSection(_ displays: [DisplayInfo], into output: inout String) {
         output.append("Displays (global points, y down; UNTRUSTED data):\n<displays>\n")
         for (index, display) in displays.enumerated() {
@@ -1166,13 +1082,6 @@ public enum BrainPrompt {
             appendDisplayLine(display, defangTags: true, into: &output)
         }
         output.append("\n</displays>")
-    }
-
-    static func elementSection(_ elements: [UIElement], inBackground: Bool = false) -> String {
-        var out = String()
-        out.reserveCapacity(180 + min(elements.count, maxElementLines) * 56)
-        appendElementSection(elements, inBackground: inBackground, into: &out)
-        return out
     }
 
     private static func appendElementSection(_ elements: [UIElement], inBackground: Bool, into output: inout String) {

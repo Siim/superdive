@@ -499,6 +499,7 @@ extension AXAccessibility {
     /// Scores one menu-bar item directly from its raw `CFArray` read with `AX.cfLabelledAttributes`.
     private func consider(_ element: AXUIElement, rawValues raw: CFArray, appName: String?, inWebArea: Bool,
                           match: LabelMatch, screens: CGRect, into found: inout [LabelledHit]) {
+        guard !isHidden(element) else { return }
         let role = AX.rawString(raw, at: 0) ?? "AXUnknown"
         let subrole = AX.rawString(raw, at: 1)
         guard !AXRules.isSecure(role: role, subrole: subrole) else { return }
@@ -512,7 +513,8 @@ extension AXAccessibility {
         let help = AX.rawString(raw, at: 8)
         let identifier = AX.rawString(raw, at: AX.elementAttributes.count)
         let directLabel = AXRules.label(title: title, description: description, placeholder: placeholder, help: help)
-        guard let label = directLabel ?? LabelMatch.identifierName(identifier) ?? appName else { return }
+        guard let label = directLabel ?? LabelMatch.identifierName(identifier) ?? appName,
+              !standsForHiddenApp(label: label, identifier: identifier) else { return }
         let score = match.score(label: label, identifier: identifier)
         guard score > 0 else { return }
         let enabled = AX.rawBool(raw, at: 7) ?? true
@@ -521,11 +523,19 @@ extension AXAccessibility {
         found.append(LabelledHit(element: element, info: info, label: label, score: score, inWebArea: inWebArea))
     }
 
+    /// Whether a status item is a hidden app's by name: macOS may host it, and then the element is the host's.
+    private func standsForHiddenApp(label: String, identifier: String?) -> Bool {
+        hidden.hiddenNow.contains { app in
+            label.caseInsensitiveCompare(app.name) == .orderedSame || app.covers(identifier)
+        }
+    }
+
     /// Scores one menu-bar or extras item read with `AX.labelledAttributes`. Unlabelled third-party status items
     /// go by their app's name ("the Slack icon in the menu bar").
     private func consider(_ element: AXUIElement, values: [AnyObject?], appName: String?, inWebArea: Bool,
                           match: LabelMatch, screens: CGRect, into found: inout [LabelledHit]) {
         precondition(values.count > AX.elementAttributes.count)
+        guard !isHidden(element) else { return }
         let role = AX.string(values[0]) ?? "AXUnknown"
         let subrole = AX.string(values[1])
         guard !AXRules.isSecure(role: role, subrole: subrole) else { return }
@@ -539,7 +549,8 @@ extension AXAccessibility {
         let help = AX.string(values[8])
         let identifier = AX.string(values[AX.elementAttributes.count])
         let directLabel = AXRules.label(title: title, description: description, placeholder: placeholder, help: help)
-        guard let label = directLabel ?? LabelMatch.identifierName(identifier) ?? appName else { return }
+        guard let label = directLabel ?? LabelMatch.identifierName(identifier) ?? appName,
+              !standsForHiddenApp(label: label, identifier: identifier) else { return }
         let score = match.score(label: label, identifier: identifier)
         guard score > 0 else { return }
         let enabled = AX.bool(values[7]) ?? true
@@ -620,7 +631,7 @@ extension AXAccessibility {
             autoreleasepool {
                 if let deadline, ContinuousClock.now >= deadline { return }
                 let owner = owners[index]
-                if self.isCircuitOpen(for: owner.pid) { return }
+                if self.isCircuitOpen(for: owner.pid) || self.hidden.hides(pid: owner.pid) { return }
                 let app = AXUIElementCreateApplication(owner.pid)
                 AXUIElementSetMessagingTimeout(app, Self.extrasTimeout)
                 let barRead = AX.attributeChecked(app, AX.cfExtrasMenuBar)
@@ -707,7 +718,7 @@ extension AXAccessibility {
     /// Asks running apps whether they have an AXExtrasMenuBar: all of them when `force`, otherwise those never
     /// checked or checked without extras a while ago.
     fileprivate func discoverExtrasOwners(force: Bool) {
-        let running = Self.runningOwners()
+        let running = Self.runningOwners().filter { !hidden.hides(pid: $0.pid) }
         let now = ContinuousClock.now
         let pending = extrasOwners.withLock { cache -> [RunningOwner] in
             var runningPIDs = Set<pid_t>(minimumCapacity: running.count)

@@ -4,7 +4,7 @@ Native iOS and CarPlay companion app for [Superdive](../README.md). Talk in Engl
 
 ## Prerequisites
 
-- macOS with Xcode 27.2+ and an iOS 18.0+ Simulator runtime
+- macOS with Xcode 26.6 or later and an iOS 18.4+ Simulator runtime
 - [XcodeGen](https://github.com/yonaskolb/XcodeGen) (`brew install xcodegen`)
 - Optional: [Tailscale](https://tailscale.com) on both your Mac and iPhone so you can control your Mac and T3 Code from the road over cellular
 
@@ -22,7 +22,7 @@ Re-run `xcodegen generate` whenever source files are added or removed under `Sup
 
 ## 2. Run in iOS Simulator + CarPlay Simulator
 
-1. In Xcode, select the **SuperdiveCar** scheme and an iPhone Simulator (iOS 18.0 or later), then press **Run** (`⌘R`).
+1. In Xcode, select the **SuperdiveCar** scheme and an iPhone Simulator (iOS 18.4 or later), then press **Run** (`⌘R`).
 2. In the **Simulator** app menu bar, open the CarPlay display:
    **I/O → External Displays → CarPlay**
 3. Superdive Car appears on the CarPlay home screen automatically because [`Resources/SuperdiveCar.entitlements`](Resources/SuperdiveCar.entitlements) includes `com.apple.developer.carplay-communication` and [`Resources/Info.plist`](Resources/Info.plist) registers `CPTemplateApplicationScene`.
@@ -37,12 +37,13 @@ xcodebuild test \
 
 ## 3. Pair with Your Mac (Superdive Remote)
 
-1. On your Mac, open **Superdive → Settings → Remote / CarPlay** and enable the local Remote Control server.
+1. On your Mac, open **Superdive → Settings → CarPlay & iPhone Remote** and turn on **Allow CarPlay & iPhone remote control**.
 2. Make sure your Mac and iPhone share either the same local Wi-Fi network or the same **Tailscale** tailnet (`100.x.y.z` / MagicDNS).
 3. In **Superdive Car** on iPhone, scan the Mac pairing QR code (or open a `superdive://pair?...` link / paste the pairing URL).
 4. Once paired, you can:
    - Issue Mac voice commands (for example `"open Safari"`, `"summarize this screen"`) from iPhone or CarPlay.
-   - Check Mac status and approve or decline pending review cards hands-free (`"approve"` / `"decline"`).
+   - Check Mac status and decline a waiting review card hands-free (`"decline"`). Approving works only after you turn on **Allow approving review cards from the phone** in the Mac's settings, and only for the card the phone shows. In words, only `"approve"` or `"kinnita"` approves, not `"yes"` or `"go ahead"`. A payment, a card a coding agent asked for, and anything else that needs a click on the Mac needs a tap on the phone. A card that would show Superdive a hidden app is approved on the Mac.
+   - What you say or type to a T3 Code thread goes to that thread, also while a card waits on the Mac.
    - Toggle spoken replies (`"turn off voice"`, `"hääl sisse"`) and adjust caption styling (`"yellow subtitles on black"`, `"suuremad subtiitrid"`) locally on the phone.
 
 ## 4. Pair Directly with T3 Code

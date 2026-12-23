@@ -162,12 +162,6 @@ enum AntigravityACPProtocol {
         }
     }
 
-    static func parseMessage(_ data: Data) -> AntigravityACPMessage {
-        data.withUnsafeBytes { raw in
-            parseMessageUTF8(raw.bindMemory(to: UInt8.self))
-        }
-    }
-
     private static func parseMessageUTF8(_ bytes: UnsafeBufferPointer<UInt8>) -> AntigravityACPMessage {
         guard !bytes.isEmpty,
               let object = BrainStreamIO.jsonObjectAllowingLoneSurrogates(from: bytes) else {

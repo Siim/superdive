@@ -775,21 +775,6 @@ enum CodexProtocol {
         return data
     }
 
-    /// The prompt, then the screenshot as a `data:` URL when there is one (dynamic content last).
-    static func turnStart(thread: String, text: String, imageURL: String?, effort: String,
-                          serviceTier: String? = nil) -> Data {
-        var data = Data()
-        data.reserveCapacity(128 + thread.utf8.count + text.utf8.count + (imageURL?.utf8.count ?? 0) + effort.utf8.count)
-        appendTurnStartPrefix(thread: thread, text: text, to: &data)
-        if let imageURL {
-            data.append(contentsOf: #",{"type":"image","url":""#.utf8)
-            BrainStreamIO.appendJSONEscapedContents(of: imageURL, to: &data)
-            data.append(contentsOf: #""}"#.utf8)
-        }
-        appendTurnStartSuffix(effort: effort, serviceTier: serviceTier, to: &data)
-        return data
-    }
-
     /// Directly encodes `turn/start` with inline base64 image bytes, skipping intermediate `String` interpolation and
     /// JSON-escaping scans over the screenshot payload.
     static func turnStart(thread: String, text: String, image: (data: Data, format: ImageFormat)?, effort: String,
@@ -855,24 +840,8 @@ enum CodexProtocol {
         return (id, payload.instructionSources)
     }
 
-    static func threadID(inThreadStart result: Data) -> String? {
-        ((try? JSONSerialization.jsonObject(with: result)) as? [String: Any])
-            .flatMap { $0["thread"] as? [String: Any] }?["id"] as? String
-    }
-
-    /// The instruction files Codex loaded for the thread (top-level `instructionSources`; none when absent).
-    static func instructionSources(inThreadStart result: Data) -> [String] {
-        (((try? JSONSerialization.jsonObject(with: result)) as? [String: Any])?["instructionSources"] as? [Any] ?? [])
-            .compactMap { $0 as? String }
-    }
-
     static func turnID(inTurnStart result: Data, using decoder: JSONDecoder) -> String? {
         (try? decoder.decode(CodexTurnStartPayload.self, from: result))?.turn?.id
-    }
-
-    static func turnID(inTurnStart result: Data) -> String? {
-        ((try? JSONSerialization.jsonObject(with: result)) as? [String: Any])
-            .flatMap { $0["turn"] as? [String: Any] }?["id"] as? String
     }
 
     /// The user's MCP server names from a `config/read` result, parsed with a reused `JSONDecoder`.
@@ -880,12 +849,6 @@ enum CodexProtocol {
         guard let payload = try? decoder.decode(CodexConfigReadPayload.self, from: result),
               let servers = payload.config?.mcpServers else { return [] }
         return servers.keys.sorted()
-    }
-
-    /// The user's MCP server names from a `config/read` result. Only the names are kept.
-    static func mcpServerNames(inConfigRead result: Data) -> [String] {
-        let config = ((try? JSONSerialization.jsonObject(with: result)) as? [String: Any])?["config"] as? [String: Any]
-        return ((config?["mcp_servers"] as? [String: Any])?.keys).map { $0.sorted() } ?? []
     }
 
     /// The answer to a request from the server: a decline of whatever it asks, or a JSON-RPC error.

@@ -10,22 +10,33 @@ struct CLI {
         let arguments = Array(CommandLine.arguments.dropFirst())
         guard let command = arguments.first else { usage() }
         let rest = Array(arguments.dropFirst())
+        if asksForHelp(command, rest) { usage(status: 0) }
+        // The apps hidden in the app's Settings are hidden here too, for every command that looks at the screen.
+        HiddenApps.shared.set(HiddenApps.saved(
+            in: UserDefaults(suiteName: "com.haugas.superdive")?.data(forKey: "superdive.appPreferences")))
         do {
             switch command {
             case "point": try await PointCommand.run(Options(rest))
-            case "run": exit(try await RunCommand.run(Options(rest)))
+            case "run": ProcessEnd.now(try await RunCommand.run(Options(rest)))
             case "bench": try await BenchCommand.run(Options(rest))
             case "benchmark": try await BenchmarkCommand.run(args: rest)
-            case "listen": exit(try await ListenCommand.run(Options(rest)))
-            case "bgcheck": exit(await BGCheckCommand.run(rest))
-            case "eval": exit(try await EvalCommand.run(rest))
+            case "listen": ProcessEnd.now(try await ListenCommand.run(Options(rest)))
+            case "bgcheck": ProcessEnd.now(await BGCheckCommand.run(rest))
+            case "eval": ProcessEnd.now(try await EvalCommand.run(rest))
+            case "mcp": await MCPCommand.serve()
             case "-h", "--help", "help": usage(status: 0)
             default: usage()
             }
         } catch {
             fputs("superdive: \(error)\n", stderr)
-            exit(1)
+            ProcessEnd.now(1)
         }
+        ProcessEnd.now(0)
+    }
+
+    /// "bench --help" only says how: it used to look at the screen and click. `eval` and `benchmark` have help of their own.
+    static func asksForHelp(_ command: String, _ rest: [String]) -> Bool {
+        command != "eval" && command != "benchmark" && rest.contains { $0 == "-h" || $0 == "--help" }
     }
 
     static func usage(status: Int32 = 2) -> Never {
@@ -41,13 +52,14 @@ struct CLI {
                                              The open mic: each committed sentence runs as a task; say "stop" to stop it
           bench [--samples N] [--click off]  Capture fps, then encode and Jev round trip at 768 and 1024 px, hit-test
                                              and click times (clicks only a pad of its own under the pointer)
+          mcp                                The MCP server a coding agent starts; it passes requests to the running app
         \(BGCheckCommand.usage)
         \(EvalCommand.usage)
         \(BenchmarkCommand.usage)
 
         Keys: JEV_API_KEY, GROQ_API_KEY, and ELEVENLABS_API_KEY, or ~/.config/superdive/dev.env
         """)
-        exit(status)
+        ProcessEnd.now(status)
     }
 }
 
@@ -193,7 +205,7 @@ enum PointCommand {
         if runs > 1, !totals.isEmpty {
             print("settled frame → snapped point: p50 \(f(percentile(totals, 0.5))) ms, p95 \(f(percentile(totals, 0.95))) ms over \(totals.count) runs")
         }
-        if !found { exit(3) }
+        if !found { ProcessEnd.now(3) }
     }
 }
 
@@ -313,6 +325,22 @@ final class TerminalGuard: ActionGuard, @unchecked Sendable {
         if Task.isCancelled { return false }
         return answer == "y" || answer == "yes"
     }
+
+    /// The question when a step needs an app the user hides from Superdive, or ran into its window.
+    func hiddenQuestion(_ hidden: HiddenAppInTheWay) -> String {
+        let app = interactive ? hidden.app.name : Step.redacted(hidden.app.name)
+        return "\n  ⚠︎ \(app) is \(hidden.wanted ? "" : "in the way, and it is ")hidden from Superdive.\n    Allow it for this task? [y/N] "
+    }
+
+    func allowHidden(_ step: Step, _ hidden: HiddenAppInTheWay) async -> Bool {
+        monitor.passive = true
+        defer { monitor.passive = false }
+        print(hiddenQuestion(hidden), terminator: "")
+        fflush(stdout)
+        let answer = await lines.next().trimmingCharacters(in: .whitespaces).lowercased()
+        if Task.isCancelled { return false }
+        return answer == "y" || answer == "yes"
+    }
 }
 
 enum RunCommand {
@@ -389,7 +417,10 @@ enum RunCommand {
         // User input wins: a takeover engages the brake on the tap's thread, so the action in flight stops at its next
         // event, then the Pilot pauses.
         monitor.brake = brake
-        monitor.onTakeover = { Task { await pilot.pause() } }
+        monitor.onTakeover = { [weak monitor] in
+            let cause = monitor?.lastTakeover?.cause
+            Task { await pilot.pause(cause: cause) }
+        }
         monitor.onDoubleEscape = {
             brake.stopped()
             Task { await pilot.stop() }
@@ -398,7 +429,7 @@ enum RunCommand {
         let lockWatch = ScreenLockWatch.start {
             await pilot.forgetRecentTasks()
             brake.engage()
-            await pilot.pause()
+            await pilot.pause(cause: .locked)
             print(ScreenLock.pausedMessage)
         }
         signal(SIGINT, SIG_IGN)

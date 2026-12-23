@@ -135,7 +135,7 @@ import Testing
     }
 
     @Test func preferencesAreCappedAtTheSettingsLimit() throws {
-        let long = String(repeating: "a", count: 1500)
+        let long = String(repeating: "a", count: BrainPrompt.maxInstructionsCharacters + 500)
         let prompt = BrainPrompt.user(for: BrainRequest(task: "t", instructions: long), screenshotAttached: false)
         let after = try #require(prompt.components(separatedBy: "<user_preferences>\n").dropFirst().first)
         let inner = try #require(after.components(separatedBy: "\n</user_preferences>").first)
@@ -213,7 +213,7 @@ struct BrainInstructionsLiveTests {
     @Test func customInstructionsPickTheEmailApp() async throws {
         let brain = ClaudeCodeBrain(model: "claude-sonnet-5-5", effort: "low", runner: FoundationProcessRunner(),
                                     keepsWarmSpare: false)
-        guard await BrainLiveTests.ready(brain) else { return }
+        guard await BrainLiveTests.ready(brain) else { try skipLive("\(brain.kind.label) isn't ready") }
         let plain = try await brain.plan(BrainRequest(task: "email myself hello"))
         BrainLiveTests.show("no instructions", plain, .zero)
         for (instructions, app) in [("Use Apple Mail for email.", "Mail"),

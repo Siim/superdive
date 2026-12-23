@@ -3,9 +3,12 @@ import Foundation
 /// `Reflexes` over Jev: one request per verdict, pick, route or follow-up.
 public struct JevReflexes: Reflexes {
     public let client: JevClient
+    /// Judges whether a sentence was said to Superdive (`addressed`), which another Jev may be better at.
+    let listener: JevClient
 
-    public init(client: JevClient) {
+    public init(client: JevClient, listener: JevClient? = nil) {
         self.client = client
+        self.listener = listener ?? client
     }
 
     // MARK: - Verdict

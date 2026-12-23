@@ -467,7 +467,7 @@ struct LocalFastPlannerTests {
 
     @Test func localTimeoutTransparentlyFallsThroughToCloud() async throws {
         let engine = FakeLocalVisionEngine { _ in
-            try await Task.sleep(for: .seconds(5), clock: .continuous)
+            try await Task.sleep(for: .seconds(120), clock: .continuous)
             return LocalVisionOutput(text: #"{"steps":[{"kind":"click","target":"Late"}]}"#)
         }
         let cloudPlan = Plan(reply: "Cloud after timeout", steps: [Step(kind: .click, target: "Save")])
@@ -487,14 +487,15 @@ struct LocalFastPlannerTests {
         #expect(engine.completeCalls.count == 1)
         #expect(cloud.planCallCount == 1)
         #expect(plan == cloudPlan)
-        #expect(elapsed < .seconds(2))
+        // Far under the engine's two minutes, with room for a busy Mac.
+        #expect(elapsed < Starved.hang)
     }
 
     @Test func outerCancellationDoesNotInvokeCloudFallback() async throws {
         let startedGate = Gate()
         let engine = FakeLocalVisionEngine { _ in
             startedGate.open()
-            try await Task.sleep(for: .seconds(5), clock: .continuous)
+            try await Task.sleep(for: Starved.never, clock: .continuous)
             return LocalVisionOutput(text: #"{"escalate": true}"#)
         }
         let cloud = RecordingCloudBrain()
@@ -503,7 +504,7 @@ struct LocalFastPlannerTests {
             fallback: cloud,
             engine: engine,
             settingsProvider: { settings },
-            timeout: .seconds(5)
+            timeout: Starved.never
         )
 
         let task = Task {

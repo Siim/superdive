@@ -102,7 +102,7 @@ public struct LocalVisionModelPreset: Identifiable, Sendable, Equatable, Codable
         id: "mlx-community/gemma-4-e2b-it-4bit",
         name: "Gemma 4 E2B (4-bit)",
         shortName: "Gemma 4 E2B",
-        summary: "Ultra-fast lightweight reflex model for readiness, verification, and routing.",
+        summary: "Lightweight reflex model for readiness, verification, and routing.",
         approximateBytes: 1_900_000_000,
         recommendedRAMGB: 16,
         coordinateSpace: .normalized1000,
@@ -179,11 +179,6 @@ public struct LocalVisionModelPreset: Identifiable, Sendable, Equatable, Codable
         }
         let mb = Double(clamped) / 1_000_000.0
         return String(format: "~%.0f MB", locale: locale, mb)
-    }
-
-    /// Converts an arbitrary model ID into a safe single-component filesystem directory name.
-    public static func sanitizedModelDirectoryName(for modelID: String) -> String {
-        LocalVisionSettings.sanitizedModelDirectoryName(for: modelID)
     }
 }
 
@@ -500,10 +495,5 @@ public struct LocalVisionModelProgress: Sendable, Equatable, Identifiable {
         self.totalBytes = totalBytes
         self.statusText = statusText
         self.errorMessage = errorMessage
-    }
-
-    /// Converts an arbitrary model ID into a safe single-component filesystem directory name.
-    public static func sanitizedModelDirectoryName(for modelID: String) -> String {
-        LocalVisionSettings.sanitizedModelDirectoryName(for: modelID)
     }
 }

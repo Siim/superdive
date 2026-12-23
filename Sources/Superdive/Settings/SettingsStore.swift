@@ -1,6 +1,9 @@
 import Foundation
 import Observation
 import enum SuperdiveCore.ActionSpeed
+import struct SuperdiveCore.CodingAgentSettings
+import struct SuperdiveCore.OwnSite
+import struct SuperdiveCore.WebSites
 import class SuperdiveCore.Pilot
 import struct SuperdiveCore.PilotSettings
 import struct SuperdiveCore.ServiceSettings
@@ -8,6 +11,8 @@ import enum SuperdiveCore.HarnessKind
 import enum SuperdiveCore.ApprovalMode
 import enum SuperdiveCore.BrainFactory
 import enum SuperdiveCore.BrainSpeedTier
+import struct SuperdiveCore.HiddenApp
+import struct SuperdiveCore.HiddenAppList
 import struct SuperdiveCore.MemoryEntry
 import class SuperdiveCore.MemoryStore
 import struct SuperdiveCore.OnScreenTextStyle
@@ -18,6 +23,7 @@ import enum SuperdiveCore.SpeedPreset
 import struct SuperdiveCore.T3CodeSettings
 import enum SuperdiveCore.VoiceMode
 import struct SuperdiveCore.VoiceReplySettings
+import struct SuperdiveCore.Vocabulary
 import enum SuperdiveMac.CursorSpeed
 
 /// App-level choices that aren't part of the Pilot or service settings.
@@ -35,6 +41,9 @@ struct AppPreferences: Codable, Equatable, Sendable {
     var autoResume = false
     /// How long the user must leave the mouse and keyboard alone before it goes on.
     var autoResumeSeconds = AutoResume.defaultSeconds
+    /// Review cards can be answered by voice (`SpokenReview`). On: a card that waits for a click breaks hands-free use, a
+    /// spoken "no" works at once, and "send it" goes ahead only said to a card that shows it.
+    var voiceReviews = true
     /// How the microphone listens. Open mic by default; wake phrase and push to talk are for calls and noisy rooms.
     var voiceMode: VoiceMode = .openMic
     /// Open mic only: ask Jev whether each utterance was said to Superdive before acting. Turn off when working solo
@@ -48,6 +57,10 @@ struct AppPreferences: Codable, Equatable, Sendable {
     var speechEngine: SpeechEngine = .elevenLabs
     /// Preferred on-device speech model identifier: "" auto-matches primary/secondary voice language.
     var localSpeechModelID: String = ""
+    /// The language dictation types in (`DictationLanguage.code`), translating what is said; "" types what is said.
+    var dictationLanguage = ""
+    /// The user's own names and terms, as typed in Settings › Words.
+    var vocabulary = Vocabulary()
     /// Standing preferences sent to the Brain with every new request ("Use Apple Mail for email"). At most
     /// `customInstructionsLimit` characters.
     var customInstructions = "" {
@@ -72,6 +85,12 @@ struct AppPreferences: Codable, Equatable, Sendable {
     var t3Code = T3CodeSettings()
     /// Opt-in Mac Remote Relay preferences for CarPlay and iPhone control (off by default; tokens live only in Keychain).
     var remoteRelay = RemoteRelaySettings()
+    /// The user's own websites, opened and searched by the names they gave them.
+    var webSites: [OwnSite] = []
+    /// Whether coding agents may use Superdive (`superdive mcp`). Off by default.
+    var codingAgents = CodingAgentSettings()
+    /// The apps Superdive never sees or acts in (`HiddenApps`). None by default.
+    var hiddenApps: [HiddenApp] = []
 
     static let customInstructionsLimit = 1000
 
@@ -80,10 +99,10 @@ struct AppPreferences: Codable, Equatable, Sendable {
         /// Legacy key from builds before `ActionSpeed`: migrated on decode when `actionSpeed` is absent.
         case cursorSpeed
         case listenToComputerAudio, talkShortcut, typeShortcut, dictateShortcut, showDebugStrip
-        case autoResume, autoResumeSeconds, voiceMode, filterSideTalk, voiceLanguage, secondaryVoiceLanguage
-        case speechEngine, localSpeechModelID
+        case autoResume, autoResumeSeconds, voiceReviews, voiceMode, filterSideTalk, voiceLanguage, secondaryVoiceLanguage
+        case speechEngine, localSpeechModelID, dictationLanguage, vocabulary
         case customInstructions, showInDock, panelAnchor, panelPosition, textStyle
-        case voiceReply, subtitlesEnabled, t3Code, remoteRelay
+        case voiceReply, subtitlesEnabled, t3Code, remoteRelay, webSites, codingAgents, hiddenApps
     }
 
     init() {}
@@ -108,6 +127,7 @@ struct AppPreferences: Codable, Equatable, Sendable {
         showDebugStrip = try container.decodeIfPresent(Bool.self, forKey: .showDebugStrip) ?? defaults.showDebugStrip
         autoResume = try container.decodeIfPresent(Bool.self, forKey: .autoResume) ?? defaults.autoResume
         autoResumeSeconds = try container.decodeIfPresent(Int.self, forKey: .autoResumeSeconds) ?? defaults.autoResumeSeconds
+        voiceReviews = (try? container.decodeIfPresent(Bool.self, forKey: .voiceReviews)) ?? defaults.voiceReviews
         // An unknown mode (from a newer build) falls back to the default rather than losing every preference.
         voiceMode = (try? container.decodeIfPresent(VoiceMode.self, forKey: .voiceMode)) ?? defaults.voiceMode
         filterSideTalk = try container.decodeIfPresent(Bool.self, forKey: .filterSideTalk) ?? defaults.filterSideTalk
@@ -118,6 +138,8 @@ struct AppPreferences: Codable, Equatable, Sendable {
         speechEngine = (try? container.decodeIfPresent(SpeechEngine.self, forKey: .speechEngine)) ?? defaults.speechEngine
         localSpeechModelID = (try? container.decodeIfPresent(String.self, forKey: .localSpeechModelID))
             ?? defaults.localSpeechModelID
+        dictationLanguage = (try? container.decodeIfPresent(String.self, forKey: .dictationLanguage)) ?? defaults.dictationLanguage
+        vocabulary = (try? container.decodeIfPresent(Vocabulary.self, forKey: .vocabulary)) ?? defaults.vocabulary
         customInstructions = Self.clampInstructions(
             try container.decodeIfPresent(String.self, forKey: .customInstructions) ?? defaults.customInstructions)
         showInDock = try container.decodeIfPresent(Bool.self, forKey: .showInDock) ?? defaults.showInDock
@@ -131,6 +153,9 @@ struct AppPreferences: Codable, Equatable, Sendable {
         subtitlesEnabled = (try? container.decodeIfPresent(Bool.self, forKey: .subtitlesEnabled)) ?? defaults.subtitlesEnabled
         t3Code = (try? container.decodeIfPresent(T3CodeSettings.self, forKey: .t3Code)) ?? defaults.t3Code
         remoteRelay = (try? container.decodeIfPresent(RemoteRelaySettings.self, forKey: .remoteRelay)) ?? defaults.remoteRelay
+        webSites = (try? container.decodeIfPresent([OwnSite].self, forKey: .webSites)) ?? defaults.webSites
+        codingAgents = (try? container.decodeIfPresent(CodingAgentSettings.self, forKey: .codingAgents)) ?? defaults.codingAgents
+        hiddenApps = (try? container.decodeIfPresent(HiddenAppList.self, forKey: .hiddenApps))?.apps ?? defaults.hiddenApps
     }
 
     func encode(to encoder: any Encoder) throws {
@@ -144,12 +169,15 @@ struct AppPreferences: Codable, Equatable, Sendable {
         try container.encode(showDebugStrip, forKey: .showDebugStrip)
         try container.encode(autoResume, forKey: .autoResume)
         try container.encode(autoResumeSeconds, forKey: .autoResumeSeconds)
+        try container.encode(voiceReviews, forKey: .voiceReviews)
         try container.encode(voiceMode, forKey: .voiceMode)
         try container.encode(filterSideTalk, forKey: .filterSideTalk)
         try container.encode(voiceLanguage, forKey: .voiceLanguage)
         try container.encode(secondaryVoiceLanguage, forKey: .secondaryVoiceLanguage)
         try container.encode(speechEngine, forKey: .speechEngine)
         try container.encode(localSpeechModelID, forKey: .localSpeechModelID)
+        try container.encode(dictationLanguage, forKey: .dictationLanguage)
+        try container.encode(vocabulary, forKey: .vocabulary)
         try container.encode(customInstructions, forKey: .customInstructions)
         try container.encode(showInDock, forKey: .showInDock)
         try container.encode(panelAnchor, forKey: .panelAnchor)
@@ -159,6 +187,9 @@ struct AppPreferences: Codable, Equatable, Sendable {
         try container.encode(subtitlesEnabled, forKey: .subtitlesEnabled)
         try container.encode(t3Code, forKey: .t3Code)
         try container.encode(remoteRelay, forKey: .remoteRelay)
+        try container.encode(webSites, forKey: .webSites)
+        try container.encode(codingAgents, forKey: .codingAgents)
+        try container.encode(hiddenApps, forKey: .hiddenApps)
     }
 
     /// Resolves the speech-to-text engine to use right now: honors an explicit `.local` choice, and automatically
@@ -173,6 +204,12 @@ struct AppPreferences: Codable, Equatable, Sendable {
     var brainInstructions: String? {
         let trimmed = customInstructions.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? nil : trimmed
+    }
+
+    /// The custom instructions, then how to spell the user's names and terms: what the Brain gets.
+    var brainPreferences: String? {
+        let parts = [brainInstructions, vocabulary.spellingNote].compactMap { $0 }
+        return parts.isEmpty ? nil : parts.joined(separator: "\n")
     }
 
     static func clampInstructions(_ text: String) -> String {
@@ -204,7 +241,12 @@ struct AppPreferences: Codable, Equatable, Sendable {
 final class SettingsStore {
     var pilot: PilotSettings { didSet { save(pilot, key: Keys.pilot) } }
     var service: ServiceSettings { didSet { save(service, key: Keys.service) } }
-    var app: AppPreferences { didSet { save(app, key: Keys.app) } }
+    var app: AppPreferences {
+        didSet {
+            save(app, key: Keys.app)
+            if app.webSites != oldValue.webSites { useSites(app.webSites) }
+        }
+    }
     var soundTriggers: SoundTriggerSettings { didSet { save(soundTriggers, key: Keys.soundTriggers) } }
     /// User-confirmed cross-session facts shown in Settings › Memory (`memoryStore`).
     private(set) var memories: [MemoryEntry]
@@ -213,17 +255,21 @@ final class SettingsStore {
     /// Runs after `resetMemory()` clears the local store, so any active Pilot drops stale speculation and recent tasks.
     @ObservationIgnored var onMemoryReset: (() -> Void)?
     @ObservationIgnored private let defaults: UserDefaults
+    /// Tells the commands which sites are the user's own (`WebSites.use`).
+    @ObservationIgnored private let useSites: ([OwnSite]) -> Void
 
     enum Keys {
         static let pilot = "superdive.pilotSettings"
         static let service = "superdive.serviceSettings"
-        static let app = "superdive.appPreferences"
+        static let app = CodingAgentSettings.preferencesKey
         static let soundTriggers = "superdive.soundTriggerSettings"
         static let migratedSkydiveCapsV1 = "superdive.migratedSkydiveCapsV1"
     }
 
-    init(defaults: UserDefaults = .standard, memoryStore: MemoryStore = MemoryStore()) {
+    init(defaults: UserDefaults = .standard, memoryStore: MemoryStore = MemoryStore(),
+         useSites: @escaping ([OwnSite]) -> Void = WebSites.use) {
         self.defaults = defaults
+        self.useSites = useSites
         self.memoryStore = memoryStore
         var loadedPilot = Self.load(PilotSettings.self, key: Keys.pilot, from: defaults) ?? PilotSettings()
         if !defaults.bool(forKey: Keys.migratedSkydiveCapsV1) {
@@ -244,6 +290,7 @@ final class SettingsStore {
         app = Self.load(AppPreferences.self, key: Keys.app, from: defaults) ?? AppPreferences()
         soundTriggers = Self.load(SoundTriggerSettings.self, key: Keys.soundTriggers, from: defaults) ?? SoundTriggerSettings()
         memories = memoryStore.currentEntries
+        useSites(app.webSites)
     }
 
     func reloadMemory() async {
@@ -389,9 +436,14 @@ extension PilotSettingsTarget {
 extension Pilot: PilotSettingsTarget {}
 
 extension SettingsStore {
+    /// Who translates and changes dictated text (`LiveSessionController.makeDictationRewriter`), for Settings.
+    var dictationModelName: String {
+        service.localVision.backend == .groq ? "Groq, or \(service.brain.label) when Groq can't," : service.brain.label
+    }
+
     var pilotSetup: PilotSetup {
         PilotSetup(settings: service.effectivePilotSettings(from: pilot),
-                   instructions: app.brainInstructions, textStyle: app.textStyle)
+                   instructions: app.brainPreferences, textStyle: app.textStyle)
     }
 }
 

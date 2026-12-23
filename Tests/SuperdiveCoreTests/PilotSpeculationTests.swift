@@ -94,6 +94,19 @@ import Testing
         #expect(rig.hands.actions.get() == [pressed("cmd+z")])
     }
 
+    @Test func anOldSpeculationIsPlannedAgain() async {
+        let brain = StreamingBrain([
+            [.step(keyStep("cmd+a")), .step(Self.send), .end()],
+            [.step(keyStep("cmd+z")), .end()],
+        ])
+        let rig = PilotRig(reflexes: readyReflexes(), brain: brain)
+        await speculate(rig, brain)
+        rig.advance(by: Starved.never + .seconds(1))
+        _ = await rig.run(Self.partial)
+        #expect(brain.opened == 2)
+        #expect(rig.hands.actions.get() == [pressed("cmd+z")])
+    }
+
     @Test func anAdoptedTurnTypesOnlyWhereTheFocusWasWhenItWasPlanned() async {
         // Planned while the user spoke, with the message field in Anna's conversation focused. The app then moved the
         // focus to its search field, in the same window: neither the note nor a paste goes there, and the step re-plans.
@@ -505,8 +518,7 @@ import Testing
             await rig.pilot.pause()
             #expect(await !rig.pilot.isSpeculating)
             gate.open()
-            try? await Task.sleep(for: .milliseconds(20))
-            #expect(brain.sessions.get().first?.isClosed == true)
+            #expect(await Starved.eventually { brain.sessions.get().first?.isClosed == true })
             #expect(rig.hands.actions.get().isEmpty, "takeover cancelled speculative leading step")
         }
 
@@ -551,7 +563,7 @@ import Testing
         wireOpenApp(rig)
 
         // Mid-sentence compound partial launches Safari immediately BEFORE Brain streams a single step.
-        await rig.pilot.prepare("open Safari and search for flights")
+        await rig.pilot.prepare("open Safari and compare flights")
         #expect(rig.hands.actions.get() == [.openApp("Safari")])
         #expect(brain.requests.get().first?.observation?.app?.name == "Safari")
         #expect(brain.requests.get().first?.history.map(\.text) == ["Done: Open Safari"])
@@ -560,7 +572,7 @@ import Testing
         await brain.sessions.get().last?.turnFinished.wait()
         await rig.pilot.waitForSpeculativeActions()
 
-        let outcome = await rig.run("open Safari and search for flights")
+        let outcome = await rig.run("open Safari and compare flights")
         #expect(outcome == .done(nil))
         #expect(rig.hands.actions.get().filter { $0 == .openApp("Safari") }.count == 1,
                 "duplicate open_app from Brain turn is skipped once Safari is already in front")
@@ -577,7 +589,7 @@ import Testing
         wireOpenApp(rig)
 
         // Direct run without `prepare`: foreground `plan()` pre-opens Safari before capturing Turn 1 screenshot.
-        let outcome = await rig.run("open Safari and search for Swift")
+        let outcome = await rig.run("open Safari and compare Swift books")
         #expect(outcome == .done(nil))
         #expect(brain.requests.get().count == 1)
         #expect(brain.requests.get().first?.observation?.app?.name == "Safari")
@@ -624,6 +636,48 @@ import Testing
             .move(to: compose.frame.center),
             .click(at: compose.frame.center, button: .left, count: 1),
         ])
+    }
+
+    /// Background mode: half a sentence never brings an app in front or moves the user's pointer. Nor is anything planned on
+    /// it (`noPictureOfTheUsersScreenIsSentForATaskItsWordsPlaceBehind`), unless there is no working behind the windows.
+    @Test func withBackgroundModeOnPreparingNeverOpensAnAppOrMovesThePointer() async {
+        // A whole command, a joiner, and a compound the Brain plans on: each opened the app at once in front.
+        for partial in ["open Numbers", "open Numbers and", "ava Numbers"] {
+            let brain = StreamingBrain([])
+            let rig = PilotRig(reflexes: readyReflexes(), brain: brain) { $0.backgroundMode = true }
+            wireOpenApp(rig)
+            await rig.pilot.prepare(partial)
+            #expect(rig.hands.actions.get().isEmpty, "\(partial)")
+            #expect(brain.opened == 0, "\(partial): nothing for a Brain to plan yet")
+        }
+
+        // With no stage every task runs in front: the Brain plans ahead, and its own leading open_app waits for the whole
+        // sentence too.
+        let brain = StreamingBrain([[
+            .step(Step(kind: .openApp, app: "Numbers")),
+            .step(Step(kind: .click, target: "the Blank template", doneWhen: "blank sheet is open")),
+            .end(reply: "Opened blank sheet."),
+        ]])
+        let rig = PilotRig(reflexes: readyReflexes(), brain: brain) { $0.backgroundMode = true }
+        wireOpenApp(rig)
+        rig.ax.elements.set([button(1, "Blank", CGRect(x: 480, y: 480, width: 40, height: 40))])
+        await speculate(rig, brain, "open Numbers and open a blank sheet")
+        #expect(brain.requests.get().count == 1, "planned while the user speaks")
+        #expect(rig.hands.actions.get().isEmpty)
+        #expect(await rig.run("open Numbers and open a blank sheet") == .done("Opened blank sheet."))
+        #expect(brain.requests.get().count == 1)
+        #expect(rig.hands.actions.get().first == .openApp("Numbers"))
+        #expect(rig.hands.actions.get().count == 2)
+
+        // A control named: found ahead, and the pointer stays where the user has it.
+        let compose = button(1, "Compose", CGRect(x: 200, y: 120, width: 80, height: 32))
+        let click = PilotRig(reflexes: readyReflexes(), brain: StreamingBrain([])) { $0.backgroundMode = true }
+        click.ax.find([compose])
+        await click.pilot.prepare("click Compose")
+        #expect(click.hands.actions.get().isEmpty)
+        #expect(click.ax.labelledCalls.get().count == 1, "still looked up")
+        #expect(await click.run("click Compose") == .done(nil))
+        #expect(click.hands.actions.get() == [.click(at: compose.frame.center, button: .left, count: 1)])
     }
 
     @Test func midSentencePointerPreGlideRespectsRiskyTargetsSensitiveAppsAndHook() async {
@@ -767,13 +821,6 @@ import Testing
                             direction: .down, doneWhen: "done", risky: false, path: [[0.1, 0.1], [0.2, 0.2]])
             #expect(!SpeculationPrefix.isSideEffectFree(step), "\(kind) must not be side-effect-free")
         }
-
-        let openNumbers = Step(kind: .openApp, app: "Numbers")
-        let clickBlank = Step(kind: .click, target: "Blank")
-        let openNotes = Step(kind: .openApp, app: "Notes")
-        #expect(SpeculationPrefix.leadingSafeSteps(in: [openNumbers, clickBlank, openNotes]) == [openNumbers])
-        #expect(SpeculationPrefix.leadingSafeSteps(in: [clickBlank, openNumbers]) == [])
-        #expect(SpeculationPrefix.leadingSafeSteps(in: [openNumbers, openNotes, clickBlank]) == [openNumbers, openNotes])
     }
 
     @Test func eligiblePartialsIncludeThreeWordPhrasesAndTwoWordOpenAppPrefixes() {

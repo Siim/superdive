@@ -64,11 +64,7 @@ import Testing
     }
 
     private func eventually(_ condition: @Sendable () async -> Bool) async -> Bool {
-        for _ in 0..<200 {
-            if await condition() { return true }
-            try? await Task.sleep(for: .milliseconds(10))
-        }
-        return false
+        await Starved.eventually(condition)
     }
 
     // MARK: - Type-safety and defaults
@@ -147,6 +143,87 @@ import Testing
         #expect(holds[1].durationMs == 37_000)
         #expect(holds[1].timedOut == false)
         try assertOnlyNumbersBoolsAndClosedEnums(logURL)
+    }
+
+    @Test func aPauseSaysItsCauseAsAnEnum() throws {
+        let root = try tempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let logURL = root.appendingPathComponent("superdive.log")
+        let log = DiagnosticLog(url: logURL, flushInterval: .seconds(60))
+        var run = DiagnosticRun(sink: log, sessionKind: .appVoice, brainKind: .codex)
+        for cause in DiagnosticPauseCause.allCases { run.recordPause(cause, stepIndex: 2) }
+        // A nudge ridden out counts however short it was: it is what the pauses are compared with.
+        run.recordHold(.handMoving, duration: .milliseconds(160), stepIndex: 1)
+        log.flushSync()
+        let records = try decodeRecords(logURL)
+        #expect(records.filter { $0.kind == .pause }.map(\.pauseCause) == DiagnosticPauseCause.allCases)
+        #expect(records.filter { $0.kind == .pause }.allSatisfy { $0.stepIndex == 2 })
+        #expect(records.filter { $0.kind == .hold }.map(\.holdKind) == [.handMoving])
+        #expect(try String(contentsOf: logURL, encoding: .utf8).contains(#""pause_cause":"clicked""#))
+        try assertOnlyNumbersBoolsAndClosedEnums(logURL)
+    }
+
+    /// Runs `request` over fakes with a log; `during` runs as the first action goes out.
+    private func loggedRun(_ request: String = "press cmd+n", holds: Int = 0, cut: ActionInterrupted? = nil,
+                           during: @escaping @Sendable (Pilot) async -> Void) async throws -> [DiagnosticRecord] {
+        let root = try tempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let logURL = root.appendingPathComponent("superdive.log")
+        let log = DiagnosticLog(url: logURL, flushInterval: .seconds(60))
+        let hands = RecordingHands()
+        hands.holds.set(holds)
+        hands.holdsForHand.set(true)
+        if let cut { hands.cuts.set([cut]) }
+        let pilot = Pilot(ports: PilotPorts(eyes: FakeEyes(), accessibility: FakeAccessibility(), reflexes: readyReflexes(),
+                                            brain: ScriptedBrain([]), hands: hands, guardian: FakeGuard(),
+                                            apps: FakeApps(), diagnostics: log))
+        let first = Locked(true)
+        let acted = Locked<Task<Void, Never>?>(nil)
+        hands.onPerform.set { _ in
+            guard first.mutate({ was in defer { was = false }; return was }) else { return }
+            acted.set(Task { await during(pilot) })
+        }
+        _ = await pilot.run(request, sessionKind: .appVoice)
+        await acted.get()?.value
+        log.flushSync()
+        try assertOnlyNumbersBoolsAndClosedEnums(logURL)
+        return try decodeRecords(logURL)
+    }
+
+    @Test func eachPauseIsLoggedOnceWithTheFirstCauseGiven() async throws {
+        // The takeover cuts the action off, and the tap's own pause, with its cause, comes a moment later. What the user
+        // does while it is paused is no cause of it.
+        let records = try await loggedRun(cut: ActionInterrupted(partial: false)) { pilot in
+            _ = await Starved.eventually { await pilot.isPaused }
+            await pilot.pause(cause: .clicked)
+            await pilot.pause(cause: .key)
+            await pilot.pause(cause: nil)
+            await pilot.resume()
+        }
+        #expect(records.compactMap(\.pauseCause) == [.clicked])
+    }
+
+    @Test func aDragLetGoOfForANudgeSaysTheMouseMoved() async throws {
+        let records = try await loggedRun(cut: ActionInterrupted(partial: false, handMoved: true)) { pilot in
+            _ = await Starved.eventually { await pilot.isPaused }
+            await pilot.resume()
+        }
+        #expect(records.compactMap(\.pauseCause) == [.moved])
+    }
+
+    @Test func aPauseNobodyExplainedIsOther() async throws {
+        let records = try await loggedRun(cut: ActionInterrupted(partial: false)) { pilot in
+            _ = await Starved.eventually { await pilot.isPaused }
+            await pilot.resume()
+        }
+        #expect(records.compactMap(\.pauseCause) == [.other])
+    }
+
+    @Test func aNudgeIsLoggedAsAHoldAndNoPause() async throws {
+        let records = try await loggedRun(holds: 2) { _ in }
+        #expect(records.filter { $0.holdKind == .handMoving }.count == 2)
+        #expect(records.allSatisfy { $0.pauseCause == nil })
+        #expect(records.contains { $0.kind == .runEnd && $0.outcome == .done })
     }
 
     // MARK: - Permissions and safety
@@ -287,7 +364,7 @@ import Testing
         let runner = SessionRunner(runner: FakeRunner(), process: process)
         let brain = ClaudeCodeBrain(model: "claude-sonnet-5-5", effort: "low", runner: runner,
                                     executable: URL(fileURLWithPath: "/opt/fake/bin/claude"),
-                                    timeout: .seconds(5), keepsWarmSpare: false)
+                                    timeout: Starved.never, keepsWarmSpare: false)
         let session = try await brain.openSession()
         let (events, error) = await brainCollect(session.turn(BrainRequest(task: "x")))
         #expect(error == nil)
@@ -320,7 +397,7 @@ import Testing
         let runner = CodexServerRunner(process)
         let brain = CodexBrain(model: "gpt-6-sol", effort: "low", runner: runner,
                                executable: URL(fileURLWithPath: "/opt/fake/bin/codex"),
-                               timeout: .seconds(5), maxSteps: PlanSchema.maxSteps,
+                               timeout: Starved.never, maxSteps: PlanSchema.maxSteps,
                                home: FileManager.default.homeDirectoryForCurrentUser,
                                transport: .appServer, server: nil, keepsWarmSpare: true,
                                refillDelay: .seconds(60))

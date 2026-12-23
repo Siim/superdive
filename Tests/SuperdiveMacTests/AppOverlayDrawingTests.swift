@@ -109,9 +109,7 @@ import struct SuperdiveCore.TypedTexts
         model.apply(.drawing(persistent))
         #expect(model.drawings.count == 2)
 
-        for _ in 0..<40 where model.drawings.count > 1 {
-            try? await Task.sleep(for: .milliseconds(15))
-        }
+        _ = await Starved.eventually { model.drawings.count <= 1 }
         #expect(model.drawings.count == 1)
         #expect(model.drawings[0].drawing == persistent)
     }
@@ -172,13 +170,14 @@ import struct SuperdiveCore.TypedTexts
         let items: [(id: Int, drawing: OverlayDrawing)] = [(1, circle), (2, arrow)]
 
         // Upper-left X on a menu-bar drawing stays clamped inside the display.
-        let appleDismiss = DrawingLayout.dismissButtonRect(for: circle, display: Self.display)
+        let bounds = DrawingLayout.visualBounds(of: circle, display: Self.display)
+        let appleDismiss = DrawingLayout.dismissButtonRect(forBounds: bounds, display: Self.display)
         #expect(Self.display.contains(appleDismiss))
         #expect(appleDismiss.width == DrawingLayout.dismissButtonSize)
         #expect(appleDismiss.height == DrawingLayout.dismissButtonSize)
 
         // Badge at upper-right does not collide with upper-left X button.
-        let badge = DrawingLayout.badgeCenter(for: circle, display: Self.display)
+        let badge = DrawingLayout.badgeCenter(forBounds: bounds, display: Self.display)
         #expect(!appleDismiss.contains(badge))
 
         // Hovering near the arrow's shaft hits the arrow; hovering in empty screen space away from both hits nothing.
@@ -216,18 +215,22 @@ import struct SuperdiveCore.TypedTexts
         let canvas = OverlayPanelPolicy(capturable: false, isDismissButton: false)
         #expect(canvas.excludedFromCapture, "overlay canvas must stay excluded from capture (sharingType = .none)")
         #expect(canvas.ignoresMouseEvents, "overlay canvas must remain click-through")
-        #expect(!canvas.canBecomeKey && !canvas.canBecomeMain)
-        #expect(!canvas.exposedToAccessibility)
 
         let dismiss = OverlayPanelPolicy(capturable: false, isDismissButton: true)
         #expect(dismiss.excludedFromCapture, "hover X panel must also stay excluded from capture")
         #expect(!dismiss.ignoresMouseEvents, "only the small hover X panel takes mouse clicks")
-        #expect(!dismiss.canBecomeKey && !dismiss.canBecomeMain)
-        #expect(!dismiss.exposedToAccessibility)
 
         let capturableCanvas = OverlayPanelPolicy(capturable: true, isDismissButton: false)
         #expect(!capturableCanvas.excludedFromCapture)
         #expect(capturableCanvas.ignoresMouseEvents)
+    }
+
+    /// A click on the `X` never makes Superdive active, and a look at the control under the pointer finds the app's.
+    @Test func overlayPanelsNeverTakeFocusOrShowInAccessibility() throws {
+        let panel = try #require(AppSource("Sources/Superdive/Overlay/OverlayController.swift").body(of: "private final class OverlayPanel: NSPanel"))
+        #expect(panel.contains("override var canBecomeKey: Bool { false }") && panel.contains("override var canBecomeMain: Bool { false }"))
+        #expect(panel.contains("override func isAccessibilityElement() -> Bool { false }"))
+        #expect(panel.contains("override func accessibilityHitTest(_ point: NSPoint) -> Any? { nil }"))
     }
 
     @Test func eventTraceRedactsDrawingLabelsAndText() {

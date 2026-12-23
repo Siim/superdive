@@ -11,6 +11,12 @@ public protocol SelfSpeakingAwareAudioSource: AudioCaptureSource {
     func setSelfSpeaking(_ active: Bool) async
 }
 
+/// An audio capture source that knows whether the computer's sound can reach it.
+public protocol SpeakerAwareAudioSource: AudioCaptureSource {
+    /// Whether, within `window`, sound came out in the room, or where it went isn't known; false on headphones.
+    nonisolated func outputInRoom(within window: Duration) -> Bool
+}
+
 /// Live audio from one source as Scribe wants it.
 public struct AudioCapture: Sendable {
     /// 40 ms chunks of 16 kHz mono Int16 little-endian PCM (1280 bytes each). Finishes when the source stops. A gated
@@ -284,70 +290,6 @@ struct MonoBuffer: Sendable {
     var sampleRate: Double
 }
 
-/// Zero-reallocation 40 ms chunker using a single fixed-capacity staging buffer; byte-for-byte identical to `PCMChunker`.
-private struct FastPCMChunker {
-    private var staging: [UInt8] = []
-    private var stagingCount = 0
-
-    mutating func append(_ raw: UnsafeRawBufferPointer, into out: inout [Data]) {
-        let incomingCount = raw.count
-        guard incomingCount > 0, let srcBase = raw.baseAddress else { return }
-        let chunkSize = PCMChunker.bytesPerChunk
-        let total = stagingCount + incomingCount
-
-        if total < chunkSize {
-            ensureStaging(capacity: chunkSize)
-            staging.withUnsafeMutableBytes { dst in
-                dst.baseAddress!.advanced(by: stagingCount).copyMemory(from: srcBase, byteCount: incomingCount)
-            }
-            stagingCount = total
-            return
-        }
-
-        out.reserveCapacity(out.count + total / chunkSize)
-        var offset = 0
-
-        if stagingCount > 0 {
-            let needed = chunkSize - stagingCount
-            var chunk = Data(capacity: chunkSize)
-            staging.withUnsafeBytes { stg in
-                chunk.append(stg.baseAddress!.assumingMemoryBound(to: UInt8.self), count: stagingCount)
-            }
-            chunk.append(srcBase.assumingMemoryBound(to: UInt8.self), count: needed)
-            out.append(chunk)
-            offset = needed
-            stagingCount = 0
-        }
-
-        while incomingCount - offset >= chunkSize {
-            out.append(Data(bytes: srcBase.advanced(by: offset), count: chunkSize))
-            offset += chunkSize
-        }
-
-        let remaining = incomingCount - offset
-        if remaining > 0 {
-            ensureStaging(capacity: chunkSize)
-            staging.withUnsafeMutableBytes { dst in
-                dst.baseAddress!.copyMemory(from: srcBase.advanced(by: offset), byteCount: remaining)
-            }
-            stagingCount = remaining
-        }
-    }
-
-    mutating func reset(releaseStorage: Bool = false) {
-        stagingCount = 0
-        if releaseStorage {
-            staging.removeAll(keepingCapacity: false)
-        }
-    }
-
-    private mutating func ensureStaging(capacity: Int) {
-        if staging.count < capacity {
-            staging = [UInt8](repeating: 0, count: capacity)
-        }
-    }
-}
-
 /// Resamples, cuts into 40 ms chunks and publishes. Fed from an audio thread; everything it holds is locked.
 /// With a gate, every buffer is folded to mono at the device's own rate and run through `SpeechGate` first: while the gate
 /// is closed nothing is resampled or sent, and its pre-roll waits in a bounded ring of recycled float slots.
@@ -376,7 +318,7 @@ final class AudioPipeline: Sendable {
 
     private struct State {
         var resampler = PCMResampler()
-        var chunker = FastPCMChunker()
+        var chunker = PCMChunker()
         var gate: SpeechGate<Int>?
         var slots: [MonoSlot] = []
         var freeSlots: [Int] = []

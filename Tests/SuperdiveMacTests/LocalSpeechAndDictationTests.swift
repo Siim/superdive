@@ -5,6 +5,10 @@ import Synchronization
 import Testing
 @testable import SuperdiveMac
 
+/// A speech model on this Mac, for the one check that decodes with a real one.
+private let realInstalledModel = LocalSpeechModelManager.shared.installedModel(forLanguage: "en")
+    ?? LocalSpeechModelManager.shared.installedModel(forLanguage: "et")
+
 @Suite("Local Speech Model Manager, Streaming Session & Dictation Inserter")
 struct LocalSpeechAndDictationTests {
     private func makeTempDirectory(_ name: String) throws -> URL {
@@ -29,6 +33,16 @@ struct LocalSpeechAndDictationTests {
             try marker.write(to: modelDir.appendingPathComponent("installed.json"))
         }
         return modelDir
+    }
+
+    /// The on-device engine ends a request no sooner than Scribe would, also one said without a pause.
+    @Test func theOnDeviceEngineWaitsAsLongAsScribeDoes() {
+        var config = ScribeConfig(vadSilenceThresholdSecs: ScribeConfig.openMicSilence)
+        #expect(LocalSpeechEndpoint(config) == LocalSpeechEndpoint())
+        #expect(LocalSpeechEndpoint().silence == 1.2 && LocalSpeechEndpoint().longest == 30)
+        config.vadSilenceThresholdSecs = ScribeConfig.pushToTalkSilence
+        #expect(LocalSpeechEndpoint(config).silence == 1.5)
+        #expect(LocalSpeechEndpoint(config).longest >= 300)
     }
 
     // MARK: - LocalSpeechModelManager
@@ -139,6 +153,61 @@ struct LocalSpeechAndDictationTests {
         #expect(!uiState.isInstalled(kroko.id))
     }
 
+    /// The download server hears from this Mac only when the user chose, opened or downloaded something: looking at what is
+    /// installed, as Settings, Setup and the microphone do, stays local.
+    @Test @MainActor func theModelListIsAskedForOnlyOnRequest() async throws {
+        let root = try makeTempDirectory("speech-list")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let asked = Mutex(0)
+        let old = try #require(LocalSpeechModelDescriptor.builtInCatalog.first)
+        let list = try JSONEncoder().encode(LocalSpeechModelManifest(version: 1, models: [
+            LocalSpeechModelDescriptor(id: old.id, name: "From the server", languages: old.languages, engine: old.engine,
+                                       license: old.license, attribution: old.attribution, files: old.files),
+        ]))
+        let manager = LocalSpeechModelManager(root: root, loadList: {
+            asked.withLock { $0 += 1 }
+            return list
+        })
+        let state = LocalSpeechUIState(manager: manager)
+        state.refresh()
+        _ = manager.installedModel(forLanguage: "en")
+        _ = manager.preferredDescriptor(forLanguage: "et")
+        #expect(asked.withLock { $0 } == 0)
+        #expect(state.catalog.count == LocalSpeechModelDescriptor.builtInCatalog.count, "the built-in list is there without asking")
+        await state.refreshManifest()
+        #expect(asked.withLock { $0 } == 1)
+        #expect(state.catalog.map(\.name) == ["From the server"])
+    }
+
+    /// A download takes the files the server lists now, asked once. The file is here already, so nothing is fetched.
+    @Test func aDownloadUsesTheCurrentList() async throws {
+        let root = try makeTempDirectory("speech-download")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let old = try #require(LocalSpeechModelDescriptor.builtInCatalog.first)
+        let folder = root.appendingPathComponent(old.id, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let files = try old.files.map { file in
+            let content = Data("new \(file.name)".utf8), place = folder.appendingPathComponent(file.name)
+            try content.write(to: place)
+            return LocalSpeechModelDescriptor.File(name: file.name, url: file.url,
+                                                   sha256: try LocalSpeechModelManager.sha256(of: place), bytes: Int64(content.count))
+        }
+        let asked = Mutex(0)
+        let list = try JSONEncoder().encode(LocalSpeechModelManifest(version: 1, models: [
+            LocalSpeechModelDescriptor(id: old.id, name: old.name, languages: old.languages, engine: old.engine,
+                                       license: old.license, attribution: old.attribution, files: files),
+        ]))
+        let manager = LocalSpeechModelManager(root: root, loadList: {
+            asked.withLock { $0 += 1 }
+            return list
+        })
+        manager.download(old)
+        _ = await Starved.eventually { !manager.isDownloading(old.id) }
+        #expect(manager.lastErrorSnapshot() == nil)
+        #expect(manager.isInstalled(old.id))
+        #expect(asked.withLock { $0 } == 1)
+    }
+
     // MARK: - LocalStreamingSpeechSession & Ears.live
 
     @Test func int16PCMToFloatNormalizesSamplesIncludingUnalignedSlices() {
@@ -242,7 +311,9 @@ struct LocalSpeechAndDictationTests {
     // MARK: Paste, on a clipboard of the test's own
 
     @MainActor private func clipboard(holding text: String) -> NSPasteboard {
-        let pasteboard = NSPasteboard.withUniqueName()
+        // Not `withUniqueName`: macOS gives two processes the same name now and then (9 of 24,000), and two test runs at once
+        // took the words off each other's clipboard.
+        let pasteboard = NSPasteboard(name: NSPasteboard.Name("superdive-tests-\(UUID().uuidString)"))
         pasteboard.clearContents()
         pasteboard.setString(text, forType: .string)
         return pasteboard
@@ -253,7 +324,7 @@ struct LocalSpeechAndDictationTests {
         let pasteboard = clipboard(holding: "copied earlier")
         defer { pasteboard.releaseGlobally() }
         var app: Task<String?, Never>?
-        let taken = await DictationInserter.paste("dictated", on: pasteboard, limit: .seconds(10)) {
+        let taken = await DictationInserter.paste("dictated", on: pasteboard, limit: Starved.patience) {
             app = Task { @MainActor in
                 try? await Task.sleep(for: .milliseconds(400))
                 return pasteboard.string(forType: .string)
@@ -264,12 +335,67 @@ struct LocalSpeechAndDictationTests {
         #expect(pasteboard.string(forType: .string) == "copied earlier")
     }
 
+    /// Dictation as the real one, with this clipboard and no app that reads it. `press`: what happens instead.
+    @MainActor private func dictates(on pasteboard: NSPasteboard, press: @escaping @MainActor @Sendable () -> Void = {}) -> DictatingField {
+        let notes = StubAccessibility(app: AppInfo(name: "Notes"), target: DictationTarget(isSecure: false, caret: .after("o")))
+        let name = pasteboard.name
+        return DictatingField(accessibility: notes, keys: .init(
+            paste: { @MainActor text in
+                await DictationInserter.paste(text, on: NSPasteboard(name: name), limit: .milliseconds(50)) { press() }
+            }, delete: {}, copy: { @MainActor text in DictationInserter.copy(text, to: NSPasteboard(name: name)) }))
+    }
+
     @Test @MainActor func dictationNoAppTakesStaysOnTheClipboard() async {
         let pasteboard = clipboard(holding: "copied earlier")
         defer { pasteboard.releaseGlobally() }
-        let taken = await DictationInserter.paste("dictated", on: pasteboard, limit: .milliseconds(100)) {}
-        #expect(!taken)
+        #expect(await dictates(on: pasteboard).type("dictated", continues: false) == .notTaken(text: "dictated"))
         #expect(pasteboard.string(forType: .string) == "dictated")
+        // The HUD says it is there to paste, so it is, also when something was copied in that second.
+        let name = pasteboard.name
+        let copying = dictates(on: pasteboard) {
+            NSPasteboard(name: name).clearContents()
+            NSPasteboard(name: name).setString("copied just now", forType: .string)
+        }
+        #expect(await copying.type("again", continues: false) == .notTaken(text: "again"))
+        #expect(pasteboard.string(forType: .string) == "again")
+    }
+
+    /// A second sentence no app takes doesn't push the first off the clipboard, whichever way each came there.
+    @Test @MainActor func wordsKeptForPastingAddUpWhileTheyAreThere() async {
+        let pasteboard = clipboard(holding: "copied earlier")
+        defer { pasteboard.releaseGlobally() }
+        func read() -> String? { pasteboard.string(forType: .string) }
+        DictationInserter.copy("Hello Anna.", to: pasteboard)
+        #expect(read() == "Hello Anna.")
+        DictationInserter.copy("See you.", to: pasteboard)
+        #expect(read() == "Hello Anna. See you.")
+        _ = await dictates(on: pasteboard).type("On Friday", continues: false)
+        #expect(read() == "Hello Anna. See you. On Friday")
+        // One that is typed in between goes through the clipboard, and leaves them there.
+        let taken = await DictationInserter.paste("typed", on: pasteboard, limit: .seconds(10)) {
+            _ = pasteboard.string(forType: .string)
+        }
+        #expect(taken && read() == "Hello Anna. See you. On Friday")
+        DictationInserter.copy("then.", to: pasteboard)
+        #expect(read() == "Hello Anna. See you. On Friday then.")
+        // Something the user copies meanwhile ends it.
+        pasteboard.clearContents()
+        pasteboard.setString("copied just now", forType: .string)
+        DictationInserter.copy("Bye.", to: pasteboard)
+        #expect(read() == "Bye.")
+        // Another clipboard has its own.
+        let other = clipboard(holding: "x")
+        defer { other.releaseGlobally() }
+        DictationInserter.copy("Else.", to: other)
+        #expect(other.string(forType: .string) == "Else.")
+    }
+
+    /// An edit no app took: nothing of it is left behind.
+    @Test @MainActor func aReplacementNoAppTakesGivesTheClipboardBack() async {
+        let pasteboard = clipboard(holding: "copied earlier")
+        defer { pasteboard.releaseGlobally() }
+        #expect(!(await DictationInserter.paste("shorter", on: pasteboard, limit: .milliseconds(100)) {}))
+        #expect(pasteboard.string(forType: .string) == "copied earlier")
     }
 
     @Test @MainActor func somethingCopiedDuringThePasteIsKept() async {
@@ -302,27 +428,24 @@ struct LocalSpeechAndDictationTests {
         let paste: @Sendable (String) async -> Bool = { text in pasted.withLock { $0.append(text) }; return true }
         let notes = StubAccessibility(app: AppInfo(name: "Notes"), target: DictationTarget(isSecure: false, caret: .after("o")))
         #expect(await DictationInserter.insert("  world  ", accessibility: notes, paste: paste)
-                == .inserted(characterCount: 6, appName: "Notes"))
+                == .inserted(DictatedPiece(text: " world", place: nil), appName: "Notes"))
         // An editor Accessibility can't read: only a sentence that follows another gets a space.
         let slack = StubAccessibility(app: AppInfo(name: "Slack"), target: nil)
         #expect(await DictationInserter.insert("ship it", accessibility: slack, paste: paste)
-                == .inserted(characterCount: 7, appName: "Slack"))
+                == .inserted(DictatedPiece(text: "ship it", place: nil), appName: "Slack"))
         #expect(await DictationInserter.insert("right away.", accessibility: slack, continues: true, paste: paste)
-                == .inserted(characterCount: 12, appName: "Slack"))
+                == .inserted(DictatedPiece(text: " right away.", place: nil), appName: "Slack"))
         #expect(pasted.withLock { $0 } == [" world", "ship it", " right away."])
 
         #expect(await DictationInserter.insert(" lost? ", accessibility: slack, continues: true) { _ in false }
                 == .notTaken(text: "lost?"))
     }
 
-    @Test func realInstalledSherpaOnnxModelConnectsDecodesAndCommitsWithoutHanging() async throws {
-        // Runs against any real installed model (e.g., Superscribe Lite's cached Kroko or TalTech model)
-        // when present on disk; skips cleanly on bare CI runners with no downloaded models.
-        let manager = LocalSpeechModelManager.shared
-        guard let installed = manager.installedModel(forLanguage: "en")
-            ?? manager.installedModel(forLanguage: "et") else {
-            return
-        }
+    /// Runs against any real installed model (e.g., Superscribe Lite's cached Kroko or TalTech model); skipped where none
+    /// is on disk, as on bare CI runners.
+    @Test(.enabled(if: realInstalledModel != nil, "no speech model is installed"))
+    func realInstalledSherpaOnnxModelConnectsDecodesAndCommitsWithoutHanging() async throws {
+        let installed = try #require(realInstalledModel)
 
         let session = LocalStreamingSpeechSession(model: installed)
         let collector = Task<[TranscriptEvent], Never> {
@@ -344,6 +467,29 @@ struct LocalSpeechAndDictationTests {
         let events = await collector.value
         #expect(events.contains(.started))
         #expect(events.contains { if case .committed = $0 { return true }; return false })
+    }
+
+    /// As the process ends: the call in progress is let through to its end, and nothing calls the library after it. It threw
+    /// a C++ exception then, and quitting during on-device speech looked like a crash.
+    @Test(.enabled(if: realInstalledModel != nil, "no speech model is installed"))
+    func onceClosedNothingReachesTheSpeechLibrary() async throws {
+        let installed = try #require(realInstalledModel)
+        let cache = LocalStreamingRecognizerCache()
+        let lease = try await cache.checkout(model: installed, endpoint: LocalSpeechEndpoint())
+        let started = Mutex(false), ended = Mutex(false)
+        async let inProgress = cache.use(lease) { _ in
+            started.withLock { $0 = true }
+            usleep(100_000)
+            ended.withLock { $0 = true }
+            return 1
+        }
+        #expect(await Starved.eventually { started.withLock { $0 } })
+        cache.close(within: 60)
+        #expect(ended.withLock { $0 }, "it waits for the call in progress")
+        #expect(await inProgress == 1)
+        #expect(await cache.use(lease) { _ in 2 } == nil)
+        cache.release(lease)
+        await #expect(throws: CancellationError.self) { _ = try await cache.checkout(model: installed, endpoint: LocalSpeechEndpoint()) }
     }
 }
 

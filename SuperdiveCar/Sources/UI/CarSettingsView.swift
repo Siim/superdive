@@ -22,7 +22,7 @@ struct CarSettingsView: View {
 
         var subtitle: String {
             switch self {
-            case .mac: "Point at the QR code in Mac Superdive → Settings → Remote / CarPlay."
+            case .mac: "Point at the QR code in Mac Superdive → Settings → CarPlay & iPhone Remote."
             case .t3Code: "Point at the pairing QR code shown by your T3 Code server."
             }
         }

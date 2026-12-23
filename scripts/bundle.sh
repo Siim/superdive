@@ -5,7 +5,8 @@
 #   scripts/bundle.sh --notarize     release build, notarized and stapled, zipped to dist/Superdive.zip
 #   scripts/bundle.sh --dmg          release build packaged into dist/Superdive.dmg
 #   scripts/bundle.sh --release      shorthand for --notarize --dmg (notarized, stapled .app, .zip, and .dmg), and the
-#                                    signed dist/appcast.xml that installed copies update from (scripts/appcast.sh)
+#                                    signed dist/appcast.xml that installed copies update from (scripts/appcast.sh;
+#                                    without the project's signing key the feed is skipped)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -22,6 +23,8 @@ for arg in "$@"; do
     esac
 done
 APP="dist/Superdive.app"
+CLI="dist/superdive"
+CLI_ID="com.haugas.superdive.cli"
 ICNS="assets/icons/macos/AppIcon.icns"
 DMG_OUT="dist/Superdive.dmg"
 DMG_BG="assets/dmg/dmg-background.png"
@@ -36,6 +39,18 @@ if [[ "$DMG" == true ]]; then
         echo "Error: missing DMG background asset: $DMG_BG" >&2
         exit 1
     fi
+fi
+
+# The update feed comes last, so what it needs is checked first.
+FEED=false
+if [[ "$NOTARIZE" == true && "$DMG" == true ]]; then
+    code=0
+    scripts/appcast.sh --check || code=$?
+    case "$code" in
+        0) FEED=true ;;
+        3) echo "Going on without the update feed." ;;
+        *) exit "$code" ;;
+    esac
 fi
 
 SUBMIT_DIR=""
@@ -62,7 +77,7 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$APP/Contents/Framewor
 cp "$BIN/Superdive" "$APP/Contents/MacOS/Superdive"
 cp "Sources/Superdive/Info.plist" "$APP/Contents/Info.plist"
 printf 'APPL????' > "$APP/Contents/PkgInfo"
-cp "$BIN/superdive-cli" "dist/superdive"
+cp "$BIN/superdive-cli" "$CLI"
 
 # Sparkle (automatic updates). Its XPC services are only for sandboxed apps, which Superdive can't be; headers and
 # module maps are only for building.
@@ -107,6 +122,7 @@ if [[ "$IDENTITY" == "-" ]]; then
     for nested in "$SPARKLE/Versions/B/Autoupdate" "$SPARKLE/Versions/B/Updater.app" "$SPARKLE" "$APP"; do
         codesign --force --sign - "$nested" >/dev/null
     done
+    codesign --force --identifier "$CLI_ID" --sign - "$CLI" >/dev/null
     echo "Signed ad-hoc: macOS asks for the permissions again after each rebuild."
 else
     # The hardened runtime (notarization requires it) refuses the microphone without its entitlement.
@@ -118,9 +134,15 @@ else
     done
     codesign --force --options runtime "$TIMESTAMP" --entitlements "Sources/Superdive/Superdive.entitlements" \
         --sign "$IDENTITY" "$APP" >/dev/null
+    # The command line runs the same code, so it gets the same signature and entitlements (microphone, calendars). It
+    # needs no others: MLX makes no code at run time, every library but macOS's own is linked in, and the Apple events of
+    # `superdive eval` are osascript's.
+    codesign --force --options runtime "$TIMESTAMP" --entitlements "Sources/Superdive/Superdive.entitlements" \
+        --identifier "$CLI_ID" --sign "$IDENTITY" "$CLI" >/dev/null
     echo "Signed with $(codesign -dvv "$APP" 2>&1 | awk -F= '/^Authority=/ {print $2; exit}')"
 fi
 codesign --verify --deep --strict "$APP"
+codesign --verify --strict "$CLI"
 
 # The test app `superdive bgcheck` launches without activation (LaunchServices launches only bundles).
 FIXTURE="dist/BackgroundFixture.app"
@@ -201,8 +223,12 @@ if [[ "$DMG" == true ]]; then
     fi
 fi
 
-if [[ "$NOTARIZE" == true && "$DMG" == true ]]; then
+if [[ "$FEED" == true ]]; then
     scripts/appcast.sh
+elif [[ "$NOTARIZE" == true && "$DMG" == true ]]; then
+    # A feed from an earlier build would describe another zip.
+    rm -f dist/appcast.xml
+    echo "Skipped the update feed (dist/appcast.xml): it needs the project's signing key. The DMG and zip are complete."
 fi
 
 echo "Built $APP, $FIXTURE, dist/superdive and dist/mlx.metallib"

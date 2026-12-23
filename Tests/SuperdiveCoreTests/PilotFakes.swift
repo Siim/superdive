@@ -155,6 +155,14 @@ final class FakeAccessibility: Accessibility, @unchecked Sendable {
         return await labelledAnswer.get()(target, near)
     }
 
+    /// Answers `menuCommand(path:)`.
+    let menuAnswer = Locked<@Sendable ([String]) -> FoundMenuCommand?>({ _ in nil })
+    func menuCommand(path: [String]) async -> FoundMenuCommand? { menuAnswer.get()(path) }
+
+    /// How many items the focused list has selected.
+    let selectedCount = Locked<Int?>(nil)
+    func selectedItemCount() async -> Int? { selectedCount.get() }
+
     /// Answers `windowOwner(at:)`: the bundle ID of the app whose window is on top at a point. Every point asked is
     /// recorded in `windowOwnerCalls`.
     let windowOwnerAnswer = Locked<@Sendable (CGPoint) -> String?>({ _ in nil })
@@ -164,6 +172,10 @@ final class FakeAccessibility: Accessibility, @unchecked Sendable {
         windowOwnerCalls.mutate { $0.append(point) }
         return windowOwnerAnswer.get()(point)
     }
+
+    /// Answers `ownersOnTop()`: whose windows lie over the front app's.
+    let onTop = Locked<[String]>([])
+    func ownersOnTop() async -> [String] { onTop.get() }
 
     /// Runs on every read of the frontmost app.
     let onFrontmost = Locked<@Sendable () async -> Void>({})
@@ -276,6 +288,8 @@ final class RecordingHands: Hands, @unchecked Sendable {
     /// The next this many actions are held back (`ActionHeld`) instead of performed, as TaskHands does when the user was
     /// busy after the Pilot last looked.
     let holds = Locked(0)
+    /// What holds them back: true for a nudge of the mouse.
+    let holdsForHand = Locked(false)
     /// Every action held back, in order.
     let held = Locked<[Action]>([])
     /// The next actions are cut off with these after they are recorded, as `CGEventHands` does when the user takes over
@@ -289,7 +303,7 @@ final class RecordingHands: Hands, @unchecked Sendable {
             return true
         }) {
             held.mutate { $0.append(action) }
-            throw ActionHeld()
+            throw ActionHeld(handMoved: holdsForHand.get())
         }
         actions.mutate { $0.append(action) }
         onPerform.get()(action)
@@ -301,10 +315,17 @@ final class FakeGuard: ActionGuard, @unchecked Sendable {
     let answer = Locked(true)
     let modes = Locked<[ConfirmMode]>([])
     let steps = Locked<[Step]>([])
+    /// Why each card's OK had to be a click (`ReviewHand`), nil for one voice may give too.
+    let reviewHands = Locked<[ReviewHand?]>([])
     let onConfirm = Locked<@Sendable (Step) -> Void>({ _ in })
     let waitBeforeConfirm = Locked<(@Sendable (Step) async -> Void)?>(nil)
     /// Optional async handler for tests that hold a review card open or observe cancellation.
     let handler = Locked<(@Sendable (Step, ConfirmMode) async -> Bool)?>(nil)
+
+    func confirm(_ step: Step, mode: ConfirmMode, hand: ReviewHand?) async -> Bool {
+        reviewHands.mutate { $0.append(hand) }
+        return await confirm(step, mode: mode)
+    }
 
     func confirm(_ step: Step, mode: ConfirmMode) async -> Bool {
         modes.mutate { $0.append(mode) }
@@ -318,7 +339,22 @@ final class FakeGuard: ActionGuard, @unchecked Sendable {
 
 struct FakeApps: AppCatalog {
     var names = ["Notes", "Numbers", "Safari", "Mail", "Calculator", "Google Chrome"]
+    /// The app each name opens, where a test cares.
+    var opens: [String: AppInfo] = [:]
     func appNames() async -> [String] { names }
+    func app(toOpen name: String) async -> AppInfo? { opens[name] }
+}
+
+/// The Pilot's events, read off its stream by another task: a test that looks at them waits until the run's last one is in.
+extension Locked where Value == [PilotEvent] {
+    /// Waits for the end of a run that started when `before` events were there: its outcome, and the state after it.
+    func ended(after before: Int) async {
+        _ = await Starved.eventually {
+            let events = self.get().dropFirst(before)
+            guard let outcome = events.lastIndex(where: { if case .outcome = $0 { true } else { false } }) else { return false }
+            return events[outcome...].contains { [.state(.done), .state(.failed), .state(.stopped)].contains($0) }
+        }
+    }
 }
 
 /// Builds a Pilot over fakes with fast timeouts.
@@ -374,7 +410,7 @@ struct PilotRig {
         pilot = Pilot(ports: PilotPorts(eyes: eyes, accessibility: ax, reflexes: reflexesPort ?? reflexes,
                                         brain: brain ?? self.brain, hands: hands, guardian: guardian,
                                         apps: FakeApps(), memory: memory),
-                      settings: settings, warmPool: warmPool, now: now)
+                      settings: settings, warmPool: warmPool, now: now, speculationMaxAge: Starved.never)
         let events = self.events
         let stream = pilot.events
         Task { for await event in stream { events.mutate { $0.append(event) } } }
@@ -385,9 +421,30 @@ struct PilotRig {
     }
 
     func run(_ request: String, origin: RequestOrigin = .openMic, isContinuation: Bool = false) async -> Outcome {
+        let before = events.get().count
         let outcome = await pilot.run(request, origin: origin, isContinuation: isContinuation)
-        try? await Task.sleep(for: .milliseconds(10))
+        await events.ended(after: before)
         return outcome
+    }
+
+    /// The screen settles only once the whole of the first plan is in. A one-shot Brain's steps come through a stream too, and
+    /// the look after step 1 asks about step 2 only when it knows it. An app the request names first is opened before the
+    /// Brain is even asked, so that settling has no plan to wait for.
+    func settlesOnceThePlanIsIn() {
+        let events = self.events, requests = brain.requests, steps = brain.plans.get().first?.steps.count ?? 0
+        eyes.onSettle.set {
+            guard !requests.get().isEmpty else { return }
+            _ = await Starved.eventually {
+                events.get().contains { if case .plan(let plan) = $0 { plan.steps.count >= steps } else { false } }
+            }
+        }
+    }
+
+    /// Waits until step `index` is finished, for what comes between two steps: a pause while the step still acts is
+    /// something else (its result was never seen, so the Pilot looks and plans again).
+    func finished(step index: Int) async {
+        let events = self.events
+        _ = await Starved.eventually { events.get().contains(.stepFinished(index: index)) }
     }
 
     /// Every `.plan` the Pilot emitted, in order.

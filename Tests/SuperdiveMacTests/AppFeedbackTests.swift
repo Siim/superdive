@@ -129,14 +129,18 @@ import struct SuperdiveCore.Usage
         #expect(lines.contains("panel: topRight"))
         #expect(lines.contains("approval: countdown 8 s"))
         #expect(lines.contains("keep focus: automatic"))
-        #expect(lines.contains("sensitive apps: 15"))
+        #expect(lines.contains("sensitive apps: \(PilotSettings.builtInSensitiveApps.count + 1)"))
         #expect(lines.contains("thresholds: risk 0.50"))
         #expect(lines.contains("shortcuts: talk ⌥Space, type ⌥⇧Space"))
         let plain = FeedbackReport.settingsLines(pilot: PilotSettings(), service: ServiceSettings(), app: AppPreferences())
         #expect(plain.contains("custom instructions: none"))
         #expect(plain.contains("keep focus: automatic"))
         #expect(plain.contains("thresholds: defaults"))
-        #expect(plain.contains("sensitive apps: 14 (default)"))
+        #expect(plain.contains("sensitive apps: \(PilotSettings.builtInSensitiveApps.count) (default)"))
+        var older = PilotSettings()
+        older.sensitiveApps = ["com.apple.Terminal"] // saved before the others were built in
+        #expect(FeedbackReport.settingsLines(pilot: older, service: ServiceSettings(), app: AppPreferences())
+            .contains("sensitive apps: \(PilotSettings.builtInSensitiveApps.count) (default)"))
         var offPilot = PilotSettings()
         offPilot.keepFocus = .off
         let offLines = FeedbackReport.settingsLines(pilot: offPilot, service: ServiceSettings(), app: AppPreferences())
@@ -164,10 +168,11 @@ import struct SuperdiveCore.Usage
         service.brainModel = "sk-SECRET-1"
         service.brainEffort = "SECRET-2"
         service.jevModel = "SECRET-3"
+        service.jevVoiceModel = "SECRET-4"
         let text = FeedbackReport.settingsLines(pilot: PilotSettings(), service: service, app: AppPreferences())
             .joined(separator: "\n")
         #expect(!text.contains("SECRET"))
-        #expect(text.contains("brain: claude-code, model custom, effort custom\njev: custom, 60 fps"))
+        #expect(text.contains("brain: claude-code, model custom, effort custom\njev: custom, open mic custom, 60 fps"))
         #expect(text.contains("speed preset: custom"))
         #expect(text.contains("action speed: balanced"))
 
@@ -181,7 +186,7 @@ import struct SuperdiveCore.Usage
 
         let suggested = FeedbackReport.settingsLines(pilot: PilotSettings(), service: ServiceSettings(), app: AppPreferences())
         #expect(suggested.contains("brain: claude-code, model claude-sonnet-5-5, effort low"))
-        #expect(suggested.contains("jev: jev-1.14.0, 60 fps"))
+        #expect(suggested.contains("jev: jev-1.14.0, open mic jev-1.16.0, 60 fps"))
         #expect(suggested.contains("speed preset: default"))
         #expect(suggested.contains("action speed: balanced"))
     }

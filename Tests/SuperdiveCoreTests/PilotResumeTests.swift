@@ -11,10 +11,7 @@ import Testing
         rig.ax.secureInput.set(true)
         let pilot = rig.pilot, ax = rig.ax
         Task {
-            for _ in 0..<400 {
-                if await pilot.isPaused { break }
-                try? await Task.sleep(for: .milliseconds(5))
-            }
+            _ = await Starved.eventually { await pilot.isPaused }
             meanwhile()
             ax.secureInput.set(false)
             await pilot.resume()
@@ -32,10 +29,7 @@ import Testing
             guard !armed.mutate({ was -> Bool in defer { was = true }; return was }) else { return }
             ax.secureInput.set(true)
             Task {
-                for _ in 0..<400 {
-                    if await pilot.isPaused { break }
-                    try? await Task.sleep(for: .milliseconds(5))
-                }
+                _ = await Starved.eventually { await pilot.isPaused }
                 meanwhile()
                 ax.secureInput.set(false)
                 await pilot.resume()
@@ -483,11 +477,9 @@ import Testing
 
     // MARK: Steps decided before a pause that started earlier
 
-    /// Polls `condition` for up to two seconds.
+    /// Polls `condition` until it holds, or `Starved.patience` has passed.
     private func until(_ condition: () -> Bool) async {
-        for _ in 0..<400 where !condition() {
-            try? await Task.sleep(for: .milliseconds(5))
-        }
+        _ = await Starved.eventually(condition)
     }
 
     /// Runs `request` on a Brain whose only step is held back until the user has taken over: the step arrives while
@@ -636,6 +628,32 @@ import Testing
         #expect(rig.reflexes.asks.get().filter(Self.isLook).count == 1)
     }
 
+    @Test func anApprovedClickNudgedOnItsWayIsntAskedAboutTwice() async {
+        // Approve, and the hand is still on the mouse as the pointer sets off: the OK holds for the same control.
+        let rig = PilotRig(reflexes: readyReflexes(), plans: [Plan(steps: [
+            Step(kind: .click, target: "the Post button", risky: true),
+        ])])
+        rig.hands.holds.set(2)
+        rig.hands.holdsForHand.set(true)
+        #expect(await rig.run("post the update and stop") == .done(nil))
+        #expect(rig.guardian.modes.get().count == 1)
+        #expect(rig.hands.held.get().count == 2)
+        #expect(rig.hands.actions.get().count == 1)
+    }
+
+    @Test func tenNudgesInARowNeverPauseOrLoseTheClick() async {
+        // The live check's worst case: the mouse is nudged on the way to the same click again and again.
+        let rig = PilotRig(reflexes: readyReflexes())
+        rig.hands.holds.set(10)
+        rig.hands.holdsForHand.set(true)
+        #expect(await rig.run("click the OK button") == .done(nil))
+        #expect(rig.hands.held.get().count == 10)
+        #expect(rig.hands.actions.get().count == 1, "once, on a fresh look")
+        #expect(!rig.events.get().contains(.state(.paused)))
+        #expect(rig.reflexes.asks.get().filter { $0.target == "the OK button" }.count == 11)
+        #expect(rig.brain.requests.get().isEmpty, "looking again is enough: no new plan")
+    }
+
     @Test func aHeldKeyReplansWhenTheUsersInputMovedTheFocus() async {
         let rig = PilotRig(reflexes: readyReflexes())
         rig.hands.holds.set(1)
@@ -678,10 +696,7 @@ import Testing
         rig.hands.holds.set(1)
         let pilot = rig.pilot
         Task {
-            for _ in 0..<400 {
-                if await pilot.isPaused { break }
-                try? await Task.sleep(for: .milliseconds(5))
-            }
+            _ = await Starved.eventually { await pilot.isPaused }
             await pilot.resume()
         }
         let outcome = await rig.run("click the OK button")

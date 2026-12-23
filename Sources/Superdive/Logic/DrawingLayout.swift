@@ -198,13 +198,6 @@ enum DrawingLayout {
         return HUDPlacement.clamp(candidate, into: display.insetBy(dx: 4, dy: 4))
     }
 
-    /// The upper-left corner rect of a drawing's hover `X` dismiss button, clamped inside `display` when provided.
-    static func dismissButtonRect(for drawing: OverlayDrawing, display: CGRect? = nil,
-                                  textSize: CGSize? = nil) -> CGRect {
-        let bounds = visualBounds(of: drawing, display: display, textSize: textSize)
-        return dismissButtonRect(forBounds: bounds, display: display)
-    }
-
     /// Numbered teach badge center derived from already-computed visual `bounds`.
     static func badgeCenter(forBounds bounds: CGRect, display: CGRect? = nil) -> CGPoint {
         var x = bounds.maxX - 2
@@ -215,33 +208,6 @@ enum DrawingLayout {
             y = min(max(y, display.minY + inset), display.maxY - inset)
         }
         return CGPoint(x: x, y: y)
-    }
-
-    /// Center point of a drawing's numbered teach badge (`1`, `2`, `3`, …) at the upper-right corner, clear of the upper-left `X`.
-    static func badgeCenter(for drawing: OverlayDrawing, display: CGRect? = nil,
-                            textSize: CGSize? = nil) -> CGPoint {
-        let bounds = visualBounds(of: drawing, display: display, textSize: textSize)
-        return badgeCenter(forBounds: bounds, display: display)
-    }
-
-    /// Euclidean distance from `p` to line segment `a`–`b`.
-    static func distanceFromPoint(_ p: CGPoint, toSegment a: CGPoint, _ b: CGPoint) -> CGFloat {
-        let vx = b.x - a.x
-        let vy = b.y - a.y
-        let lenSq = vx * vx + vy * vy
-        guard lenSq > 1e-6 else { return hypot(p.x - a.x, p.y - a.y) }
-        let t = min(max(((p.x - a.x) * vx + (p.y - a.y) * vy) / lenSq, 0), 1)
-        let projX = a.x + t * vx
-        let projY = a.y + t * vy
-        return hypot(p.x - projX, p.y - projY)
-    }
-
-    /// Whether `point` hovers `drawing`. Thin strokes (arrows, paths) use segment distance so empty screen space never
-    /// triggers them; once hovered, moving toward the upper-left `X` button keeps hover sticky so it never flickers off.
-    static func hits(_ drawing: OverlayDrawing, at point: CGPoint, isCurrentlyHovered: Bool,
-                     display: CGRect? = nil, textSize: CGSize? = nil) -> Bool {
-        hitTest(drawing, at: point, isCurrentlyHovered: isCurrentlyHovered,
-                display: display, textSize: textSize, precomputed: nil) != nil
     }
 
     /// Finds the topmost hovered drawing at `point` (global CG points). Keeps `currentHoveredID` pinned while the cursor
@@ -406,9 +372,4 @@ struct OverlayPanelPolicy: Equatable, Sendable {
     var excludedFromCapture: Bool { !capturable }
     /// Full-screen overlay panels stay click-through at all times; only the small hover `X` panel accepts mouse events.
     var ignoresMouseEvents: Bool { !isDismissButton }
-    /// Overlay panels never become key or main windows, so clicking `X` never activates Superdive.
-    var canBecomeKey: Bool { false }
-    var canBecomeMain: Bool { false }
-    /// Overlay panels never appear in Accessibility hit-test queries.
-    var exposedToAccessibility: Bool { false }
 }

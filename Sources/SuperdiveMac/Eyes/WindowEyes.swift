@@ -77,6 +77,7 @@ public final class WindowEyes: CapturingEyes, Sendable {
 
     public let target: TargetWindow
     private let settings: ServiceSettings
+    private let hidden: HiddenApps
     private let source: any WindowShotSource
     private let minimized: @Sendable () async -> Bool?
     private let skipAXMinimizedWhenOnScreen: Bool
@@ -106,8 +107,9 @@ public final class WindowEyes: CapturingEyes, Sendable {
          minimized: @escaping @Sendable () async -> Bool?, settle: SettleConfig = SettleConfig(),
          reuseWithin: Duration = .milliseconds(100), shotSpacing: Duration = .milliseconds(20),
          maxLongSide: Int = 2 * EyesLimits.maxImageSide, historyCapacity: Int = 8,
-         skipAXMinimizedWhenOnScreen: Bool = false) {
+         skipAXMinimizedWhenOnScreen: Bool = false, hidden: HiddenApps = .shared) {
         self.target = target
+        self.hidden = hidden
         self.settings = settings
         self.source = source
         self.minimized = minimized
@@ -141,6 +143,12 @@ public final class WindowEyes: CapturingEyes, Sendable {
     var minimizedUnknownError: SuperdiveError { .refused("Can't tell whether \(target.app.name)'s window is minimized.") }
     var closedError: SuperdiveError { .refused("\(target.app.name)'s window closed.") }
     static let notRunning = SuperdiveError.refused("Screen capture is not running. Call start() first.")
+
+    /// A target the user hid from Superdive since the task began is looked at no more, not even a picture from before.
+    private func refuseIfHidden() throws {
+        guard hidden.app(for: target.app) != nil else { return }
+        throw SuperdiveError.refused("The app this task works in is hidden from Superdive now.")
+    }
 
     // MARK: CapturingEyes
 
@@ -252,8 +260,8 @@ public final class WindowEyes: CapturingEyes, Sendable {
     }
 
     /// Captures back to back until the window has been quiet for `SettleConfig.quietDuration` after `after` (at least
-    /// one capture newer than `after`), or `timeout` passes. Never throws for a timeout, nor when a capture fails (the
-    /// next look reports that); only for cancellation.
+    /// one capture newer than `after`, and one newer than the last change), or `timeout` passes. Never throws for a timeout,
+    /// nor when a capture fails (the next look reports that); only for cancellation.
     public func settle(after: ContinuousClock.Instant, timeout: Duration) async throws {
         guard isRunning else { return }
         state.withLock { state in
@@ -278,16 +286,16 @@ public final class WindowEyes: CapturingEyes, Sendable {
             try Task.checkCancellation()
             let now = ContinuousClock.now
             guard now < deadline else { return }
-            let (running, evaluation, newest) = state.withLock { state -> (Bool, SettleEvaluation, ContinuousClock.Instant?) in
-                guard state.running else { return (false, .settled, nil) }
-                let newest = state.lastCapturedAt
-                if let newest, newest > after {
-                    return (true, state.settle.evaluateAndRecord(after: after, deadline: deadline, now: now), newest)
-                }
-                return (true, state.settle.evaluate(after: after, deadline: deadline, now: now), newest)
+            let (isOver, newest) = state.withLock { state -> (Bool, ContinuousClock.Instant?) in
+                guard state.running else { return (true, nil) }
+                guard let newest = state.lastCapturedAt, newest > after else { return (false, state.lastCapturedAt) }
+                // The newest capture is the one that shows the last change. A stream says when something changes, but here
+                // nobody has looked since: on a busy Mac one capture can take longer than the quiet time, and a window still
+                // moving would count as quiet.
+                if let changed = state.settle.lastChangeAt, changed >= newest { return (false, newest) }
+                return (state.settle.evaluateAndRecord(after: after, deadline: deadline, now: now) == .settled, newest)
             }
-            guard running else { return }
-            if evaluation == .settled, let newest, newest > after { return }
+            if isOver { return }
             if let newest {
                 let next = newest + shotSpacing
                 if next > now {
@@ -323,6 +331,7 @@ public final class WindowEyes: CapturingEyes, Sendable {
 
     public func crop(_ region: CGRect) async throws -> Frame {
         let stored: Stored
+        try refuseIfHidden()
         if let latest = state.withLock({ $0.running ? $0.latest : nil }) {
             stored = latest
         } else {
@@ -431,6 +440,7 @@ public final class WindowEyes: CapturingEyes, Sendable {
             try Task.checkCancellation()
             enum Next { case ready(Stored), wait(Task<Stored, any Error>), fail(SuperdiveError) }
             let now = ContinuousClock.now
+            try refuseIfHidden()
             let next: Next = state.withLock { state in
                 guard state.running else { return .fail(Self.notRunning) }
                 if reuseWithin > .zero, let latest = state.latest,
@@ -456,6 +466,7 @@ public final class WindowEyes: CapturingEyes, Sendable {
                 throw error
             case .wait(let task):
                 let stored = try await task.value
+                try refuseIfHidden()
                 if after.map({ stored.capturedAt > $0 }) ?? true { return stored }
                 // It began before what this look must postdate: take another.
             }

@@ -47,7 +47,11 @@ public final class BackgroundHands: Hands, @unchecked Sendable {
         public var sentinelPollInterval: Duration
         /// Post-action window after synchronous press/click actions to catch immediate menu/sheet focus theft (≤ 50 ms).
         public var postActionFocusWindow: Duration
-        /// How long `type` waits for an `AXValue` change after `postedKeys` before falling back to `axInsertText` on plain fields.
+        /// How long the sentinel watches on after an action, while the next step is already under way (a menu can open
+        /// about 300 ms after the press behind it, measured).
+        public var focusWatch: Duration
+        /// How long `type` waits for an `AXValue` change after `postedKeys` before falling back to `axInsertText` on plain
+        /// fields. Long enough for a busy app: keys it takes in only after that would put the text in twice.
         public var keyVerifyTimeout: Duration
         /// Bundle IDs of sensitive apps that never run in the background (safety rule 7).
         public var sensitiveApps: [String]
@@ -62,7 +66,8 @@ public final class BackgroundHands: Hands, @unchecked Sendable {
             modifierPollInterval: Duration = .milliseconds(10),
             sentinelPollInterval: Duration = .milliseconds(25),
             postActionFocusWindow: Duration = .milliseconds(12),
-            keyVerifyTimeout: Duration = .milliseconds(50),
+            focusWatch: Duration = .seconds(1),
+            keyVerifyTimeout: Duration = .seconds(1),
             sensitiveApps: [String] = PilotSettings().sensitiveApps
         ) {
             self.keyGap = keyGap
@@ -74,6 +79,7 @@ public final class BackgroundHands: Hands, @unchecked Sendable {
             self.modifierPollInterval = modifierPollInterval
             self.sentinelPollInterval = sentinelPollInterval
             self.postActionFocusWindow = postActionFocusWindow
+            self.focusWatch = focusWatch
             self.keyVerifyTimeout = keyVerifyTimeout
             self.sensitiveApps = sensitiveApps
         }
@@ -81,7 +87,6 @@ public final class BackgroundHands: Hands, @unchecked Sendable {
 
     private struct MutableState {
         var lastPosted: ContinuousClock.Instant?
-        var lastWriteEdited: Bool?
     }
 
     public let target: TargetWindow
@@ -95,9 +100,6 @@ public final class BackgroundHands: Hands, @unchecked Sendable {
 
     private let writer: any AXWriter
     private let poster: any ProcessEventPoster
-    private let launcher: any BackgroundAppLauncher
-    private let apps: any AppCatalog
-    private let resolveAppURL: (@Sendable (String) async -> URL?)?
     private let eyes: (any Eyes)?
     private let simulatedClick: SimulatedBackgroundClick?
     private let frontmostTracker: FrontmostPIDTracker?
@@ -128,9 +130,6 @@ public final class BackgroundHands: Hands, @unchecked Sendable {
             writer: LiveAXWriter(),
             poster: LiveProcessEventPoster(targetPID: target.app.pid),
             inputState: LiveUserInputState(),
-            launcher: LiveBackgroundAppLauncher(),
-            apps: InstalledApps.shared,
-            resolveApp: nil,
             appClass: appClass,
             eyes: eyes,
             brake: brake,
@@ -152,9 +151,6 @@ public final class BackgroundHands: Hands, @unchecked Sendable {
         writer: any AXWriter = LiveAXWriter(),
         poster: any ProcessEventPoster,
         inputState: any UserInputStateReads = LiveUserInputState(),
-        launcher: any BackgroundAppLauncher = LiveBackgroundAppLauncher(),
-        apps: any AppCatalog = InstalledApps.shared,
-        resolveApp: (@Sendable (String) async -> URL?)? = nil,
         appClass: AppClass? = nil,
         eyes: (any Eyes)? = nil,
         brake: ActionBrake? = nil,
@@ -171,9 +167,6 @@ public final class BackgroundHands: Hands, @unchecked Sendable {
         self.accessibility = accessibility
         self.writer = writer
         self.poster = poster
-        self.launcher = launcher
-        self.apps = apps
-        self.resolveAppURL = resolveApp
         self.appClass = appClass
         self.eyes = eyes
         self.brake = brake
@@ -210,9 +203,6 @@ public final class BackgroundHands: Hands, @unchecked Sendable {
     /// When the last process-targeted event was posted.
     public var lastPosted: ContinuousClock.Instant? { state.withLock { $0.lastPosted } }
 
-    /// The `AXEdited` state read right after the most recent Accessibility text write (safety rule 9).
-    public var lastWriteEdited: Bool? { state.withLock { $0.lastWriteEdited } }
-
     /// True once the focus sentinel detected focus theft and ended background mode for this task.
     public var isBackgroundEnded: Bool { sentinel.hasEndedBackgroundMode }
 
@@ -225,7 +215,15 @@ public final class BackgroundHands: Hands, @unchecked Sendable {
         switch action {
         case let .press(element, _):
             // Never falls back to moving the pointer or HID clicks, even when `clickIfFails` is true.
-            try await press(element)
+            if element.role == "AXMenuItem" {
+                // Found again by its path, which is its label (`ScopedAccessibility.menuCommand`).
+                guard let path = element.label.flatMap(MenuPath.parse) else {
+                    throw NeedsForeground(reason: BackgroundPolicy.Reason.menuItem)
+                }
+                try await pressMenuItem(path: path)
+            } else {
+                try await press(element)
+            }
         case let .click(point, button, count):
             try await click(at: point, button: button, count: count)
         case let .type(text, into):
@@ -240,7 +238,7 @@ public final class BackgroundHands: Hands, @unchecked Sendable {
             throw NeedsForeground(reason: BackgroundPolicy.Reason.drag)
         case .openApp:
             try checkStaticGuard()
-            // Opening an app puts its new window over the user's windows (measured); explicit launches use `launchInBackground`.
+            // Opening an app puts its new window over the user's windows (measured); only with the user's OK.
             throw NeedsForeground(reason: BackgroundPolicy.Reason.openApp)
         case .move:
             // Background mode never moves or hijacks the foreground pointer: safe no-op.
@@ -357,6 +355,8 @@ public final class BackgroundHands: Hands, @unchecked Sendable {
             elementShape: shape,
             isKeyWindow: isKey
         )
+        // Whatever came of it: a click that seemed to do nothing may still open something a moment later.
+        defer { sentinel.keepWatching(for: config.focusWatch) }
         try await simulatedClick.click(request)
     }
 
@@ -460,9 +460,13 @@ public final class BackgroundHands: Hands, @unchecked Sendable {
                 try await checkPostActionFocus()
                 throw NeedsForeground(reason: "“\(MenuPath.text(item.path))” can't be run through Accessibility")
             }
+            sentinel.keepWatching(for: config.focusWatch)
             // Pressed once: NEVER press again. Poll sentinel + observable effect for up to `menuEffectTimeout` (1 s).
             let deadline = ContinuousClock.now + max(config.menuEffectTimeout, .zero)
             while true {
+                // Read before the look, so the last look is never older than the deadline: on a busy Mac one look can outlast
+                // the whole time, and what it saw says nothing of now.
+                let now = ContinuousClock.now
                 if Task.isCancelled || brake?.isEngaged == true {
                     throw ActionInterrupted(partial: true)
                 }
@@ -473,7 +477,6 @@ public final class BackgroundHands: Hands, @unchecked Sendable {
                                             baselineSequence: baselineSequence) {
                     return
                 }
-                let now = ContinuousClock.now
                 guard now < deadline else {
                     if let theft = await sentinel.checkOnce() { throw FocusStolen(theft: theft) }
                     throw OutcomeUnknown(technique: .axMenuItem)
@@ -683,7 +686,6 @@ public final class BackgroundHands: Hands, @unchecked Sendable {
         case .ok:
             // Rule 9: check AXEdited after every AX text write.
             let edited = await accessibility.isEdited()
-            state.withLock { $0.lastWriteEdited = edited }
             try await checkPostActionFocusImmediate()
             return edited
         }
@@ -795,13 +797,9 @@ public final class BackgroundHands: Hands, @unchecked Sendable {
             try await checkPostActionFocusImmediate()
         case .cut(let text):
             clipboard.copy(text)
-            let edited = await accessibility.isEdited()
-            state.withLock { $0.lastWriteEdited = edited }
             try await checkPostActionFocus()
         case .done:
             if command == .paste {
-                let edited = await accessibility.isEdited()
-                state.withLock { $0.lastWriteEdited = edited }
                 try await checkPostActionFocus()
             } else {
                 try await checkPostActionFocusImmediate()
@@ -919,9 +917,7 @@ public final class BackgroundHands: Hands, @unchecked Sendable {
             if chord.modifiers == [.command], BackgroundPolicy.documentCommandKeys.contains(chord.key) {
                 throw NeedsForeground(reason: BackgroundPolicy.Reason.documentCommand)
             }
-            if chord.modifiers == [.command], chord.key == "," {
-                throw NeedsForeground(reason: "Superdive doesn't change app settings in the background")
-            }
+            if chord == BackgroundPolicy.settingsKey { throw NeedsForeground(reason: BackgroundPolicy.Reason.settings) }
             try await pressMenuItem(forCommand: chord)
             return
         }
@@ -995,7 +991,8 @@ public final class BackgroundHands: Hands, @unchecked Sendable {
             return
         }
         try await postKeys(text: text, expectedFocus: element)
-        guard !text.isEmpty, let beforeValue else { return }
+        // A Return in it may have sent it: the field is then as empty as before, and the text went all the same.
+        guard !text.isEmpty, !text.contains(where: \.isNewline), let beforeValue else { return }
 
         // Wait briefly for the app to apply the posted keys before deciding they had no effect.
         let deadline = ContinuousClock.now + max(config.keyVerifyTimeout, .zero)
@@ -1007,40 +1004,9 @@ public final class BackgroundHands: Hands, @unchecked Sendable {
             guard now < deadline else { break }
             try? await Task.sleep(for: min(.milliseconds(5), now.duration(to: deadline)))
         }
+        // The keys went out, wherever they landed.
+        if let theft = sentinel.detectedTheft { throw FocusStolen(theft: theft) }
         try await insertText(text, into: element, isDocument: false)
-    }
-
-    // MARK: - Technique: launchInBackground (rule 4)
-
-    /// Launches an app bundle via `NSWorkspace.OpenConfiguration` with `activates = false` (never `Process`).
-    /// Refuses sensitive apps, front-only classes (games, opaque), and Superdive's own bundle.
-    public func launchInBackground(bundleURL: URL, opening documents: [URL] = []) async throws -> LaunchedApp {
-        if Task.isCancelled { throw CancellationError() }
-        if brake?.isEngaged == true { throw ActionInterrupted(partial: false) }
-        let bundleID = Bundle(url: bundleURL)?.bundleIdentifier
-        if let ownBundleID, let bundleID, bundleID == ownBundleID {
-            throw NeedsForeground(reason: "Superdive never launches itself in the background")
-        }
-        let traits = AppClassifier.traits(bundleURL: bundleURL, bundleID: bundleID)
-        let resolvedClass = AppClass.classify(traits, sensitiveApps: config.sensitiveApps)
-        if let reason = Self.frontOnlyReason(for: resolvedClass) {
-            throw NeedsForeground(reason: reason)
-        }
-        return try await launcher.launch(at: bundleURL, opening: documents)
-    }
-
-    /// Resolves `name` (bundle ID or app name) and launches it without activation via `launchInBackground(bundleURL:)`.
-    public func launchInBackground(named name: String) async throws -> LaunchedApp {
-        if Task.isCancelled { throw CancellationError() }
-        if brake?.isEngaged == true { throw ActionInterrupted(partial: false) }
-        let url: URL?
-        if let resolveAppURL {
-            url = await resolveAppURL(name)
-        } else {
-            url = await CGEventHands(apps: apps).resolveApp(name)
-        }
-        guard let url else { throw SuperdiveError.refused("No app named \(name)") }
-        return try await launchInBackground(bundleURL: url)
     }
 
     // MARK: - Internal helpers
@@ -1053,10 +1019,17 @@ public final class BackgroundHands: Hands, @unchecked Sendable {
         if Task.isCancelled { throw partial ? ActionInterrupted(partial: true) : CancellationError() }
         if brake?.isEngaged == true { throw ActionInterrupted(partial: partial) }
         if let theft = sentinel.detectedTheft {
-            throw NeedsForeground(reason: "background mode ended after \(theft.appName) took keyboard focus")
+            // The sentinel watches on by itself: it may find this between two keys. What is typed already must not be
+            // typed again in front.
+            if partial { throw FocusStolen(theft: theft) }
+            throw NeedsForeground(reason: "background mode ended, as \(theft.appName) took your keyboard")
         }
         if target.app.pid <= 0 || target.app.pid == ownPID {
             throw NeedsForeground(reason: "Superdive never acts on itself in the background")
+        }
+        // Hidden from Superdive since the task began. Part-way, what landed is said first; the next step asks.
+        if let app = accessibility.hiddenTarget {
+            throw partial ? ActionInterrupted(partial: true) : HiddenAppInTheWay(app: app, wanted: true)
         }
         if let appClass, let reason = Self.frontOnlyReason(for: appClass) {
             throw NeedsForeground(reason: reason)
@@ -1136,9 +1109,6 @@ public final class BackgroundHands: Hands, @unchecked Sendable {
 
     /// Pure policy check on a `MenuCommand` — zero AX calls.
     private func checkMenuCommandPolicy(_ command: MenuCommand) throws {
-        if command.keyEquivalent == KeyChord(modifiers: [.command], key: ",") {
-            throw NeedsForeground(reason: "Superdive doesn't change app settings in the background")
-        }
         let decision = BackgroundPolicy.decide(
             BackgroundPolicy.Request(kind: .click, appClass: .appKit, target: .menuCommand(command), keyWindow: true)
         )
@@ -1161,9 +1131,7 @@ public final class BackgroundHands: Hands, @unchecked Sendable {
         if chord.modifiers == [.command], BackgroundPolicy.documentCommandKeys.contains(chord.key) {
             throw NeedsForeground(reason: BackgroundPolicy.Reason.documentCommand)
         }
-        if chord.modifiers == [.command], chord.key == "," {
-            throw NeedsForeground(reason: "Superdive doesn't change app settings in the background")
-        }
+        if chord == BackgroundPolicy.settingsKey { throw NeedsForeground(reason: BackgroundPolicy.Reason.settings) }
         if let edit = EditCommand(chord), edit != .selectAll {
             throw NeedsForeground(reason: BackgroundPolicy.Reason.clipboard)
         }
@@ -1229,20 +1197,25 @@ public final class BackgroundHands: Hands, @unchecked Sendable {
         event.setIntegerValueField(.eventSourceUserData, value: SuperdiveEventTag)
         event.setIntegerValueField(Self.windowField, value: Int64(target.windowID))
         poster.post(event, to: target.app.pid)
+        sentinel.keepWatching(for: config.focusWatch)
         let now = ContinuousClock.now
         state.withLock { $0.lastPosted = now }
         brake?.posted(at: now)
     }
 
-    /// Post-action focus sentinel check within `config.postActionFocusWindow` (safety rule 3).
+    /// Post-action focus sentinel check within `config.postActionFocusWindow` (safety rule 3). The watch goes on for
+    /// `config.focusWatch` after it, without holding up the next step.
     private func checkPostActionFocus() async throws {
+        sentinel.keepWatching(for: config.focusWatch)
         if let theft = await sentinel.watch(for: config.postActionFocusWindow) {
             throw FocusStolen(theft: theft)
         }
     }
 
-    /// Immediate single-shot focus sentinel check (0 ms sleep) for non-menu-opening actions.
+    /// Immediate single-shot focus sentinel check (0 ms sleep) for non-menu-opening actions; the watch goes on after it
+    /// as after any other.
     private func checkPostActionFocusImmediate() async throws {
+        sentinel.keepWatching(for: config.focusWatch)
         if let theft = await sentinel.checkOnce() {
             throw FocusStolen(theft: theft)
         }

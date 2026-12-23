@@ -47,7 +47,7 @@ enum ListenCommand {
         let pilot = services.pilot(brain: BrainChoice.make(options.flags["brain"] == "none" ? nil : service),
                                    guardian: TerminalGuard(lines: lines, monitor: monitor),
                                    diagnostics: diagnostics)
-        // The open mic: a local speech gate sends only speech, turn prediction with a 1.5 s silence threshold, and the
+        // The open mic: a local speech gate sends only speech, turn prediction with a 1.15 s silence threshold, and the
         // language given (`--language auto` lets Scribe detect it).
         let language = options.flags["language"].map { $0 == "auto" ? nil : $0 } ?? "en"
         let ears: Ears
@@ -76,7 +76,10 @@ enum ListenCommand {
         // User input wins: a takeover engages the brake on the tap's thread, so the action in flight stops at its next
         // event, then the Pilot pauses.
         monitor.brake = brake
-        monitor.onTakeover = { Task { await pilot.pause() } }
+        monitor.onTakeover = { [weak monitor] in
+            let cause = monitor?.lastTakeover?.cause
+            Task { await pilot.pause(cause: cause) }
+        }
         monitor.onDoubleEscape = {
             brake.stopped()
             Task { await pilot.stop() }
@@ -87,7 +90,7 @@ enum ListenCommand {
             await pilot.forgetRecentTasks()
             guard await pilot.isRunning else { return }
             brake.engage()
-            await pilot.pause()
+            await pilot.pause(cause: .locked)
             print("\r  \(ScreenLock.pausedMessage)")
         }
         signal(SIGINT, SIG_IGN)

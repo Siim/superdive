@@ -922,10 +922,8 @@ struct G6LiveReviewTeachVoiceOverTests {
 
     // 5. Live: with working-tree early capture, the recording indicator turns on whenever capture runs — 3 runs
     @Test func g6_earlyCaptureTurnsOnRecordingIndicatorAndStreamsFramesThreeRuns() async throws {
-        guard CGPreflightScreenCaptureAccess() else {
-            Issue.record("Screen Recording permission not granted (CGPreflightScreenCaptureAccess() == false).")
-            return
-        }
+        if let blocker = CheckEnvironment.screenBlocker() { try skipLive(blocker) }
+        guard CGPreflightScreenCaptureAccess() else { try skipLive("Screen Recording isn't granted to this process") }
 
         for run in 1...3 {
             let started = ContinuousClock.now

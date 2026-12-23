@@ -97,6 +97,7 @@ struct LocalVisionSettingsSection: View {
 
     @Binding var localVision: LocalVisionSettings
     @Binding var jevModel: String
+    @Binding var jevVoiceModel: String
     @Binding var framesPerSecond: Int
     let visionState: LocalVisionUIState
     let keys: KeyCenter?
@@ -114,6 +115,7 @@ struct LocalVisionSettingsSection: View {
     init(
         localVision: Binding<LocalVisionSettings>,
         jevModel: Binding<String>,
+        jevVoiceModel: Binding<String>,
         framesPerSecond: Binding<Int>,
         visionState: LocalVisionUIState,
         keys: KeyCenter? = nil,
@@ -127,6 +129,7 @@ struct LocalVisionSettingsSection: View {
     ) {
         _localVision = localVision
         _jevModel = jevModel
+        _jevVoiceModel = jevVoiceModel
         _framesPerSecond = framesPerSecond
         self.visionState = visionState
         self.keys = keys
@@ -211,12 +214,12 @@ struct LocalVisionSettingsSection: View {
 
     private var tierZeroOCRToggle: some View {
         Toggle("Fast Apple Vision OCR clicks (Tier 0)", isOn: $localVision.visionOCREnabled)
-            .help("Uses on-device Apple Vision on the Neural Engine (~25 ms) to ground and click visible text labels in web pages, Electron apps, and custom buttons before invoking a vision model.")
+            .help(SettingsCopy.ocrHelp)
     }
 
     private var fastPlannerToggle: some View {
-        Toggle("Instant Local Fast Planner (1–3 step commands)", isOn: $localVision.fastPlannerEnabled)
-            .help("Executes everyday 1–3 step commands locally in ~300–500 ms on Turn 1 while automatically escalating complex or multi-step tasks to your Brain (Codex or Claude).")
+        Toggle("Instant Fast Planner (1–3 step commands)", isOn: $localVision.fastPlannerEnabled)
+            .help(SettingsCopy.fastPlannerHelp)
     }
 
     private var fpsStepper: some View {
@@ -654,7 +657,7 @@ struct LocalVisionSettingsSection: View {
             text: $localVision.groqModel,
             suggestions: LocalVisionSettings.groqVisionModels
         )
-        .help("Groq vision model used for ultra-fast reflexes, box grounding, and Turn-1 fast planning (e.g. qwen/qwen3.8-27b).")
+        .help("The Groq vision model that finds controls, checks steps and plans short commands (e.g. qwen/qwen3.8-27b).")
 
         if let keys {
             KeyRow(kind: .groq, entry: keys.entry(.groq), keys: keys)
@@ -666,9 +669,11 @@ struct LocalVisionSettingsSection: View {
 
     // MARK: - Jev Backend
 
-    private var jevContent: some View {
-        SuggestedField(title: "Model", text: $jevModel, suggestions: ["jev-1.14.0"])
-            .help("Pinned, so an alias update can't change behaviour silently")
+    @ViewBuilder private var jevContent: some View {
+        SuggestedField(title: "Model", text: $jevModel, suggestions: ["jev-1.14.0", "jev-1.16.0"])
+            .help("Finds controls, checks steps and reads requests. In our tests 1.14 finds more controls than 1.16.")
+        SuggestedField(title: "Model for the open mic", text: $jevVoiceModel, suggestions: ["jev-1.16.0", "jev-1.14.0"])
+            .help("Judges whether a sentence was meant for Superdive. In our tests 1.16 is better at that than 1.14.")
     }
 
     // MARK: - Shared Helpers
@@ -845,23 +850,8 @@ struct LocalVisionSettingsSection: View {
     }
 
     private var footerText: String {
-        switch localVision.backend {
-        case .localMLX:
-            switch localVision.mlxProfile {
-            case .unified:
-                return "Runs visual grounding and reflexes locally on Apple Silicon with MLX — no cloud vision API key needed and screenshots stay on this Mac. Unified mode uses one model for both speed and precision."
-            case .dualTurbo:
-                return "Runs visual grounding and reflexes locally on Apple Silicon with MLX — screenshots stay on this Mac. Dual-Model Turbo pairs a lightweight reflex model with a precision grounding model."
-            case .custom:
-                return "Runs visual grounding and reflexes locally on Apple Silicon with MLX. Custom mode lets you combine any presets or compatible HuggingFace MLX vision-language model IDs."
-            }
-        case .ollama:
-            return "Uses a local Ollama server for visual grounding and reflexes. Keep a vision-capable model pulled locally (such as qwen3-vl:4b) and click Detect Local Models to refresh."
-        case .groq:
-            return "Experimental ultra-fast cloud vision & Turn-1 fast planner on Groq LPUs (e.g. qwen/qwen3.8-27b). Requires a Groq API key (saved in your Keychain or GROQ_API_KEY). Local MLX, Ollama, and Jev remain available anytime."
-        case .jev:
-            return "Uses Jev Cloud for visual grounding and screen-change reflexes. Multi-step planning still runs through the Brain CLI you’re signed in to."
-        }
+        SettingsCopy.vision(localVision, modelsReady: areActiveModelsReady, hasJevKey: keys?.hasRequiredKeys ?? false,
+                            hasGroqKey: keys?.entry(.groq).masked != nil)
     }
 
     private func presetOptionLabel(_ preset: LocalVisionModelPreset) -> String {

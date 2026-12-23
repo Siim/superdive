@@ -26,7 +26,7 @@ import Testing
         #expect(controller.text.contains("diagnostics: (any DiagnosticSink)? = DiagnosticLog.shared"))
         #expect(controller.text.contains("diagnostics: diagnostics"))
         #expect(controller.text.contains("pilot.run(text, asked: asked, task: task, origin: origin,"))
-        #expect(controller.text.contains("isContinuation: isContinuation, sessionKind: sessionKind, preset: preset)"))
+        #expect(controller.text.contains("isContinuation: isContinuation, sessionKind: sessionKind, preset: preset,"))
         for kind in [".appTyped", ".appVoice", ".appCorrection", ".appContinuation", ".appRetry"] {
             #expect(controller.text.contains(kind), "LiveSessionController missing session kind \(kind)")
         }
@@ -34,6 +34,28 @@ import Testing
         let app = try AppSource("Sources/Superdive/SuperdiveApp.swift")
         let terminate = try #require(app.body(of: "func applicationWillTerminate("))
         #expect(terminate.contains("DiagnosticLog.shared.flushSync()"))
+        // Nothing is saved after the libraries are skipped (`ProcessEnd`).
+        let last = terminate.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.last { !$0.isEmpty && $0 != "}" }
+        #expect(last == "ProcessEnd.skipLibraries()")
+        let shutdown = try #require(AppSource("Sources/Superdive/AppModel.swift").body(of: "func shutdown()"))
+        for save in ["later?.lastSave()", "RecipeStore.shared.flush()", "memory.all()"] { #expect(shutdown.contains(save), "\(save)") }
+    }
+
+    /// Every way out of the command line goes past the libraries, and no library function takes it: it would end the tests'
+    /// own process with 0 whatever they found.
+    @Test func onlyTheProgramsThemselvesSkipTheLibraries() throws {
+        let root = DocsTests.root
+        let files = try #require(FileManager.default.enumerator(at: root.appending(path: "Sources"), includingPropertiesForKeys: nil))
+            .compactMap { $0 as? URL }.filter { $0.pathExtension == "swift" }
+        #expect(files.count > 100)
+        for file in files where file.lastPathComponent != "ProcessEnd.swift" {
+            let text = try String(contentsOf: file, encoding: .utf8), path = file.path
+            if path.contains("/superdive-cli/") {
+                #expect(text.firstMatch(of: /(^|[^A-Za-z_.])_?exit\(/) == nil, "\(file.lastPathComponent)")
+            } else if text.contains("ProcessEnd.now(") || text.contains("ProcessEnd.skipLibraries(") {
+                #expect(file.lastPathComponent == "SuperdiveApp.swift")
+            }
+        }
     }
 
     /// CLI `run` and `listen` wire DiagnosticLog.shared with `.cliRun` / `.cliListen` and flush before exiting.

@@ -83,12 +83,7 @@ private func pcmChunk(bytes: Int, amplitude: Int16) -> Data {
 
 @MainActor
 private func waitUntil(_ condition: () async -> Bool) async -> Bool {
-    let deadline = ContinuousClock.now + Starved.patience
-    while ContinuousClock.now < deadline {
-        if await condition() { return true }
-        try? await Task.sleep(for: .milliseconds(10))
-    }
-    return await condition()
+    await Starved.eventually(condition)
 }
 
 @MainActor
@@ -98,9 +93,9 @@ private func waitUntil(_ condition: () async -> Bool) async -> Bool {
         let computer = TestPCMSource()
         let ears = Ears(microphone: mic, computer: computer) { _ in CountingSpeechSession() }
 
-        let store = SettingsStore(defaults: UserDefaults(suiteName: "superdive.tests.scribe.\(UUID().uuidString)")!)
+        let store = SettingsStore(defaults: MemoryDefaults(suiteName: "superdive.tests.scribe.\(UUID().uuidString)")!)
         let keys = KeyStore(secrets: NoOpSecrets(), environment: ["ELEVENLABS_API_KEY": "test-only"], devFiles: [])
-        let listener = Listener(ears: ears, keys: keys, settings: store, apps: EmptyApps())
+        let listener = Listener(ears: ears, keys: keys, settings: store, apps: EmptyApps(), signals: .quiet)
 
         // Mic: 5 × 1280 bytes = 6400 bytes = 0.2 s. Keep the stream alive so `onTermination` doesn't stop listening.
         let transcript = try await ears.listen()
@@ -330,7 +325,7 @@ private func waitUntil(_ condition: () async -> Bool) async -> Bool {
 @Suite struct HUDUsageNoticesAndRemindersTests {
     @Test func codexRateLimitNoticeShowsInHUDExpandsOrbAndCanBeDismissedOrAutoHidden() async {
         let session = HUDTestSession()
-        let settings = SettingsStore(defaults: UserDefaults(suiteName: "superdive.tests.rl.\(UUID().uuidString)")!)
+        let settings = SettingsStore(defaults: MemoryDefaults(suiteName: "superdive.tests.rl.\(UUID().uuidString)")!)
         let fixedDate = Date(timeIntervalSince1970: 1_800_000_000)
         let hud = HUDModel(session: session, settings: settings, dateNow: { fixedDate })
         hud.autoHides = false
@@ -371,7 +366,7 @@ private func waitUntil(_ condition: () async -> Bool) async -> Bool {
     @Test func sessionReminderWithInjectableClockWakesHiddenHUDAndStopsSensors() {
         let clock = Mutex(ContinuousClock.now)
         let session = HUDTestSession()
-        let settings = SettingsStore(defaults: UserDefaults(suiteName: "superdive.tests.rem.\(UUID().uuidString)")!)
+        let settings = SettingsStore(defaults: MemoryDefaults(suiteName: "superdive.tests.rem.\(UUID().uuidString)")!)
         settings.app.listenToComputerAudio = true
         session.computerAudioOn = true
 
@@ -401,7 +396,7 @@ private func waitUntil(_ condition: () async -> Bool) async -> Bool {
 
     @Test func sessionReminderWithLoweredThresholdFiresAutomaticallyForMicAndMuteStopsIt() async {
         let session = HUDTestSession()
-        let settings = SettingsStore(defaults: UserDefaults(suiteName: "superdive.tests.rem2.\(UUID().uuidString)")!)
+        let settings = SettingsStore(defaults: MemoryDefaults(suiteName: "superdive.tests.rem2.\(UUID().uuidString)")!)
         session.micLive = true
         let hud = HUDModel(session: session, settings: settings, reminderThreshold: .milliseconds(50))
         hud.minimize()
@@ -449,7 +444,7 @@ private func waitUntil(_ condition: () async -> Bool) async -> Bool {
     @Test func eventTraceSensorsReportsRedactedScribeReminderAndRateLimitOnlyWhenActive() async {
         let clock = Mutex(ContinuousClock.now)
         let session = HUDTestSession()
-        let settings = SettingsStore(defaults: UserDefaults(suiteName: "superdive.tests.tr.\(UUID().uuidString)")!)
+        let settings = SettingsStore(defaults: MemoryDefaults(suiteName: "superdive.tests.tr.\(UUID().uuidString)")!)
         let hud = HUDModel(session: session, settings: settings, reminderThreshold: .seconds(30 * 60),
                            now: { clock.withLock { $0 } })
         hud.autoHides = false

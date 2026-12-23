@@ -392,8 +392,7 @@ struct BG11SafariDeclineTakeoverLiveTests {
 
     @MainActor
     @Test func bg11c_safariLocalFormAXFocusKeysAndAXPressSubmitWithZeroMouseEvents() async throws {
-        try #require(CheckEnvironment.screenBlocker() == nil, "BG11c requires an unlocked desktop with an active display")
-        try #require(AXIsProcessTrusted(), "BG11c requires Accessibility permission")
+        try LiveMac.require()
 
         let safariBundleID = "com.apple.Safari"
         let safariURL = try #require(
@@ -406,10 +405,9 @@ struct BG11SafariDeclineTakeoverLiveTests {
         if let existingSafari {
             MainRunLoop.pump(0.02)
             let userPIDs = await finder.userPIDs()
-            try #require(
-                !existingSafari.isActive && !userPIDs.contains(existingSafari.processIdentifier),
-                "Safari is currently the user's active app; switch away from Safari before running BG11c"
-            )
+            guard !existingSafari.isActive, !userPIDs.contains(existingSafari.processIdentifier) else {
+                try skipLive("the user is in Safari")
+            }
         }
 
         let token = String(UUID().uuidString.prefix(8))
@@ -602,9 +600,8 @@ struct BG11SafariDeclineTakeoverLiveTests {
             #expect(!safari.isActive, "Safari must remain inactive")
             #expect(NSWorkspace.shared.frontmostApplication?.processIdentifier != safariPID,
                     "Safari must not become frontmost")
-            if tapsLive.session {
-                #expect(taps.counts.session == 0, "Expected 0 tagged events at session tap, saw \(taps.counts.session)")
-            }
+            #expect(tapsLive.session, "macOS gave no event tap, so nobody looked whether events reached the user's session")
+            #expect(taps.counts.session == 0, "Expected 0 tagged events at session tap, saw \(taps.counts.session)")
 
             print("[BG11c] Safari local form passed: focus=\(Self.formatMS(focusDuration)) "
                   + "postKeys=\(Self.formatMS(keysDuration)) axPress=\(Self.formatMS(pressDuration)) "
@@ -650,8 +647,7 @@ struct BG11SafariDeclineTakeoverLiveTests {
 
     @MainActor
     @Test func bg11d_rightClickStepDeclinedNotNowLeavesFrontAppUnchanged() async throws {
-        try #require(CheckEnvironment.screenBlocker() == nil, "BG11d requires an unlocked desktop with an active display")
-        try #require(AXIsProcessTrusted(), "BG11d requires Accessibility permission")
+        try LiveMac.require()
 
         let (bundleURL, fixtureTempDir) = try Self.locateFixtureBundle()
         defer { if let fixtureTempDir { try? FileManager.default.removeItem(at: fixtureTempDir) } }
@@ -800,8 +796,7 @@ struct BG11SafariDeclineTakeoverLiveTests {
 
     @MainActor
     @Test func bg11e_clickOnTargetTriggersBackgroundTakeoverWithinOneEvent() async throws {
-        try #require(CheckEnvironment.screenBlocker() == nil, "BG11e requires an unlocked desktop with an active display")
-        try #require(AXIsProcessTrusted(), "BG11e requires Accessibility permission")
+        try LiveMac.require()
 
         let (bundleURL, fixtureTempDir) = try Self.locateFixtureBundle()
         defer { if let fixtureTempDir { try? FileManager.default.removeItem(at: fixtureTempDir) } }
@@ -1019,11 +1014,8 @@ struct BG11SafariDeclineTakeoverLiveTests {
             case .catalyst:
                 #expect(classified == .catalyst, "\(candidate.label) (\(candidate.bundleID)) should classify as .catalyst")
             case .electron:
-                // Some modern Electron apps (e.g. Discord's thin updater stub) download Electron Framework at runtime
-                // rather than shipping it under Contents/Frameworks; assert .electron whenever the framework is bundled.
-                if AXAccessibility.isElectron(bundleURL: url) {
-                    #expect(classified == .electron, "\(candidate.label) (\(candidate.bundleID)) should classify as .electron")
-                }
+                // Discord's bundle is an updater without the framework: known by its bundle ID.
+                #expect(classified == .electron, "\(candidate.label) (\(candidate.bundleID)) should classify as .electron")
             default:
                 break
             }
@@ -1034,24 +1026,10 @@ struct BG11SafariDeclineTakeoverLiveTests {
                     appClass: classified,
                     target: .element(ElementShape(hasPress: true)),
                     postedClicks: true,
-                    classCleared: false,
                     keyWindow: true
                 ))
                 #expect(unvalidatedClick == .foreground(reason: BackgroundPolicy.Reason.unmeasured),
                         "\(candidate.label) (\(classified.rawValue)) must stay foreground until validated")
-
-                let clearedClick = BackgroundPolicy.decide(.init(
-                    kind: .click,
-                    appClass: classified,
-                    target: .element(ElementShape(hasPress: true)),
-                    postedClicks: true,
-                    classCleared: true,
-                    keyWindow: true
-                ))
-                #expect(clearedClick == .background([.axPress]),
-                        "Even when cleared, \(classified.rawValue) must allow AXPress only (never postedClick)")
-                #expect(!clearedClick.techniques.contains(.postedClick))
-                #expect(!clearedClick.techniques.contains(.postedKeys))
 
                 summaries.append("\(candidate.bundleID)=\(classified.rawValue):front-until-validated")
             } else {
@@ -1062,11 +1040,9 @@ struct BG11SafariDeclineTakeoverLiveTests {
         // Verify policy invariants for every unmeasured class per docs/background-mode.md (whether installed or not).
         for unmeasuredClass in [AppClass.chromium, .electron, .catalyst] {
             let pressable = ElementShape(hasPress: true)
-            let nonPressable = ElementShape(hasPress: false)
-            let webField = ElementShape(inWebArea: true)
             let plainField = ElementShape()
 
-            // Unvalidated (`classCleared: false`): every step stays foreground with Reason.unmeasured.
+            // Every step stays foreground with Reason.unmeasured.
             for kind in [StepKind.click, .type, .key, .wait] {
                 let target: BackgroundPolicy.Target = switch kind {
                 case .click: .element(pressable)
@@ -1080,45 +1056,11 @@ struct BG11SafariDeclineTakeoverLiveTests {
                     target: target,
                     keys: kind == .key ? KeyChord(key: "a") : nil,
                     postedClicks: true,
-                    classCleared: false,
                     keyWindow: true
                 ))
                 #expect(decision == .foreground(reason: BackgroundPolicy.Reason.unmeasured),
                         "\(unmeasuredClass.rawValue) \(kind.rawValue) must stay foreground until validated")
             }
-
-            // Cleared (`classCleared: true`): strictly AX-only; posted keys and posted clicks remain forbidden.
-            let clearedPress = BackgroundPolicy.decide(.init(
-                kind: .click, appClass: unmeasuredClass, target: .element(pressable),
-                postedClicks: true, classCleared: true, keyWindow: true
-            ))
-            #expect(clearedPress == .background([.axPress]))
-
-            let clearedNonAXClick = BackgroundPolicy.decide(.init(
-                kind: .click, appClass: unmeasuredClass, target: .element(nonPressable),
-                postedClicks: true, classCleared: true, keyWindow: true
-            ))
-            #expect(clearedNonAXClick == .foreground(reason: BackgroundPolicy.Reason.unmeasured))
-
-            let clearedKeys = BackgroundPolicy.decide(.init(
-                kind: .key, appClass: unmeasuredClass, target: .focus(plainField),
-                keys: KeyChord(key: "return"), classCleared: true, keyWindow: true
-            ))
-            #expect(clearedKeys == .foreground(reason: BackgroundPolicy.Reason.unmeasured))
-
-            let clearedWebType = BackgroundPolicy.decide(.init(
-                kind: .type, appClass: unmeasuredClass, target: .element(webField),
-                classCleared: true, keyWindow: true
-            ))
-            #expect(clearedWebType == .foreground(reason: BackgroundPolicy.Reason.unmeasured))
-
-            let clearedPlainType = BackgroundPolicy.decide(.init(
-                kind: .type, appClass: unmeasuredClass, target: .element(plainField),
-                classCleared: true, keyWindow: true
-            ))
-            #expect(clearedPlainType == .background([.axFocus, .axInsertText]))
-            #expect(!clearedPlainType.techniques.contains(.postedKeys))
-            #expect(!clearedPlainType.techniques.contains(.postedClick))
         }
 
         print("[BG11f] Checked \(candidates.count) bundles (\(installedCount) installed): "

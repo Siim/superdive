@@ -542,11 +542,6 @@ public actor CodexBrain: HarnessBrain, UsageReportingBrain {
     /// Reads the JSONL events (`turn.completed`, `turn.failed`, `error`, `item.completed` agent messages) and the
     /// last-message file, which wins over the streamed agent message. `imageSize` is the pixel size of the screenshot
     /// file it was given, nil when none.
-    static func parse(_ result: ProcessResult, lastMessage: String?, model: String, maxSteps: Int,
-                      imageSize: CGSize? = nil) throws -> Plan {
-        try parseDetailed(result, lastMessage: lastMessage, model: model, maxSteps: maxSteps, imageSize: imageSize).plan
-    }
-
     static func parseDetailed(_ result: ProcessResult, lastMessage: String?, model: String, maxSteps: Int,
                               imageSize: CGSize? = nil) throws -> (plan: Plan, usage: BrainUsage?) {
         let kind = HarnessKind.codex

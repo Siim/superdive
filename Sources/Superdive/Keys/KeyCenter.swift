@@ -14,9 +14,9 @@ extension KeyKind {
 
     var purpose: String {
         switch self {
-        case .jev: "Fastest cloud vision & click grounding (default, ~200 ms). Optional if using Groq, Built-in Local MLX, or Ollama."
-        case .elevenLabs: "Turns your voice into text with Scribe. Needed for voice."
-        case .groq: "Optional ultra-fast cloud vision & fast planner (qwen3.8-27b on Groq LPUs)."
+        case .jev: "Finds controls and checks each step, and tells whether an open-mic sentence was said to Superdive. Optional with Groq, Built-in Local MLX or Ollama."
+        case .elevenLabs: "Turns your voice into text with Scribe, and speaks answers if you turn that on. Not needed for voice with On-Device speech."
+        case .groq: "Optional cloud vision and planner for short commands, instead of Jev."
         }
     }
 
@@ -25,7 +25,7 @@ extension KeyKind {
 
     var roleBadge: String {
         switch self {
-        case .jev: "Required"
+        case .jev: "Default"
         case .elevenLabs: "For voice"
         case .groq: "Optional"
         }

@@ -33,7 +33,7 @@ public enum PlanSchema {
             "text": nullableString(
                 "type: the exact final text. say: the answer. point: a short label. "
                 + "restyle: style change for Superdive's on-screen text (e.g. \"yellow on black\", \"bigger\", \"reset\"). "
-                + "mac: the command, as the instructions list them."),
+                + "scroll: pages to go, or null. mac: the command, as the instructions list them."),
             "keys": nullableString("key: one chord such as \"cmd+n\" or \"return\"."),
             "app": nullableString("open_app: the app's name."),
             "direction": [

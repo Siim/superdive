@@ -245,6 +245,8 @@ import Testing
 
     // MARK: - Core & Mac hot-path microbenchmark suite
 
+    /// The bounds are on the fastest round: a path that got slow is slow in every one, while on a busy Mac any one of them
+    /// can wait for a processor.
     @Test func coreAndMacHotPathBenchmarkSuite() throws {
         var samples: [BenchmarkSample] = []
 
@@ -281,7 +283,7 @@ import Testing
         }
         #expect(lastChangedCells > 0)
         #expect(lastDirtyRect != nil)
-        #expect(lumaSample.medianMs < 50.0)
+        #expect(lumaSample.minMs < 50.0)
         samples.append(lumaSample)
 
         // 2. RectRegion: subtracting 15 overlapping occluder rectangles from a full-screen window.
@@ -305,7 +307,7 @@ import Testing
         }
         #expect(lastVisibleArea > 0)
         #expect(lastVisibleArea < baseWindow.width * baseWindow.height)
-        #expect(rectSample.medianMs < 50.0)
+        #expect(rectSample.minMs < 50.0)
         samples.append(rectSample)
 
         // 3. LabelMatch + Grounding.choose across 250 synthetic UIElements.
@@ -331,7 +333,7 @@ import Testing
         #expect(lastRankedCount > 0)
         #expect(lastLabelChoice == .one(expectedExportButton))
         #expect(lastFallbackChoice == .one(expectedExportButton))
-        #expect(groundingSample.medianMs < 50.0)
+        #expect(groundingSample.minMs < 50.0)
         samples.append(groundingSample)
 
         // 4. Grammar.parse + SpeculationPrefix.relation batch.
@@ -388,7 +390,7 @@ import Testing
         #expect(lastRelationExact)
         #expect(lastRelationPrefix)
         #expect(lastRelationContradiction)
-        #expect(grammarSample.medianMs < 50.0)
+        #expect(grammarSample.minMs < 50.0)
         samples.append(grammarSample)
 
         // 5. SafetyRules + ScopeGuard + SensitiveDataScanner.
@@ -440,7 +442,7 @@ import Testing
         #expect(lastSensitiveCount == 2)
         #expect(!lastRedacted.contains("4242 4242 4242 4242"))
         #expect(!lastRedacted.contains("sk-ant-testkey1234567890abcdef"))
-        #expect(safetySample.medianMs < 50.0)
+        #expect(safetySample.minMs < 50.0)
         samples.append(safetySample)
 
         // 6. PCMChunker + SpeechGate (1.0 s of 16 kHz mono PCM in 100 ms taps).
@@ -486,7 +488,7 @@ import Testing
         #expect(lastChunksEmitted == 25)
         #expect(lastGateOpened)
         #expect(lastRMS > 0.1)
-        #expect(audioSample.medianMs < 50.0)
+        #expect(audioSample.minMs < 50.0)
         samples.append(audioSample)
 
         // 7. FuzzyAppMatch across 150 synthetic macOS app names.
@@ -510,7 +512,7 @@ import Testing
         #expect(lastPrefixMatch == "Notes")
         #expect(lastTokenMatch == "Google Chrome")
         #expect(lastMissMatch == nil)
-        #expect(fuzzySample.medianMs < 50.0)
+        #expect(fuzzySample.minMs < 50.0)
         samples.append(fuzzySample)
 
         // 8. HardwareJPEGEncoder on a synthetic IOSurface-backed 420f CVPixelBuffer (no screen-recording permission needed).
@@ -532,7 +534,7 @@ import Testing
         #expect(lastJPEGData.count > 100)
         #expect(lastJPEGData[0] == 0xFF && lastJPEGData[1] == 0xD8)
         #expect(lastJPEGData[lastJPEGData.count - 2] == 0xFF && lastJPEGData[lastJPEGData.count - 1] == 0xD9)
-        #expect(encodeSample.medianMs < 250.0)
+        #expect(encodeSample.minMs < 250.0)
         samples.append(encodeSample)
 
         let markdown = PerformanceBenchmark.formatMarkdownTable(samples)

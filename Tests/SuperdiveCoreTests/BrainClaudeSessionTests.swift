@@ -8,13 +8,13 @@ import Testing
 @Suite struct BrainClaudeSessionTests {
     static let claude = URL(fileURLWithPath: "/opt/fake/bin/claude")
 
-    static func brain(_ runner: FakeRunner, spare: Bool = false, timeout: Duration = .seconds(5)) -> ClaudeCodeBrain {
+    static func brain(_ runner: FakeRunner, spare: Bool = false, timeout: Duration = Starved.never) -> ClaudeCodeBrain {
         ClaudeCodeBrain(model: "claude-sonnet-5-5", effort: "low", runner: runner, executable: claude, timeout: timeout,
                         keepsWarmSpare: spare)
     }
 
     /// A brain whose every process is `process`, and a session on it.
-    static func session(_ process: SessionProcess, timeout: Duration = .seconds(5)) async throws -> (ClaudeSession, SessionRunner) {
+    static func session(_ process: SessionProcess, timeout: Duration = Starved.never) async throws -> (ClaudeSession, SessionRunner) {
         let runner = SessionRunner(runner: FakeRunner(), process: process)
         let brain = ClaudeCodeBrain(model: "claude-sonnet-5-5", effort: "low", runner: runner, executable: claude,
                                     timeout: timeout, keepsWarmSpare: false)
@@ -76,7 +76,7 @@ import Testing
         #expect(assembler.append(sentinel + "D83Dz") == [])
         #expect(assembler.flush() == "\u{FFFD}z")
         #expect(assembler.flush() == nil)
-        let object = try #require(HarnessJSON.objectAllowingLoneSurrogates(#"{"t":"a\ud83d","u":"\\ud83d 😀"}"#))
+        let object = try #require(BrainStreamIO.withUTF8Bytes(#"{"t":"a\ud83d","u":"\\ud83d 😀"}"#, BrainStreamIO.jsonObjectAllowingLoneSurrogates))
         #expect(object["t"] as? String == "a" + sentinel + "D83D")
         #expect(object["u"] as? String == "\\ud83d 😀") // an escaped backslash and a whole pair stay as they are
     }
@@ -699,7 +699,7 @@ import Testing
 
         let runner = FakeRunner(makeProcess: { _ in FakeProcess(reply: []) })
         let brain = ClaudeCodeBrain(model: "claude-sonnet-5-5", effort: "low", speedTier: .ultrafast, runner: runner,
-                                    executable: Self.claude, timeout: .seconds(5), keepsWarmSpare: true,
+                                    executable: Self.claude, timeout: Starved.never, keepsWarmSpare: true,
                                     spareLifetime: .seconds(30 * 60), sessionLifetime: .seconds(30 * 60),
                                     refillDelay: .seconds(30), maxSteps: PlanSchema.maxSteps,
                                     home: FileManager.default.homeDirectoryForCurrentUser)

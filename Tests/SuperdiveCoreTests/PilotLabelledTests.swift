@@ -832,6 +832,8 @@ private func opened(_ gate: Gate, within limit: Duration) async -> Bool {
         let loading = PilotRig(reflexes: ScriptedReflexes { _, obs, _ in .screen(obs, .loading, visible: 0.1) },
                                plans: [Plan(steps: [step])])
         loading.ax.find([menuItem(1, "Apple", x: 10)])
+        // It still draws: a picture that has stood still for a while is ready, whatever Jev calls it.
+        loading.eyes.changedAnswers.set(Array(repeating: true, count: 100))
         _ = await loading.run("open the Apple menu for me, then stop")
         #expect(loading.hands.actions.get().isEmpty)
         #expect(loading.brain.requests.get().last?.replanReason == "TestApp kept loading.")

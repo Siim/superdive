@@ -2,6 +2,7 @@ import AppKit
 import CoreGraphics
 import Foundation
 import Testing
+import enum SuperdiveMac.CheckEnvironment
 import enum SuperdiveMac.MainRunLoop
 
 /// Live check of Superdive's own foreground pointer on this Mac, without moving or clicking: it takes over the pointer
@@ -54,8 +55,7 @@ struct AgentPointerLiveTests {
     }
 
     @MainActor @Test func takesThePointerWhereItIsDrawsTheFacetAndHandsItBack() async throws {
-        let session = CGSessionCopyCurrentDictionary() as? [String: Any] ?? [:]
-        try #require(session["CGSSessionScreenIsLocked"] as? Bool != true, "the screen is locked")
+        if let blocker = CheckEnvironment.screenBlocker() { try skipLive(blocker) }
         _ = NSApplication.shared
         // macOS hides the pointer while the user types, until the mouse moves: wait for it to show.
         let visible = await Self.pump(until: { Self.pointerVisible() == true }, timeout: .seconds(3))

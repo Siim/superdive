@@ -14,7 +14,7 @@ import SuperdiveCore
         defer { try? FileManager.default.removeItem(at: dir) }
 
         let suite = "superdive.tests.memory.\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suite))
+        let defaults = try #require(MemoryDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
 
         let memoryStore = MemoryStore(fileURL: file)

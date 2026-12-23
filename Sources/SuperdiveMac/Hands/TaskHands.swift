@@ -55,6 +55,13 @@ public final class TaskHands: Hands, Sendable {
     /// True while a keyboard action (`.type` or `.keys`) is being performed.
     public var isKeyboardActing: Bool { state.withLock { $0.keyboardInFlight > 0 } }
 
+    /// How many calls of `idle` and `idleKeyboard` are parked until the action in flight ends. For tests: nobody polls.
+    var parked: Int {
+        state.withLock { state in
+            (Array(state.allWaiters.values) + state.keyboardWaiters.values).count { if case .waiting = $0 { true } else { false } }
+        }
+    }
+
     private static func isKeyboard(_ action: Action) -> Bool {
         switch action {
         case .type, .keys: true
@@ -246,7 +253,7 @@ public final class TaskHands: Hands, Sendable {
         switch action {
         case .click(let point, _, _): point
         case .type(_, let into): into
-        case .scroll(_, let at): at ?? pointer()
+        case .scroll(_, let at, _): at ?? pointer()
         case .press(let element, _): CGPoint(x: element.frame.midX, y: element.frame.midY)
         case .drag(let points): points.first
         case .move(let point): point

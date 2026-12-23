@@ -20,8 +20,27 @@ jobs:
           sudo xcode-select -s "$(ls -d /Applications/Xcode*.app | sort -V | tail -1)"
           swift --version
       - name: Build
-        run: swift build --build-tests
+        # Every error in one run, not only the first file's: a free Mac can take a while to come.
+        run: swift build --build-tests -Xswiftc -continue-building-after-errors
       - name: Test Core
         run: swift test --skip-build --filter '^SuperdiveCoreTests\.'
       - name: Test Mac
         run: swift test --skip-build --filter '^SuperdiveMacTests\.'
+
+  # The phone app shares SuperdiveCore, and nothing else here notices when a change there breaks it.
+  phone-app:
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: |
+          sudo xcode-select -s "$(ls -d /Applications/Xcode*.app | sort -V | tail -1)"
+          xcodebuild -version
+          brew install --quiet xcodegen
+      - name: Test
+        run: |
+          (cd SuperdiveCar && xcodegen generate --quiet)
+          phone=$(xcrun simctl list devices available | grep -oE 'iPhone [^(]*\([0-9A-F-]{36}\)' | tail -1 | grep -oE '[0-9A-F-]{36}')
+          xcodebuild test -project SuperdiveCar/SuperdiveCar.xcodeproj -scheme SuperdiveCar \
+            -destination "platform=iOS Simulator,id=$phone" -quiet

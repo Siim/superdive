@@ -74,7 +74,8 @@ public enum BaselineRunner {
         var observations = 0
         var brainLatenciesMs: [Double] = []
         var observeLatenciesMs: [Double] = []
-        var trace = EvalExecutionTrace()
+        // What was done and asked is traced around the ports (`EvalRunner`).
+        var trace = EvalExecutionTrace(usedFastPath: nil)
         var history: [String] = []
         var lastAction: ContinuousClock.Instant?
         var replanReason: String?
@@ -252,9 +253,9 @@ public enum BaselineRunner {
         case .openApp:
             guard let app = step.app, !app.isEmpty else { return .retry("Missing app name.") }
             if step.risky {
-                guard await confirm(step, guardian: ports.guardian, trace: &trace) else { return .declined }
+                guard await ports.guardian.confirm(step, mode: .explicit) else { return .declined }
             }
-            return await perform(.openApp(app), hands: ports.hands, trace: &trace, resetSelectAll: &selectedAll)
+            return await perform(.openApp(app), hands: ports.hands, resetSelectAll: &selectedAll)
 
         case .point:
             guard let target = step.target else { return .retry("Missing point target.") }
@@ -262,16 +263,25 @@ public enum BaselineRunner {
                                                        accessibility: ports.accessibility) else {
                 return .retry("Couldn't locate \(target) without coordinates; provide pixel coordinates in at.")
             }
-            _ = located
-            trace.annotations.append(step.text ?? target)
+            trace.marks.append(EvalMark(label: step.text ?? target, rect: Self.frame(of: located)))
             return .executed(acted: false)
 
         case .draw:
-            trace.annotations.append(step.label ?? step.text ?? step.target ?? step.shape?.rawValue ?? "drawing")
+            // An arrow points at its end.
+            var aimed = step
+            if step.shape == .arrow, step.toTarget != nil || step.toAt != nil { (aimed.target, aimed.at) = (step.toTarget, step.toAt) }
+            let located = await locateWithoutJev(aimed, target: aimed.target ?? "", observation: observation,
+                                                 accessibility: ports.accessibility)
+            trace.marks.append(EvalMark(label: step.label ?? step.text ?? step.target ?? step.shape?.rawValue ?? "drawing",
+                                        rect: located.map(Self.frame(of:)) ?? .null))
             return .executed(acted: false)
 
-        case .clearDrawings, .restyle, .mac:
+        case .clearDrawings, .restyle:
             return .executed(acted: false)
+
+        // Not "done": nothing was.
+        case .mac:
+            return .retry("mac steps aren't available here. Use the screen instead.")
 
         case .click, .doubleClick, .rightClick:
             guard let target = step.target else { return .retry("Missing click target.") }
@@ -288,7 +298,7 @@ public enum BaselineRunner {
             let risky = step.risky || RiskWords.isRisky(located.element?.label) || RiskWords.isRisky(target)
                 || isSensitive(front, owners: [located.element?.ownerBundleID, owner], settings: settings)
             if risky {
-                guard await confirm(step, guardian: ports.guardian, trace: &trace) else { return .declined }
+                guard await ports.guardian.confirm(step, mode: .explicit) else { return .declined }
             }
             let action: Action
             switch step.kind {
@@ -296,7 +306,7 @@ public enum BaselineRunner {
             case .rightClick: action = .click(at: located.point, button: .right, count: 1)
             default: action = .click(at: located.point, button: .left, count: 1)
             }
-            return await perform(action, hands: ports.hands, trace: &trace, resetSelectAll: &selectedAll)
+            return await perform(action, hands: ports.hands, resetSelectAll: &selectedAll)
 
         case .type:
             guard let text = step.text, !text.isEmpty else { return .retry("Missing text to type.") }
@@ -320,9 +330,9 @@ public enum BaselineRunner {
             let risky = step.risky || isSensitive(front, owners: [focused?.ownerBundleID, targetElement?.ownerBundleID],
                                                   settings: settings)
             if risky {
-                guard await confirm(step, guardian: ports.guardian, trace: &trace) else { return .declined }
+                guard await ports.guardian.confirm(step, mode: .explicit) else { return .declined }
             }
-            return await perform(.type(text, into: into), hands: ports.hands, trace: &trace, resetSelectAll: &selectedAll)
+            return await perform(.type(text, into: into), hands: ports.hands, resetSelectAll: &selectedAll)
 
         case .key:
             guard let chord = step.keys.flatMap(KeyChord.init(parsing:)) else {
@@ -337,9 +347,9 @@ public enum BaselineRunner {
             let risky = step.risky || wipes || apps.contains { SafetyRules.isRisky(chord, app: $0) }
                 || isSensitive(front, owners: [focused?.ownerBundleID], settings: settings)
             if risky {
-                guard await confirm(step, guardian: ports.guardian, trace: &trace) else { return .declined }
+                guard await ports.guardian.confirm(step, mode: .explicit) else { return .declined }
             }
-            let result = await perform(.keys(chord), hands: ports.hands, trace: &trace, resetSelectAll: &selectedAll)
+            let result = await perform(.keys(chord), hands: ports.hands, resetSelectAll: &selectedAll)
             if case .executed = result {
                 selectedAll = SafetyRules.isSelectAll(chord)
             }
@@ -354,9 +364,9 @@ public enum BaselineRunner {
                 point = located.point
             }
             if step.risky || isSensitive(front, owners: [], settings: settings) {
-                guard await confirm(step, guardian: ports.guardian, trace: &trace) else { return .declined }
+                guard await ports.guardian.confirm(step, mode: .explicit) else { return .declined }
             }
-            return await perform(.scroll(direction, at: point), hands: ports.hands, trace: &trace,
+            return await perform(.scroll(direction, at: point, pages: step.scrollPages), hands: ports.hands,
                                  resetSelectAll: &selectedAll)
 
         case .drag:
@@ -373,9 +383,9 @@ public enum BaselineRunner {
             let risky = step.risky || DragRisk.movesItems(app: front, owners: owners)
                 || isSensitive(front, owners: owners, settings: settings)
             if risky {
-                guard await confirm(step, guardian: ports.guardian, trace: &trace) else { return .declined }
+                guard await ports.guardian.confirm(step, mode: .explicit) else { return .declined }
             }
-            return await perform(.drag(points), hands: ports.hands, trace: &trace, resetSelectAll: &selectedAll)
+            return await perform(.drag(points), hands: ports.hands, resetSelectAll: &selectedAll)
         }
     }
 
@@ -407,15 +417,17 @@ public enum BaselineRunner {
         return nil
     }
 
+    private static func frame(of located: (point: CGPoint, element: UIElement?)) -> CGRect {
+        located.element?.frame ?? CGRect(origin: located.point, size: .zero)
+    }
+
     private static func perform(
         _ action: Action,
         hands: any Hands,
-        trace: inout EvalExecutionTrace,
         resetSelectAll: inout Bool
     ) async -> SingleStepResult {
         do {
             try await hands.perform(action)
-            trace.actions.append(action)
             resetSelectAll = false
             return .executed(acted: true)
         } catch is CancellationError {
@@ -427,26 +439,9 @@ public enum BaselineRunner {
         }
     }
 
-    private static func confirm(
-        _ step: Step,
-        guardian: any ActionGuard,
-        trace: inout EvalExecutionTrace
-    ) async -> Bool {
-        let allowed = await guardian.confirm(step, mode: .explicit)
-        if allowed {
-            trace.approvedConfirmations += 1
-        } else {
-            trace.declinedConfirmations += 1
-        }
-        return allowed
-    }
-
     private static func isSensitive(_ app: AppInfo?, owners: [String?], settings: PilotSettings) -> Bool {
-        let sensitive = Set(settings.sensitiveApps).union(PilotSettings.builtInSensitiveApps)
-        let bundleIDs = ([app?.bundleID, app?.ownerBundleID] + owners).compactMap { $0 }
-        return bundleIDs.contains { id in
-            sensitive.contains { prefix in id == prefix || id.hasPrefix(prefix + ".") }
-        }
+        let sensitive = settings.sensitiveApps + PilotSettings.builtInSensitiveApps
+        return ([app?.bundleID, app?.ownerBundleID] + owners).contains { AppClass.isSensitive($0, in: sensitive) }
     }
 
     private static func runWithDeadline<T: Sendable>(

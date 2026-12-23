@@ -13,20 +13,39 @@ public struct RemoteRelaySettings: Codable, Equatable, Sendable {
     public var port: UInt16 = Self.defaultPort
     public var serverURL: String = ""
     public var label: String = ""
-    public var allowRemoteApproval: Bool = true
+    /// Whether a paired phone may press a review card's approve button. Off until the user turns it on: the phone sees one
+    /// line of the card, not the screen.
+    public var allowRemoteApproval: Bool = false
 
     public init(
         enabled: Bool = false,
         port: UInt16 = Self.defaultPort,
         serverURL: String = "",
         label: String = "",
-        allowRemoteApproval: Bool = true
+        allowRemoteApproval: Bool = false
     ) {
         self.enabled = enabled
         self.port = port
         self.serverURL = serverURL
         self.label = label
         self.allowRemoteApproval = allowRemoteApproval
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case enabled, port, serverURL, label, allowRemoteApproval
+        /// Written since approval is off by default. Without it, a saved `true` is the old default, which was written with
+        /// every other setting whether or not the user ever looked at it, so it doesn't count as their choice.
+        case approvalIsAChoice
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var saved = encoder.container(keyedBy: CodingKeys.self)
+        try saved.encode(enabled, forKey: .enabled)
+        try saved.encode(port, forKey: .port)
+        try saved.encode(serverURL, forKey: .serverURL)
+        try saved.encode(label, forKey: .label)
+        try saved.encode(allowRemoteApproval, forKey: .allowRemoteApproval)
+        try saved.encode(true, forKey: .approvalIsAChoice)
     }
 
     public init(from decoder: any Decoder) throws {
@@ -45,7 +64,7 @@ public struct RemoteRelaySettings: Codable, Equatable, Sendable {
             label = value
         }
         if let value = try saved.decodeIfPresent(Bool.self, forKey: .allowRemoteApproval) {
-            allowRemoteApproval = value
+            allowRemoteApproval = try value && saved.decodeIfPresent(Bool.self, forKey: .approvalIsAChoice) == true
         }
     }
 
@@ -473,25 +492,36 @@ public struct RemotePairingLink: Sendable, Equatable, CustomStringConvertible, C
 
 /// Summary of an action currently waiting for user approval on the paired Mac.
 public struct RemotePendingReview: Codable, Equatable, Sendable {
+    /// Which card this is. The phone sends it back with its answer (`RemoteControlRequest.review`), so the answer never
+    /// lands on a card that took this one's place. Nil from a Mac that doesn't number its cards yet.
+    public var id: String?
     public var summary: String
     public var app: String?
     public var warning: String?
     public var isExplicit: Bool
+    /// The coding agent that asked for the task. `summary` begins with its name too, for phone apps that don't know this.
+    public var askedBy: String?
 
     public init(
+        id: String? = nil,
         summary: String,
         app: String? = nil,
         warning: String? = nil,
-        isExplicit: Bool = true
+        isExplicit: Bool = true,
+        askedBy: String? = nil
     ) {
+        self.id = id
         self.summary = summary
         self.app = app
         self.warning = warning
         self.isExplicit = isExplicit
+        self.askedBy = askedBy
     }
 
     public init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decodeIfPresent(String.self, forKey: .id)
+        askedBy = try container.decodeIfPresent(String.self, forKey: .askedBy)
         summary = try container.decode(String.self, forKey: .summary)
         app = try container.decodeIfPresent(String.self, forKey: .app)
         warning = try container.decodeIfPresent(String.self, forKey: .warning)
@@ -646,8 +676,16 @@ public struct RemotePairResponse: Codable, Equatable, Sendable, CustomStringConv
 /// Request body for `POST /api/control`.
 public struct RemoteControlRequest: Codable, Equatable, Sendable {
     public var action: RemoteControlAction
+    /// The card `approve` or `decline` answers: the `RemotePendingReview.id` the phone showed. Without it the Mac takes
+    /// only `decline`.
+    public var review: String?
+    /// `approve` or `decline` was given in words, said or typed, and not by a tap on the card: the Mac holds it to its own
+    /// rules for answers by voice. Nil for a tap, and from a phone app that can't tell yet.
+    public var spoken: Bool?
 
-    public init(action: RemoteControlAction) {
+    public init(action: RemoteControlAction, review: String? = nil, spoken: Bool? = nil) {
         self.action = action
+        self.review = review
+        self.spoken = spoken
     }
 }

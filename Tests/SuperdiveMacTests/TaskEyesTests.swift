@@ -21,8 +21,8 @@ private final class FakeCapture: CapturingEyes {
         var sequence: UInt64 = 7
         /// Optional `lastChangeSequence` placed on frames handed out.
         var lastChangeSequence: UInt64?
-        /// A look takes this long, and hands its frame out even when capture stopped meanwhile.
-        var lookDelay: Duration = .zero
+        /// While true, a look is under way; it hands its frame out even when capture stopped meanwhile.
+        var looksTakeTime = false
         /// When the frames looks hand out were captured; nil for `observation`'s.
         var capturedAt: ContinuousClock.Instant?
         /// Recorded `display` targets passed to `observe(after:detail:display:)` and `switchDisplay(to:)`.
@@ -76,14 +76,13 @@ private final class FakeCapture: CapturingEyes {
     }
 
     func observe(after: ContinuousClock.Instant?, detail: FrameDetail, display: Int?) async throws -> Observation {
-        let (hold, sequence, lastChange, delay, capturedAt) = state.withLock { state in
+        let (hold, sequence, lastChange, capturedAt) = state.withLock { state in
             state.looks += 1
             state.observedDisplays.append(display)
-            return (state.running ? state.holdLooks : nil, state.sequence, state.lastChangeSequence,
-                    state.lookDelay, state.capturedAt)
+            return (state.running ? state.holdLooks : nil, state.sequence, state.lastChangeSequence, state.capturedAt)
         }
         guard let hold else { throw Self.stopped }
-        if delay > .zero { try? await Task.sleep(for: delay) }
+        while state.withLock({ $0.looksTakeTime }) { try? await Task.sleep(for: .milliseconds(2)) }
         guard hold else {
             var observation = Self.observation
             observation.frame.sequence = sequence
@@ -119,12 +118,9 @@ private final class FakeCapture: CapturingEyes {
     func changed(_ region: CGRect?, since sequence: UInt64) async -> Bool { false }
 }
 
-/// Polls `condition` for up to a second.
+/// Polls `condition` until it holds, or `Starved.patience` has passed.
 private func until(_ condition: () -> Bool) async {
-    for _ in 0..<200 {
-        if condition() { return }
-        try? await Task.sleep(for: .milliseconds(5))
-    }
+    _ = await Starved.eventually(condition)
 }
 
 @Suite struct TaskEyesTests {
@@ -339,17 +335,17 @@ private func until(_ condition: () -> Bool) async {
         let eyes = TaskEyes(fake)
         try await eyes.begin()
         #expect(eyes.lastLook == nil)
-        fake.set { $0.lookDelay = .milliseconds(40) }
+        fake.set { $0.looksTakeTime = true }
         let look = Task { try await eyes.observe(after: nil, detail: .look) }
-        try await Task.sleep(for: .milliseconds(10))
+        await until { fake.looks == 1 }
         eyes.pause()
+        fake.set { $0.looksTakeTime = false }
         // The look was on its way when the user took over: its frame shows the screen from before.
         let frame = try await look.value
         eyes.resume()
         #expect(await eyes.changed(nil, since: frame.frame.sequence))
         #expect(eyes.lastLook == nil, "a frame from before the pause isn't a look at the screen as it is")
 
-        fake.set { $0.lookDelay = .zero }
         let started = ContinuousClock.now
         _ = try await eyes.observe(after: nil, detail: .look)
         #expect(eyes.lastLook.map { $0 >= started - TaskEyes.frameLatency } == true)

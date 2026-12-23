@@ -8,6 +8,7 @@ import enum SuperdiveCore.RequestOrigin
 import struct SuperdiveCore.ScribeConfig
 import enum SuperdiveCore.SpokenControl
 import enum SuperdiveCore.T3CodeVoiceCommand
+import enum SuperdiveCore.Venue
 import enum SuperdiveCore.VoiceMode
 import enum SuperdiveCore.VoiceReplyCommand
 import enum SuperdiveCore.WakePhrase
@@ -70,7 +71,10 @@ enum VoiceRouting {
             if busy, let control = SpokenControl.parse(text) { return .control(control) }
             return .run(text)
         case .wakePhrase:
-            if busy, let control = SpokenControl.parse(text) { return .control(control) }
+            // Stop and wait are safe whoever says them; starting work again needs the name, as everything else here.
+            if busy, let control = SpokenControl.parse(text), control != .resume || WakePhrase.isNamed(in: text) {
+                return .control(control)
+            }
             guard let request = WakePhrase.request(in: text) ?? (explicit ? text : nil) else { return .ignore }
             if let control = SpokenControl.parse(request) { return busy ? .control(control) : .ignore }
             return .run(request)
@@ -92,6 +96,9 @@ enum VoiceRouting {
         case pauseTask
         /// "Resume" / "continue" / "go ahead" while a task is paused and no review card is showing.
         case resumeTask
+        /// The same heard by the open mic without the name: it resumes the task once it was said to Superdive, not to
+        /// someone in the room.
+        case checkResume(String)
         /// "Continue" / "keep going" / "go ahead" while a task runs unpaused with no review card showing: the user wants
         /// it to get on with it. A task that has shown nothing new for `stalledAfter` is nudged to re-plan; one making
         /// progress says it is still working (`ActiveRepeat`). Before, this was ignored without a word.
@@ -111,7 +118,15 @@ enum VoiceRouting {
         case .control(.stop): taskRunning ? .stopTask : .cancelChecks
         case .control(.pause): taskRunning ? .pauseTask : .cancelChecks
         case .control(.resume):
-            if !taskRunning || reviewWaiting { .ignore } else if taskPaused { .resumeTask } else { .nudgeTask }
+            if !taskRunning || reviewWaiting {
+                .ignore
+            } else if !taskPaused {
+                .nudgeTask
+            } else if mode == .openMic, !explicit, !WakePhrase.isNamed(in: sentence) {
+                .checkResume(sentence)
+            } else {
+                .resumeTask
+            }
         case .run(let text): .run(text)
         case .check(let text): .check(text)
         case .ignore: .ignore
@@ -146,7 +161,7 @@ enum VoiceRouting {
 
     /// Said when a spoken sentence came while a review card waited.
     static let reviewWaitingNotice =
-        "Review waiting — click to approve or press Escape to cancel, then say that again."
+        "Review waiting: click to approve, or press Escape to cancel. Then say that again."
     /// Said when a spoken correction is held with the task paused.
     static let correctionPausedNotice = "Got your correction. Press Resume to go on."
     /// Said briefly when the user repeats the active task's request while it is already running.
@@ -233,14 +248,6 @@ enum VoiceRouting {
         !sameApp || reviewHeld || reviewWaiting
     }
 
-    /// Whether a task that ended with `outcome` (nil: it never ran) ended by itself, finished or failed, so a sentence
-    /// just after it may carry it on. A stopped task (Stop, Escape twice, a declined review) was ended by the user.
-    static func endedOnItsOwn(_ outcome: Outcome?, stopping: Bool) -> Bool {
-        if stopping { return false }
-        if case .stopped? = outcome { return false }
-        return true
-    }
-
     /// Whether a task that ended with `outcome` can be carried on cleanly as `.continueLast`: only a task that finished
     /// cleanly (`.done`, never `.failed`, `.stopped`, `nil`, or user-stopped), since failed or stopped runs have no warm
     /// Brain session to carry on and should let the next command run fresh on the Grammar/Router fast path.
@@ -324,6 +331,22 @@ enum VoiceRouting {
         return ScribeConfig.openMic(model: model, languageCode: primary, secondaryLanguages: secondary)
     }
 
+    /// The microphone's `ScribeConfig`: the open mic's (`staysOpen`), or push to talk's, which leaves room for a pause to
+    /// think.
+    static func micConfig(staysOpen: Bool, model: String, primarySetting: String, secondarySetting: String,
+                          preferred: [String] = Locale.preferredLanguages) -> ScribeConfig {
+        var config = openMicConfig(model: model, primarySetting: primarySetting, secondarySetting: secondarySetting,
+                                   preferred: preferred)
+        if !staysOpen { config.vadSilenceThresholdSecs = ScribeConfig.pushToTalkSilence }
+        return config
+    }
+
+    /// Whether dictated words go into the app a task works in, `front` being the one with the keyboard: a task in front is
+    /// where the user is, one behind their windows only when they have gone to its app.
+    static func dictationGoesIntoTask(at venue: Venue, front: Int32?) -> Bool {
+        venue.target.map { $0.app.pid == front } ?? true
+    }
+
     static let autoLanguage = "auto"
 
     /// Languages offered in Settings, besides following the system and detecting.
@@ -385,13 +408,38 @@ extension VoiceRouting {
         }
     }
 
-    /// Whether an open-mic sentence runs, given the addressee check's answer (nil when Jev couldn't answer). Without a Jev
-    /// key it runs, and the task says the key is missing. With one, no answer means nobody knows whether it was said to
-    /// Superdive: it doesn't run (a video saying "press command W" mustn't act because Jev was slow for a moment).
-    static func runsChecked(probability: Double?, hasJev: Bool, context: AddressContext) -> Bool {
-        guard let probability else { return !hasJev }
+    /// Whether an open-mic sentence runs, given the addressee check's answer (nil when Jev couldn't answer). No answer
+    /// means nobody knows whether it was said to Superdive: it doesn't run (a video saying "press command W" mustn't act
+    /// because Jev was slow for a moment). Without a Jev key nobody is asked: `runsUnjudged`.
+    static func runsChecked(probability: Double?, context: AddressContext) -> Bool {
+        guard let probability else { return false }
         return AddressPolicy.isAddressed(probability, context: context)
     }
+
+    /// What Superdive last answered or asked on screen, and when it was done (shown, or read out).
+    typealias ShownAnswer = (text: String, at: ContinuousClock.Instant)
+
+    /// How long after an answer the next sentence counts as its follow-up, with no Jev key to ask: as long as a sentence
+    /// may carry the last task on. A question waits a little longer for its reply.
+    static let answerFollowUpWindow = continuationWindow
+    static let questionFollowUpWindow: Duration = .seconds(20)
+
+    /// Whether an open-mic sentence without the name runs although there is no Jev key, so nobody can say whom it was
+    /// meant for: only right after Superdive answered or asked something, and never on a call.
+    static func runsUnjudged(lastAnswer: ShownAnswer?, at now: ContinuousClock.Instant, context: AddressContext) -> Bool {
+        guard let lastAnswer, !context.inCall, !AddressPolicy.isCallApp(context.frontmostBundleID) else { return false }
+        let window = asksBack(lastAnswer.text) ? questionFollowUpWindow : answerFollowUpWindow
+        return lastAnswer.at.duration(to: now) <= window
+    }
+
+    /// The answer ends in a question ("Which Anna do you mean?").
+    static func asksBack(_ answer: String) -> Bool {
+        let closing = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\"'”’»)*_"))
+        return answer.trimmingCharacters(in: closing).hasSuffix("?")
+    }
+
+    /// Said once each time the mic opens, when a sentence without the name is dropped for want of a Jev key.
+    static let needsNameNotice = "Start with \"Superdive\": without a Jev key I can't tell what's meant for me."
 
     /// Said when the addressee check couldn't be answered and the sentence was dropped.
     static let uncheckedNotice = "Didn't catch whether that was for me. Say \"Superdive\" to run it."
@@ -400,13 +448,39 @@ extension VoiceRouting {
     static let borderlineAddressFloor = 0.25
     /// Said when an open-mic sentence scored borderline on the addressee check and was dropped.
     static let notAddressedNotice = "Ignored as side talk. Say \"Superdive\" to run it."
-    /// How long after one of those notices "Superdive" on its own runs the sentence it was about.
+    /// How long after one of these notices "Superdive" on its own runs the sentence it was about.
     static let ignoredSentenceWindow: Duration = .seconds(12)
+    /// Whether a card counting down waits for an answer after a voice session in `mode` ended with `problem`: what was said
+    /// with Talk and not heard may have been a "no". The open mic hears the next one.
+    static func holdsCard(after problem: VoiceProblem?, mode: VoiceMode) -> Bool { problem != nil && !mode.staysOpen }
+
     /// Said when dictated words reached no text field.
     static let dictationCopiedNotice = "No text field took that. It's copied: press ⌘V to paste."
+    /// Said when the user had left the place they dictated into before the words were ready.
+    static let dictationMovedNotice = "You went elsewhere before that was typed. It's copied: press ⌘V to paste."
+    /// Said when a dictated sentence repeats what the computer just said, on speakers the microphone hears.
+    static let dictationEchoNotice = "That sounded like the computer, so it wasn't typed. It's copied: press ⌘V to paste."
+    /// Said when the connection went, or ended, in the middle of what was dictated.
+    static let dictationCutNotice = "Not all of that was heard. What was is copied: press ⌘V to paste."
+    /// The same when none of the lost words ever showed, so there is nothing to paste.
+    static func dictationMissedNotice(_ problem: VoiceProblem?) -> String {
+        [problem?.message, "Some of what you said is missing."].compactMap(\.self).joined(separator: " ")
+    }
+    /// What the end of a dictation says of words that weren't typed. `kept`: why some are on the clipboard. `missed`: that
+    /// others never showed, which only `dictationCutNotice` says already.
+    static func dictationEndNotice(kept: String?, missed: String?) -> String? {
+        guard let kept else { return missed }
+        return missed == nil || kept == dictationCutNotice ? kept : kept + " " + dictationMissedNotice(nil)
+    }
+    /// Added to why a dictation ended, when words of it went on the clipboard.
+    static let alsoCopied = " What was heard is copied: press ⌘V to paste."
+    /// Said when Dictate was pressed in the middle of a request.
+    static let requestKeptNotice = "What you were saying is in the text field: press Type."
+    /// Said when what was typed didn't go along with what was said after it.
+    static let typingKeptNotice = "What you typed is in the text field: press Type."
     /// Said when the open mic dropped a sentence because the speakers may have said it.
     static let speakersNotice =
-        "The speakers are playing, so that may not have been you. Press Stop listening and send, or use headphones."
+        "The speakers are playing, so that may not have been you. Say it again with “Superdive” first, or use headphones."
 
     /// A spoken sentence this soon after the last task ended on its own, starting with a joining word, carries that task on
     /// ("Open Notes." … "And make a new note called groceries.").
@@ -533,7 +607,7 @@ extension VoiceRouting {
 /// and switching to typing cancel the checks under way (`cancelChecks`), so a sentence said before them never starts a
 /// task after them; the draft goes whenever the voice session ends without a sentence taking it.
 struct SpokenInput: Equatable {
-    /// Typing carried into voice: it goes in front of the next spoken sentence.
+    /// Typing carried into voice: it goes in front of the next spoken sentence, and of no later one.
     private(set) var draft = ""
     /// Bumped by `cancelChecks`: a check started before it doesn't run its sentence.
     private(set) var generation = 0
@@ -596,7 +670,7 @@ struct SpokenInput: Equatable {
     }
 
     /// `stopped`: the user ended it (Stop, Escape twice, a declined review), so nothing carries it on
-    /// (`VoiceRouting.endedOnItsOwn`).
+    /// (`VoiceRouting.canContinue`).
     mutating func taskEnded(at now: ContinuousClock.Instant, stopped: Bool) {
         lastTask = (now, stopped)
     }
@@ -631,6 +705,9 @@ struct TalkHold: Equatable {
 
     /// When the latest press went down, if its release may send.
     private var armedAt: ContinuousClock.Instant?
+
+    /// Talk is down, by a press whose release may send.
+    var isDown: Bool { armedAt != nil }
 
     /// Talk went down at `now`. `holds`: the press opened push to talk's mic.
     mutating func pressed(at now: ContinuousClock.Instant, holds: Bool) {

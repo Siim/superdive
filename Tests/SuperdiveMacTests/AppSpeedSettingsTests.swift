@@ -43,7 +43,7 @@ import Testing
     @MainActor
     @Test func settingsStoreMigratesLegacyUserDefaultsAndAppliesPresetToPilotSetup() throws {
         let suite = "superdive.tests.speed.\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suite))
+        let defaults = try #require(MemoryDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
 
         // Seed legacy UserDefaults blobs (old `cursorSpeed` and `ServiceSettings` without `speedPreset`).

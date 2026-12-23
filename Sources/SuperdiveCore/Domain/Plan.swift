@@ -43,7 +43,7 @@ public struct Step: Codable, Sendable, Equatable {
     /// `["the 1 key", "the 2 key", "the × key", "the 7 key", "the = key"]`), located in one Jev call and
     /// clicked in sequence while the screen stays unchanged.
     public var targets: [String]?
-    /// Text to type (type), to show (say), or the label next to a pointer (point).
+    /// Text to type (type), to show (say), the label next to a pointer (point), or how many pages to go (scroll, "0.5").
     public var text: String?
     /// Key chord for `key`, e.g. "cmd+n" or "return".
     public var keys: String?
@@ -78,6 +78,9 @@ public struct Step: Codable, Sendable, Equatable {
     public var display: Int?
     /// Sensitive data findings attached by the Pilot when presenting a step for review; never holds raw secrets.
     public var sensitiveFindings: [SensitiveDataScanner.Finding]
+    /// The step restarts or shuts down the Mac or logs out, as the Pilot says when presenting it for review. Never part of a
+    /// plan.
+    public var sessionEnd: SessionEnd?
 
     public init(kind: StepKind, target: String? = nil, text: String? = nil, keys: String? = nil, app: String? = nil,
                 direction: ScrollDirection? = nil, doneWhen: String? = nil, risky: Bool = false, unless: [Contingency] = [],
@@ -175,7 +178,7 @@ public struct Step: Codable, Sendable, Equatable {
         case .rightClick: "Right-click \(target ?? "")"
         case .type: target.map { "Type \"\(text ?? "")\" into \($0)" } ?? "Type \"\(text ?? "")\""
         case .key: "Press \(keys ?? "")"
-        case .scroll: "Scroll \(direction?.rawValue ?? "down")"
+        case .scroll: "Scroll \(direction?.rawValue ?? "down")\(scrollPages.map { " \(ScrollAmount.words($0))" } ?? "")"
         case .wait: "Wait until \(doneWhen ?? "the screen settles")"
         case .point: "Point at \(target ?? "")"
         case .drag: "Drag in \(target ?? "") (\(path?.count ?? 0) points)"
@@ -189,6 +192,11 @@ public struct Step: Codable, Sendable, Equatable {
         }
         guard !sensitiveFindings.isEmpty else { return base }
         return "\(base) [Sensitive: \(SensitiveDataScanner.summary(of: sensitiveFindings))]"
+    }
+
+    /// How far a scroll up or down goes, in pages. Nil: the usual bit.
+    public var scrollPages: Double? {
+        kind == .scroll && direction != .top && direction != .bottom ? ScrollAmount.pages(text) : nil
     }
 
     private var drawSummary: String {
@@ -352,7 +360,16 @@ public enum PlanError: Error, Equatable, Sendable {
 extension Plan {
     /// The texts the plan types, its contingencies' included: what traces and logs show as their length only.
     public var typedTexts: [String] {
-        (steps + steps.flatMap { $0.unless.flatMap(\.steps) }).compactMap { $0.kind == .type ? $0.text : nil }
+        (steps + steps.flatMap { $0.unless.flatMap(\.steps) }).compactMap { step in
+            switch step.kind {
+            case .type: return step.text
+            // The words of a search are the user's too.
+            case .mac:
+                guard case .web(let web)? = step.text.flatMap(MacCommand.init(spec:)) else { return nil }
+                return web.searchWords
+            default: return nil
+            }
+        }
     }
 
     /// Trims fields and checks every step carries what its kind needs.
@@ -398,7 +415,9 @@ extension Plan {
                 guard let command = MacCommand(spec: text) else { throw PlanError.badMacCommand(step: index, text: text) }
                 step.text = command.spec
             case .openApp where step.app == nil: throw PlanError.missingField(step: index, field: "app")
-            case .scroll where step.direction == nil: step.direction = .down
+            case .scroll:
+                step.direction = step.direction ?? .down
+                step.text = step.scrollPages.map(ScrollAmount.text)
             case .key:
                 guard let keys = step.keys else { throw PlanError.missingField(step: index, field: "keys") }
                 guard KeyChord(parsing: keys) != nil else { throw PlanError.badKeys(step: index, keys: keys) }

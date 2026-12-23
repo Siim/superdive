@@ -4,14 +4,15 @@ import Foundation
 public enum ApprovalMode: Sendable, Equatable, Codable {
     /// Risky steps wait for an explicit OK.
     case explicit
-    /// Risky steps go ahead after a countdown unless cancelled. Never used for steps first seen in a re-plan,
-    /// in sensitive apps, for payments, for new recipients, or for deleting several items.
+    /// Risky steps go ahead after a countdown unless cancelled, also those of a re-plan. Never used in sensitive apps or
+    /// background mode, for payments, new recipients, sensitive data or deleting several items, for steps beyond what was
+    /// asked for, or once the user corrected the task.
     case countdown(seconds: Int)
     /// Fully automated mode: execute actions immediately without showing confirmation dialogs (hard catastrophic
     /// safety refusals and macOS system password prompts still apply).
     case automatic
 
-    /// The Skydive-style default countdown for first-plan risky steps in non-sensitive apps (G11).
+    /// The Skydive-style default countdown for risky steps in non-sensitive apps (G11).
     public static let defaultCountdownSeconds = 5
 }
 
@@ -439,9 +440,18 @@ public struct PilotSettings: Sendable, Equatable, Codable {
     /// The apps that are always sensitive.
     public static let builtInSensitiveApps: [String] = [
         "com.apple.Terminal", "com.googlecode.iterm2", "com.mitchellh.ghostty", "dev.warp.Warp-Stable",
-        "com.apple.systempreferences", "com.apple.Passwords", "com.1password.1password", "com.agilebits.onepassword7",
-        "com.bitwarden.desktop", "com.apple.keychainaccess",
+        "com.apple.systempreferences",
         "com.apple.DiskUtility", "net.kovidgoyal.kitty", "org.alacritty", "com.github.wez.wezterm",
+    ] + passwordManagers
+    /// The password managers Superdive knows: always sensitive, and offered to be hidden when they are on this Mac.
+    /// `ScopeGuard` knows each by name too.
+    public static let passwordManagers: [String] = [
+        "com.apple.Passwords", "com.apple.keychainaccess", "com.1password.1password", "com.agilebits.onepassword7",
+        "com.bitwarden.desktop", "com.dashlane.dashlanephonefinal", "com.lastpass.LastPass", "com.lastpass.lastpassmacdesktop",
+        "me.proton.pass.electron", "me.proton.pass.catalyst", "org.keepassxc.keepassxc", "in.sinew.Enpass-Desktop",
+        "in.sinew.Enpass-Desktop.App", "com.callpod.keepermac.lite", "com.keepersecurity.passwordmanager",
+        "com.nordpass.macos.NordPass", "com.nordpass.macos", "com.markmcguill.strongbox.mac",
+        "com.markmcguill.strongbox.mac.pro", "com.roboform.roboform-mac",
     ]
     /// Bundle IDs of apps that drop characters typed at full speed: typing there goes one character at a time, 20 ms
     /// apart. Elsewhere, characters found missing after typing re-plan: nothing is selected and typed over by itself.
@@ -484,22 +494,13 @@ public struct PilotSettings: Sendable, Equatable, Codable {
 
     public init() {}
 
-    /// Whether `app` is on the user's "Always in front" list (matching its bundle ID, a bundle ID prefix for bundled
-    /// helpers, or its display name, case-insensitively).
+    /// Whether `app` is on the user's "Always in front" list, by its bundle ID (`AppClass.isBundleID`) or its display name.
     public func keepsInFront(_ app: AppInfo) -> Bool {
-        for raw in alwaysInFrontApps {
-            let entry = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !entry.isEmpty else { continue }
-            if let bundleID = app.bundleID,
-               bundleID.caseInsensitiveCompare(entry) == .orderedSame
-               || bundleID.lowercased().hasPrefix(entry.lowercased() + ".") {
-                return true
-            }
-            if app.name.caseInsensitiveCompare(entry) == .orderedSame {
-                return true
-            }
+        alwaysInFrontApps.contains { entry in
+            if let bundleID = app.bundleID, AppClass.isBundleID(bundleID, within: entry) { return true }
+            let name = entry.trimmingCharacters(in: .whitespacesAndNewlines)
+            return !name.isEmpty && app.name.caseInsensitiveCompare(name) == .orderedSame
         }
-        return false
     }
 }
 
@@ -574,8 +575,13 @@ extension PilotSettings {
 
 /// Model and service choices.
 public struct ServiceSettings: Sendable, Equatable, Codable {
-    /// Pinned because Box questions need Jev 1.14 and the alias can move.
+    /// The Jev that looks at the screen and reads requests. By its number, because an alias can move to one that answers
+    /// differently, and the limits in `PilotSettings` are set for this one. Not 1.16: of 52 controls whose places are known it
+    /// found 32 and 33 where 1.14 found 42 and 43, and it was sure of a wrong place twice as often (`JevSightLiveTests`).
     public var jevModel: String = "jev-1.14.0"
+    /// The Jev that judges whether a sentence was said to Superdive; `AddressPolicy` has the limits for it. 1.16 tells
+    /// commands and side talk further apart than 1.14 does (`OpenMicLiveTests`).
+    public var jevVoiceModel: String = "jev-1.16.0"
     public var brain: HarnessKind = .claudeCode
     /// Speed preset governing effective Brain model/effort, frame sizing, and settle timings.
     public var speedPreset: SpeedPreset = .default
@@ -608,6 +614,7 @@ extension ServiceSettings {
             if let found = try saved.decodeIfPresent(Value.self, forKey: key) { value = found }
         }
         try read(.jevModel, &jevModel)
+        try read(.jevVoiceModel, &jevVoiceModel)
         try read(.brain, &brain)
         let savedModel = try saved.decodeIfPresent(String.self, forKey: .brainModel)
         if let savedModel {

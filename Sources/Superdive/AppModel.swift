@@ -4,6 +4,7 @@ import SuperdiveMac
 import SwiftUI
 // Selective: SuperdiveCore's `Observation` struct would shadow the module @Observable expands into.
 import enum SuperdiveCore.ConfirmMode
+import class SuperdiveCore.HiddenApps
 import enum SuperdiveCore.LocalMLXProfile
 import enum SuperdiveCore.LocalVisionDownloadPhase
 import struct SuperdiveCore.LocalVisionModelPreset
@@ -12,16 +13,17 @@ import struct SuperdiveCore.LocalVisionSettings
 import struct SuperdiveCore.OllamaVisionEngine
 import enum SuperdiveCore.Outcome
 import enum SuperdiveCore.PilotState
+import class SuperdiveCore.RecipeStore
 import enum SuperdiveCore.ReflexBackend
 import struct SuperdiveCore.RemoteCommandRequest
 import struct SuperdiveCore.RemoteCommandResponse
-import enum SuperdiveCore.RemoteControlAction
+import struct SuperdiveCore.RemoteControlRequest
 import struct SuperdiveCore.RemoteMacStatus
-import struct SuperdiveCore.RemotePendingReview
 import struct SuperdiveCore.RemoteRelaySettings
 import enum SuperdiveCore.RequestOrigin
 import enum SuperdiveCore.StartupVisionPromptPolicy
 import struct SuperdiveCore.TypedTexts
+import class SuperdiveCore.AgentDesk
 
 extension LaunchOptions {
     init() { self.init(arguments: CommandLine.arguments) }
@@ -77,9 +79,15 @@ final class AppModel {
     let remoteRelayState = RemoteRelayViewState()
     let localVisionState = LocalVisionUIState()
     @ObservationIgnored let localSpeechState = LocalSpeechUIState()
+    let codingAgentsState = CodingAgentsState()
 
     /// Automatic updates. Nil in the demo and outside an app bundle.
     private(set) var updater: Updater?
+    /// Schedules and watches (`AppModel+Later`). Nil in the demo.
+    private(set) var later: LaterCenter?
+    /// Held by the one copy of Superdive that runs schedules and has the shortcuts.
+    @ObservationIgnored private let place = SoleCopy()
+    @ObservationIgnored private var hasPlace = false
 
     @ObservationIgnored let mlxManager = Services.sharedMLXManager
     @ObservationIgnored private(set) var hudController: HUDController?
@@ -89,6 +97,9 @@ final class AppModel {
     @ObservationIgnored private var setupWindow: NSWindow?
     @ObservationIgnored private var settingsWindow: NSWindow?
     @ObservationIgnored private var visionPromptWindow: NSWindow?
+    /// Typed in Setup and in Settings, and not saved yet: an update waits for it.
+    @ObservationIgnored private let setupDrafts = UnsavedText()
+    @ObservationIgnored private let settingsDrafts = UnsavedText()
     @ObservationIgnored private var visionDownloadTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var visionBatchTask: Task<Void, Never>?
     @ObservationIgnored private var visionWarmTask: Task<Void, Never>?
@@ -103,6 +114,8 @@ final class AppModel {
     /// Opt-in HTTP server for CarPlay / iPhone remote control. Strictly off until enabled in Settings.
     @ObservationIgnored private let remoteRelayServer = RemoteRelayServer()
     @ObservationIgnored private var remoteRelaySyncTask: Task<Void, Never>?
+    /// Listens for coding agents (`superdive mcp`). Nil until Settings > Coding agents is turned on.
+    @ObservationIgnored private var agentServer: AgentServer?
 
     private init() {
         let settings = self.settings
@@ -147,6 +160,10 @@ final class AppModel {
             live.start(hudFrame: hudController.frameBox, overlayDismissFrame: overlayController.dismissFrameBox)
         }
         keys.onKeyChanged = { [weak self] _ in self?.session.keysChanged() }
+        later = makeLater()
+        // The demo runs no schedules, and shows its shortcuts whatever else is open.
+        hasPlace = options.demo || place.take()
+        if hasPlace { later?.start() } else { waitForPlace() }
 
         let events = session.events
         let trace = options.trace
@@ -163,6 +180,7 @@ final class AppModel {
                     self.settings.app.textStyle = style
                 }
                 self.feedbackLog.record(event)
+                self.later?.apply(event)
                 self.hud.apply(event)
                 self.overlay.apply(event)
                 self.agentPointer?.apply(event)
@@ -219,6 +237,10 @@ final class AppModel {
             lastRelayPort = relay.port
             self.syncRemoteRelayServer()
         }
+        observeChanges { [weak self] in
+            guard let self else { return }
+            self.syncCodingAgents(enabled: self.settings.app.codingAgents.enabled)
+        }
         refreshLocalVisionState()
         setStatusItemTooltip()
         if let panel = options.panel { hud.openSession(minimized: panel == .orb) }
@@ -232,7 +254,7 @@ final class AppModel {
         let update = options.demo ? nil : UpdateHandoff.take(from: .standard, version: Updater.version, now: .now)
         if let demo = session as? DemoSessionController {
             demo.start()
-        } else if options.show == nil, options.run == nil, update == nil {
+        } else if options.show == nil, options.run == nil, update == nil, !options.background {
             let visionReady = StartupVisionPromptPolicy.isVisionReady(
                 settings: settings.service.localVision,
                 installedModelIDs: localVisionState.installedModelIDs,
@@ -257,6 +279,29 @@ final class AppModel {
         startUpdates(after: update)
     }
 
+    // MARK: Another copy of Superdive
+
+    /// Another copy is open (a new download, say): it keeps schedules, watches and shortcuts, and this one says so and has
+    /// them once that one quits. Its sockets (coding agents, the phone) are taken too, which Settings says at each.
+    private func waitForPlace() {
+        later?.standBy()
+        place.whenFree { [weak self] in Task { @MainActor [weak self] in self?.gotPlace() } }
+        Task { [weak self] in
+            // One that is just quitting (an update, Quit & Reopen) is no second copy.
+            try? await Task.sleep(for: .seconds(2))
+            guard let self, !self.hasPlace else { return }
+            (self.session as? LiveSessionController)?.tell(HUDCopy.otherCopy)
+        }
+    }
+
+    private func gotPlace() {
+        hasPlace = true
+        later?.start()
+        registerShortcuts()
+        if settings.app.codingAgents.enabled { syncCodingAgents(enabled: true) }
+        if settings.app.remoteRelay.enabled, !remoteRelayState.isRunning { syncRemoteRelayServer() }
+    }
+
     // MARK: Updates
 
     private func startUpdates(after note: UpdateHandoff?) {
@@ -270,20 +315,31 @@ final class AppModel {
             self?.updateMoment ?? UpdateMoment()
         } willRelaunch: { [weak self] version in
             guard let self else { return }
+            for window in [self.settingsWindow, self.setupWindow] { window?.close() }
             UpdateHandoff(version: version, sessionOpen: self.hud.sessionOpen, minimized: self.hud.minimized,
                           micOpen: self.session.micStaysOpen && self.session.micLive, savedAt: .now).save(to: .standard)
         }
     }
 
+    /// The menu's update item. It has no place of its own to say why the update waits.
+    func checkForUpdates() {
+        guard let updater else { return }
+        updater.checkOrInstall()
+        if let hold = updater.waiting { (session as? LiveSessionController)?.tell(UpdateCopy.waiting(hold)) }
+    }
+
+    private static func isOpen(_ window: NSWindow?) -> Bool { window?.isVisible == true || window?.isMiniaturized == true }
+
     private var updateMoment: UpdateMoment {
         UpdateMoment(
-            hasTask: session.hasTask || hud.isTaskActive,
-            hearing: session.isDictating || session.micStreaming || session.checkingSentences
+            hasTask: session.hasTask || hud.isTaskActive || later?.isBusy == true,
+            hearing: session.isDictating || session.isFinishingDictation || session.micStreaming || session.checkingSentences
                 || !session.partialTranscript.isEmpty || (session.micLive && !session.micStaysOpen),
             composing: hud.isComposing,
             speaking: session.isSpeakingReply,
             downloading: visionBatchTask != nil || !localVisionState.activeDownloadOrder.isEmpty || localSpeechState.isDownloadingAny,
-            windowOpen: settingsWindow?.isVisible == true || setupWindow?.isVisible == true,
+            windowOpen: Self.isOpen(settingsWindow) || Self.isOpen(setupWindow),
+            unsavedText: (Self.isOpen(settingsWindow) && settingsDrafts.exists) || (Self.isOpen(setupWindow) && setupDrafts.exists),
             tasksStarted: session.tasksStarted,
             idleSeconds: CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: CGEventType(rawValue: ~0)!)
         )
@@ -292,6 +348,7 @@ final class AppModel {
     /// Shuts down any live engine and warm Brain subprocesses as the app quits.
     func shutdown() {
         updater?.stop()
+        later?.shutdown()
         voiceTestTask?.cancel()
         voiceTestTask = nil
         visionBatchTask?.cancel()
@@ -308,7 +365,41 @@ final class AppModel {
         agentPointer?.release()
         let relay = remoteRelayServer
         Task { await relay.stop() }
+        agentServer?.stop()
         (session as? LiveSessionController)?.shutdown()
+        // What is still on its way to disk gets there: a recipe waits a moment for the next one, a schedule or a fact may be
+        // being written.
+        let lastSave = later?.lastSave(), memory = settings.memoryStore
+        ProcessEnd.finish {
+            await lastSave?()
+            await RecipeStore.shared.flush()
+            _ = await memory.all()
+        }
+    }
+
+    // MARK: Coding agents
+
+    /// Opens or closes the door for `superdive mcp`. Closed, there is no socket, and whatever an agent had running stops.
+    private func syncCodingAgents(enabled: Bool) {
+        guard enabled, let live = session as? LiveSessionController else {
+            agentServer?.stop()
+            agentServer = nil
+            codingAgentsState.problem = nil
+            return
+        }
+        guard agentServer == nil else { return }
+        let host = AgentTasks(session: live, settings: settings) { [weak hud] in hud?.fieldIsInUse ?? false }
+        let state = codingAgentsState
+        let server = AgentServer(desk: AgentDesk(host: host)) { names in
+            Task { @MainActor in state.clients = names }
+        }
+        do {
+            try server.start()
+            agentServer = server
+            state.problem = nil
+        } catch {
+            state.problem = String(describing: error)
+        }
     }
 
     // MARK: Local Vision & Reflexes (MLX / Ollama)
@@ -619,11 +710,11 @@ final class AppModel {
                     guard let self else {
                         return RemoteCommandResponse(accepted: false, reply: "Superdive is unavailable.", status: RemoteMacStatus())
                     }
-                    return await MainActor.run { self.handleRemoteCommand(request) }
+                    return await self.handleRemoteCommand(request)
                 },
-                control: { [weak self] action in
+                control: { [weak self] request in
                     guard let self else { return RemoteMacStatus() }
-                    return await MainActor.run { self.handleRemoteControl(action) }
+                    return try await MainActor.run { try self.handleRemoteControl(request) }
                 },
                 allowRemoteApproval: { [weak self] in
                     guard let self else { return false }
@@ -692,56 +783,15 @@ final class AppModel {
         let customLabel = settings.app.remoteRelay.label.trimmingCharacters(in: .whitespacesAndNewlines)
         let machineName = customLabel.isEmpty ? RemoteRelayServer.defaultMachineName() : customLabel
 
-        let stateLabel: String = switch hud.pilotState {
-        case .idle: "idle"
-        case .routing, .planning: "planning"
-        case .acting: "acting"
-        case .waiting: "waiting"
-        case .confirming: "confirming"
-        case .paused: "paused"
-        case .done: "done"
-        case .failed: "failed"
-        case .stopped: "stopped"
-        }
-
+        // Not `hud.appName`, the app a step last opened: with a hidden app in front, that is where its name would come from.
         let frontmostApp = session.frontApp
-            ?? hud.appName
-            ?? NSWorkspace.shared.frontmostApplication?.localizedName
+            ?? HiddenApps.shared.outsideTask.shownName(of: NSWorkspace.shared.frontmostApplication)
 
-        let lastError: String? = switch hud.outcome {
-        case .failed(let message): message
-        default: nil
-        }
-
-        let pendingReview: RemotePendingReview? = hud.review.map { review in
-            let app = review.rows.first(where: { $0.label == "In" })?.value ?? session.reviewPlace?.app
-            let warning = review.rows.first(where: { $0.emphasized })?.value
-            let isExplicit: Bool = switch session.confirmMode {
-            case .explicit: true
-            case .countdown: false
-            }
-            return RemotePendingReview(
-                summary: review.title,
-                app: app,
-                warning: warning,
-                isExplicit: isExplicit
-            )
-        }
-
-        return RemoteMacStatus(
-            machineName: machineName,
-            state: stateLabel,
-            frontmostApp: frontmostApp,
-            activeRequest: session.hasTask ? session.request : nil,
-            lastReply: hud.reply,
-            lastError: lastError,
-            pendingReview: pendingReview,
-            updatedAt: Date(),
-            t3CodeConnected: settings.app.t3Code.enabled && T3CodeTokenStore().hasToken
-        )
+        return hud.phoneStatus(machineName: machineName, frontmostApp: frontmostApp,
+                               t3CodeConnected: (session as? LiveSessionController)?.t3CodeConnected ?? false)
     }
 
-    private func handleRemoteCommand(_ request: RemoteCommandRequest) -> RemoteCommandResponse {
+    private func handleRemoteCommand(_ request: RemoteCommandRequest) async -> RemoteCommandResponse {
         let trimmed = request.text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             return RemoteCommandResponse(
@@ -750,30 +800,13 @@ final class AppModel {
                 status: buildRemoteMacStatus()
             )
         }
-        session.submit(trimmed, origin: .cli)
         refreshRemoteRelayUIState()
-        return RemoteCommandResponse(
-            accepted: true,
-            reply: "Sent to \(buildRemoteMacStatus().machineName).",
-            status: buildRemoteMacStatus()
-        )
+        let reply = await hud.take(fromPhone: trimmed, machineName: buildRemoteMacStatus().machineName)
+        return RemoteCommandResponse(accepted: true, reply: reply, status: buildRemoteMacStatus())
     }
 
-    private func handleRemoteControl(_ action: RemoteControlAction) -> RemoteMacStatus {
-        switch action {
-        case .stop:
-            session.stop()
-        case .pause:
-            session.pause()
-        case .resume:
-            session.resume()
-        case .approve:
-            session.answerConfirm(true)
-        case .decline:
-            session.answerConfirm(false)
-        case .muteVoice:
-            session.stopSpeaking()
-        }
+    private func handleRemoteControl(_ request: RemoteControlRequest) throws -> RemoteMacStatus {
+        try hud.control(fromPhone: request)
         return buildRemoteMacStatus()
     }
 
@@ -805,12 +838,13 @@ final class AppModel {
         hud.toggleVoiceAndTyping()
     }
 
-    /// Type: opens the HUD text field (a correction while a task runs), or closes it. It never stops anything.
+    /// Type: opens the HUD text field (a correction while a task runs), or closes it, keeping what is in it for the next
+    /// time. It never stops anything.
     func type() {
         ShortcutRecording.end()
         session.prewarm()
         if hud.isComposing {
-            hud.cancelComposing()
+            hud.closeField()
         } else {
             if hud.isTaskActive { hud.planExpanded = true }
             hud.beginComposing()
@@ -836,6 +870,8 @@ final class AppModel {
     }
 
     private func registerShortcuts() {
+        // macOS tells every app that has a shortcut: two copies would both open.
+        guard hasPlace else { return }
         let center = HotKeyCenter.shared
         center.register(.talk, shortcut: settings.app.talkShortcut, action: { [weak self] in self?.hud.talkPressed() },
                         onRelease: { [weak self] in self?.hud.talkReleased() })
@@ -862,7 +898,7 @@ final class AppModel {
     /// time, and a Command-D the Pilot presses reaches its app.
     private func registerSwitchShortcut(_ wanted: Bool) {
         let center = HotKeyCenter.shared
-        if wanted {
+        if wanted, hasPlace {
             center.register(.switchMode, shortcut: VoiceKeys.switchShortcut) { [weak self] in self?.switchVoiceAndTyping() }
         } else {
             center.unregister(.switchMode)
@@ -1078,6 +1114,7 @@ final class AppModel {
                                  taskRunning: { [weak self] in self?.session.hasTask ?? false }) { [weak self] in
                 self?.tryFirstTask()
             }
+            .environment(\.unsavedText, setupDrafts)
             setupWindow = makeWindow(title: "Set up Superdive", content: view, size: CGSize(width: 480, height: 700),
                                      autosave: "SuperdiveSetup")
             NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: setupWindow,
@@ -1118,7 +1155,9 @@ final class AppModel {
                                     onDetectOllama: { [weak self] in self?.detectOllamaModels() },
                                     onOpenVisionDownloadAssistant: { [weak self] in self?.showVisionModelPrompt() },
                                     speechState: localSpeechState,
-                                    updater: updater)
+                                    updater: updater,
+                                    later: later, codingAgentsState: codingAgentsState)
+                .environment(\.unsavedText, settingsDrafts)
             settingsWindow = makeWindow(title: "Superdive Settings", content: view, size: CGSize(width: 520, height: 700),
                                         autosave: "SuperdiveSettings")
             // SwiftUI's onDisappear isn't reliable for a kept-alive window: end any recording on close.
@@ -1129,6 +1168,7 @@ final class AppModel {
         }
         refreshLocalVisionState()
         refreshRemoteRelayUIState()
+        later?.refreshLogin()
         present(settingsWindow)
     }
 

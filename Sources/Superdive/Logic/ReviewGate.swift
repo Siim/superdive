@@ -1,13 +1,25 @@
 import Synchronization
 import protocol SuperdiveCore.ActionGuard
 import enum SuperdiveCore.ConfirmMode
+import struct SuperdiveCore.HiddenAppInTheWay
+import enum SuperdiveCore.ReviewHand
 import struct SuperdiveCore.Step
 
-/// A background step asking to bring its target app to the front (`ActionGuard.allowForeground`).
+/// A question about an app, asked with a card that never counts down: a background step needs its app in front
+/// (`ActionGuard.allowForeground`), or a step needs one the user hides from Superdive (`ActionGuard.allowHidden`).
 struct ForegroundRequest: Equatable, Sendable {
+    enum Kind: Equatable, Sendable {
+        case bringForward
+        /// A task needs a hidden app, or (`inTheWay`) ran into its window.
+        case allowHidden(inTheWay: Bool)
+        /// The user asked to take an app off the hidden list.
+        case showAgain
+    }
+
     var step: Step
     var app: String
     var reason: String
+    var kind: Kind = .bringForward
 }
 
 /// The Guard behind the HUD's review card.
@@ -28,6 +40,8 @@ final class ReviewGate: ActionGuard, Sendable {
         var asked = 0
         var mode = ConfirmMode.explicit
         var modes: [Int: ConfirmMode] = [:]
+        /// Why only a click approves a request, by its number. None for a request asked without saying (`ReviewHand`).
+        var hands: [Int: ReviewHand] = [:]
         /// Maps 1-based `confirm(_:mode:)` sequence index to `(requestNumber, mode)` so `allowForeground`
         /// requests (even if pre-cancelled before notifying the session) can never desync future `.confirm` reviews.
         var confirmRequests: [(number: Int, mode: ConfirmMode)] = []
@@ -53,14 +67,29 @@ final class ReviewGate: ActionGuard, Sendable {
     }
 
     func confirm(_ step: Step, mode: ConfirmMode) async -> Bool {
-        await ask(mode: mode, bringForward: nil)
+        await confirm(step, mode: mode, hand: nil)
+    }
+
+    func confirm(_ step: Step, mode: ConfirmMode, hand: ReviewHand?) async -> Bool {
+        await ask(mode: mode, hand: hand, bringForward: nil)
     }
 
     func allowForeground(_ step: Step, app: String, reason: String) async -> Bool {
         await ask(mode: .explicit, bringForward: ForegroundRequest(step: step, app: app, reason: reason))
     }
 
-    private func ask(mode: ConfirmMode, bringForward: ForegroundRequest?) async -> Bool {
+    func allowHidden(_ step: Step, _ hidden: HiddenAppInTheWay) async -> Bool {
+        await ask(mode: .explicit, hand: .hiddenApp, bringForward: ForegroundRequest(
+            step: step, app: hidden.app.name, reason: "", kind: .allowHidden(inTheWay: !hidden.wanted)))
+    }
+
+    /// Whether to show `app` to Superdive again. Said aloud, that needs a click: anyone near the Mac could say it.
+    func showAgain(_ app: String) async -> Bool {
+        await ask(mode: .explicit, hand: .hiddenApp, bringForward: ForegroundRequest(
+            step: Step(kind: .openApp, app: app), app: app, reason: "", kind: .showAgain))
+    }
+
+    private func ask(mode: ConfirmMode, hand: ReviewHand? = nil, bringForward: ForegroundRequest?) async -> Bool {
         let number = state.withLock { state in
             state.started += 1
             return state.started
@@ -74,6 +103,7 @@ final class ReviewGate: ActionGuard, Sendable {
                     state.asked = number
                     state.mode = mode
                     state.modes[number] = mode
+                    state.hands[number] = hand
                     if bringForward == nil {
                         state.confirmRequests.append((number: number, mode: mode))
                     }
@@ -98,7 +128,7 @@ final class ReviewGate: ActionGuard, Sendable {
     }
 
     /// How the card for a request asked in `asked` mode is shown. Nothing counts down while the user is in control
-    /// (`paused`), in a corrected run (its plan is a re-plan), or when `forceExplicit` holds (e.g. a payment page).
+    /// (`paused`), in a corrected run (the user just changed what they want), or when `forceExplicit` holds (e.g. a payment page).
     /// An unknown mode (the request never came) is explicit, so the card never approves on its own.
     static func shownMode(_ asked: ConfirmMode?, paused: Bool, corrected: Bool, forceExplicit: Bool = false) -> ConfirmMode {
         guard let asked, !paused, !corrected, !forceExplicit else { return .explicit }
@@ -111,6 +141,11 @@ final class ReviewGate: ActionGuard, Sendable {
             if let recorded = state.modes[number] { return recorded }
             return state.asked >= number ? state.mode : nil
         }
+    }
+
+    /// Why only a click approves the `number`th request (from 1). Nil when voice may too.
+    func hand(ofRequest number: Int) -> ReviewHand? {
+        state.withLock { $0.hands[number] }
     }
 
     /// The `(number, mode)` of the `confirmNumber`th `confirm(_:mode:)` call (from 1), unaffected by any interleaved

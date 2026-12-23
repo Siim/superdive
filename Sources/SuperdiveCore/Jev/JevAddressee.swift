@@ -5,7 +5,8 @@ extension JevReflexes {
     /// a video or podcast. One text-only Noul (no screenshot): about 160 ms, 350 tokens in.
     public func addressed(_ context: AddressContext) async throws -> (probability: Double, latency: Duration) {
         let (state, questions) = Self.addressedRequest(context)
-        let reply = try await client.ask(state: state, questions: questions)
+        // A bare "resume" stays with the Jev its limits are set for (`AddressPolicy`).
+        let reply = try await (context.resumesTask ? client : listener).ask(state: state, questions: questions)
         guard let probability = reply["addressed"]?.noul else {
             throw SuperdiveError.invalidOutput("Jev did not answer addressed")
         }
@@ -21,8 +22,19 @@ extension JevReflexes {
             fields.append(JevField("seconds_since_last_command", .number(Double(seconds))))
         }
         fields.append(JevField("in_call", .bool(context.inCall)))
-        return (.object(fields), [JevNamedQuestion("addressed", .noul(instructions: addressedInstructions))])
+        guard context.resumesTask else {
+            return (.object(fields), [JevNamedQuestion("addressed", .noul(instructions: addressedInstructions))])
+        }
+        fields.append(JevField("active_task_paused", .bool(true)))
+        return (.object(fields), [JevNamedQuestion("addressed", .noul(instructions: addressedInstructions + resumeInstructions))])
     }
+
+    /// Added when the words only tell a paused task to go on.
+    static let resumeInstructions = """
+         `active_task` is paused, and the assistant waits to be told to go on with it: "resume", "continue", "keep \
+        going" or "jätka" tell it that. "Go ahead" or "carry on" may also be said to a person who is about to speak or \
+        leave.
+        """
 
     static let addressedInstructions = """
         The user talks to a voice assistant that operates their Mac, over a microphone that also hears the room. \

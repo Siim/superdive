@@ -38,11 +38,8 @@ struct EarsLiveTests {
             try file.read(into: buffer)
             chunks += chunker.append(resampler.convert(buffer))
         }
-        if var last = chunker.flush() {
-            last.append(Data(count: PCMChunker.bytesPerChunk - last.count))
-            chunks.append(last)
-        }
-        return chunks
+        // Silence fills up the last one.
+        return chunks + chunker.append(Data(count: PCMChunker.bytesPerChunk - 2))
     }
 
     struct Run {
@@ -141,14 +138,21 @@ struct EarsLiveTests {
         #expect(run.committed?.text.lowercased().contains("tallinn") == true)
     }
 
+    /// Listens as push to talk does (turn prediction, 1.5 s of silence, and nothing committed early).
+    private func talk(_ ears: Ears, _ keyterms: [String]) async throws -> AsyncStream<TranscriptEvent> {
+        await ears.setListenConfig(VoiceRouting.micConfig(staysOpen: false, model: ServiceSettings().scribeModel,
+                                                          primarySetting: "en", secondarySetting: ""))
+        return try await ears.listen(keyterms: keyterms, purpose: .request)
+    }
+
     @Test func earsListenFlushesOnStop() async throws {
         let speech = try Self.speech()
         let mic = PacedSource(chunks: speech)
         _ = try apiKey()
-        // Talk's own settings (turn prediction, 1.5 s silence): Talk again must still send at once.
+        // Talk again must still send at once.
         let ears = Ears.live(keys: keys, microphone: mic)
         let start = ContinuousClock.now
-        let events = try await ears.listen(keyterms: ["Safari", "Tallinn"])
+        let events = try await talk(ears, ["Safari", "Tallinn"])
         let collector = Task {
             var all: [(Duration, TranscriptEvent)] = []
             for await event in events { all.append((.now - start, event)) }
@@ -180,7 +184,7 @@ struct EarsLiveTests {
         let ears = Ears.live(keys: keys, microphone: FileAudioSource(url: url))
         let heardSound = Task { for await level in ears.levels where level > 0.01 { return true }; return false }
         let start = ContinuousClock.now
-        let events = try await ears.listen(keyterms: ["Safari", "Tallinn"])
+        let events = try await talk(ears, ["Safari", "Tallinn"])
         var committed: String?
         for await event in events {
             if case .committed(let text) = event, !text.isEmpty {
@@ -197,7 +201,8 @@ struct EarsLiveTests {
     }
 
     /// A thinking pause mid-request ("open Notes … and make a new note called groceries") stays one request: Talk
-    /// used to commit at the first 0.5 s of silence, which ran "Open Notes." and dropped the rest.
+    /// used to commit at the first 0.5 s of silence, and later as soon as "Open Notes" sounded finished, which ran that and
+    /// dropped the rest.
     @Test(.timeLimit(.minutes(1))) func aThinkingPauseDoesNotSplitTheRequest() async throws {
         let url = URL(fileURLWithPath: "/tmp/superdive-say-pause.aiff")
         defer { try? FileManager.default.removeItem(at: url) }
@@ -211,7 +216,7 @@ struct EarsLiveTests {
 
         let ears = Ears.live(keys: keys, microphone: FileAudioSource(url: url))
         let start = ContinuousClock.now
-        let events = try await ears.listen(keyterms: ["Notes"])
+        let events = try await talk(ears, ["Notes"])
         var committed: String?
         for await event in events {
             if case .committed(let text) = event, !text.isEmpty {
@@ -315,8 +320,7 @@ extension EarsLiveTests {
     @Test(.enabled(if: ProcessInfo.processInfo.environment["SUPERDIVE_LIVE_MIC"] == "1"))
     func microphoneDeliversChunks() async throws {
         guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
-            print("── microphone: access not granted to this process, skipped")
-            return
+            try skipLive("microphone access isn't granted to this process")
         }
         let mic = MicrophoneSource()
         let capture = try await mic.start()

@@ -38,10 +38,9 @@ import Testing
         #expect(ScreenGeometry.local(target, inScreen: screen) == CGRect(x: 72, y: 63, width: 50, height: 20))
     }
 
-    @Test func findsTheScreensARectTouches() {
+    @Test func findsTheScreenThatHoldsARect() {
         let screens = [CGRect(x: 0, y: 0, width: 1728, height: 1117), CGRect(x: 1728, y: 37, width: 1920, height: 1080)]
         let straddling = CGRect(x: 1700, y: 200, width: 60, height: 20)
-        #expect(ScreenGeometry.screens(touching: straddling, in: screens) == [0, 1])
         #expect(ScreenGeometry.screen(holding: straddling, in: screens) == 1)
         #expect(ScreenGeometry.screen(holding: CGRect(x: 5000, y: 0, width: 1, height: 1), in: screens) == nil)
     }
@@ -62,11 +61,11 @@ import Testing
 
     @Test func growsUpwardAtTheBottomAndNeverSideways() {
         let strip = HUDPlacement.frame(size: CGSize(width: 340, height: 44), visible: visible, edge: .bottom)
-        let card = HUDPlacement.resized(strip, to: CGSize(width: 400, height: 300), edge: .bottom, visible: visible)
+        let card = HUDPlacement.frame(size: CGSize(width: 400, height: 300), visible: visible, edge: .bottom)
         #expect(card.minY == strip.minY)
         #expect(card.midX == strip.midX)
         let fromTop = HUDPlacement.frame(size: CGSize(width: 340, height: 44), visible: visible, edge: .top)
-        let grownDown = HUDPlacement.resized(fromTop, to: CGSize(width: 340, height: 200), edge: .top, visible: visible)
+        let grownDown = HUDPlacement.frame(size: CGSize(width: 340, height: 200), visible: visible, edge: .top)
         #expect(grownDown.maxY == fromTop.maxY)
     }
 
@@ -284,10 +283,38 @@ import Testing
     @Test func verbsMatchWholeWordsOfTheControlOnly() {
         let unsubscribe = Step(kind: .click, target: "the Unsubscribe link", risky: true)
         #expect(ReviewSummary.make(step: unsubscribe, plan: nil, index: nil, app: nil).approve == "Click")
+        for (target, approve) in [("Shut Down… in the Apple menu", "Shut Down"), ("the Restart button", "Restart"), ("Log Out Jane…", "Log Out"),
+                                  // A control keeps its Estonian name; what the card does is said as everywhere.
+                                  ("Kustuta", "Delete"), ("Eemalda in com.google.Chrome", "Delete"), ("Saada kiri", "Send"), ("Postita", "Post"), ("Jaga", "Post"),
+                                  ("Esita taotlus", "Submit"), ("Maksa 24,90 €", "Pay"), ("Taaskäivita", "Restart"), ("Logi välja", "Log Out"),
+                                  ("Saadetud", "Click"), ("Kustutatud", "Click"), ("Kinnita", "Click")] {
+            #expect(ReviewSummary.make(step: Step(kind: .click, target: target), plan: nil, index: nil, app: nil).approve == approve)
+        }
+        // A menu's own name is no verb.
+        for (target, approve) in [("Share > Refresh", "Click"), ("Edit > Delete Note", "Delete")] {
+            #expect(ReviewSummary.make(step: Step(kind: .click, target: target), plan: nil, index: nil, app: nil).approve == approve)
+        }
         let typed = Step(kind: .type, target: "the comment box", text: "please send me the report", risky: true)
         #expect(ReviewSummary.make(step: typed, plan: nil, index: nil, app: nil).approve != "Send")
         let post = Step(kind: .click, target: "the blue Post button", risky: true)
         #expect(ReviewSummary.make(step: post, plan: nil, index: nil, app: "X").approve == "Post")
+    }
+
+    /// By key too it says what it does, and what it may cost.
+    @Test func endingTheSessionSaysSoAndWarns() {
+        let cases: [(Step, SessionEnd, String)] = [
+            (Step(kind: .key, keys: "cmd+shift+q"), .logOut, "Log Out"), (Step(kind: .click, target: "the Install and Restart button"), .restart, "Restart"),
+            (Step(kind: .key, keys: "return"), .shutDown, "Shut Down"),
+        ]
+        for (step, end, approve) in cases {
+            var step = step
+            step.sessionEnd = end
+            let summary = ReviewSummary.make(step: step, plan: nil, index: nil, app: "Finder")
+            #expect(summary.approve == approve && summary.title == "\(approve)?")
+            #expect(summary.rows.first == .init(label: "Careful", value: "Unsaved work may be lost.", emphasized: true))
+        }
+        let other = ReviewSummary.make(step: Step(kind: .click, target: "the Delete button", risky: true), plan: nil, index: nil, app: nil)
+        #expect(!other.rows.contains { $0.emphasized })
     }
 
     @Test func showsTheTotalPrice() {

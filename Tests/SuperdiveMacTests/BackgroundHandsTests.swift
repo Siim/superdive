@@ -9,6 +9,16 @@ import Testing
 
 // MARK: - Test doubles
 
+/// Runs a task beside the threads that all tasks share, one per processor core, so a test may block it.
+private final class OwnThreads: TaskExecutor {
+    private let queue = DispatchQueue(label: "superdive.tests.own-threads", attributes: .concurrent)
+
+    func enqueue(_ job: consuming ExecutorJob) {
+        let job = UnownedJob(job)
+        queue.async { job.runSynchronously(on: self.asUnownedTaskExecutor()) }
+    }
+}
+
 /// Records every event `BackgroundHands` posts via `ProcessEventPoster`, without sending anything to macOS.
 private final class RecordingProcessPoster: ProcessEventPoster {
     struct Posted: Sendable, Equatable {
@@ -74,25 +84,6 @@ private final class FakeUserInputState: UserInputStateReads {
     func anyMouseButtonPressed() -> Bool { state.withLock { $0.mousePressed } }
 }
 
-/// Fake launcher recording `launchInBackground` requests without touching LaunchServices.
-private final class FakeBackgroundLauncher: BackgroundAppLauncher {
-    struct Call: Sendable, Equatable {
-        var url: URL
-        var documents: [URL]
-    }
-    private let log = Mutex<[Call]>([])
-    let nextApp = LaunchedApp(pid: 8888, bundleID: "com.apple.calculator", bundleURL: nil, name: "Calculator", activated: false)
-
-    var calls: [Call] { log.withLock { $0 } }
-
-    func launch(at bundleURL: URL, opening documents: [URL]) async throws -> LaunchedApp {
-        log.withLock { $0.append(Call(url: bundleURL, documents: documents)) }
-        var app = nextApp
-        app.bundleURL = bundleURL
-        return app
-    }
-}
-
 /// Fake `Eyes` for testing capture-backed menu effect observation.
 private final class FakeChangedEyes: Eyes {
     private let changedFlag = Mutex<Bool>(false)
@@ -136,13 +127,12 @@ private struct SendableAX: @unchecked Sendable {
 }
 
 /// Shared harness for `BackgroundHandsTests`: `FakeCalculator` with its window key+main by default, fast test timings,
-/// and recording fakes for AX writes, posted events, modifier state, clipboard, and launcher.
+/// and recording fakes for AX writes, posted events, modifier state and clipboard.
 private struct Harness: @unchecked Sendable {
     let calculator: FakeCalculator
     let scoped: ScopedAccessibility
     let poster: RecordingProcessPoster
     let inputState: FakeUserInputState
-    let launcher: FakeBackgroundLauncher
     let brake: ActionBrake
     let clipboard: AgentClipboard
     let hands: BackgroundHands
@@ -168,7 +158,6 @@ private struct Harness: @unchecked Sendable {
         let scoped = ScopedAccessibility(target: target, reader: calc.tree, server: calc.server)
         let poster = RecordingProcessPoster()
         let inputState = FakeUserInputState()
-        let launcher = FakeBackgroundLauncher()
         let brake = ActionBrake()
         let clipboard = AgentClipboard(systemRead: systemClipboard)
         let hands = BackgroundHands(
@@ -177,7 +166,6 @@ private struct Harness: @unchecked Sendable {
             writer: calc.tree,
             poster: poster,
             inputState: inputState,
-            launcher: launcher,
             appClass: appClass,
             eyes: eyes,
             brake: brake,
@@ -193,7 +181,6 @@ private struct Harness: @unchecked Sendable {
         self.scoped = scoped
         self.poster = poster
         self.inputState = inputState
-        self.launcher = launcher
         self.brake = brake
         self.clipboard = clipboard
         self.hands = hands
@@ -207,6 +194,7 @@ private struct Harness: @unchecked Sendable {
         modifierTimeout: Duration = .milliseconds(80),
         sentinelPollInterval: Duration = .milliseconds(10),
         postActionFocusWindow: Duration = .zero,
+        focusWatch: Duration = .zero,
         keyVerifyTimeout: Duration = .milliseconds(30)
     ) -> BackgroundHands.Config {
         BackgroundHands.Config(
@@ -219,6 +207,7 @@ private struct Harness: @unchecked Sendable {
             modifierPollInterval: .milliseconds(5),
             sentinelPollInterval: sentinelPollInterval,
             postActionFocusWindow: postActionFocusWindow,
+            focusWatch: focusWatch,
             keyVerifyTimeout: keyVerifyTimeout
         )
     }
@@ -312,7 +301,7 @@ private struct Harness: @unchecked Sendable {
     // MARK: axMenuItem
 
     @Test func axMenuItemPressesEnabledItemOnceAndObservesAsyncMarkChange() async throws {
-        let h = Harness()
+        let h = Harness(config: Harness.fastConfig(menuEffectTimeout: Starved.patience))
         let tree = h.calculator.tree
         let rpn = SendableAX(raw: h.calculator.rpnMode)
         // Simulate macOS async menu toggle taking effect 20 ms after AXPress returns.
@@ -332,6 +321,25 @@ private struct Harness: @unchecked Sendable {
         #expect(CFEqual(tree.performedActions.first?.element, rpn.raw))
     }
 
+    /// On a busy Mac the first look can outlast the time there is for the effect. What it saw is old by then: the command
+    /// worked, and "outcome unknown" would have the task done over.
+    @Test func axMenuItemLooksOnceMoreWhenItsFirstLookOutlastedTheTime() async throws {
+        let h = Harness(config: Harness.fastConfig(menuEffectTimeout: .milliseconds(20)))
+        h.calculator.tree.onAction = { _, _ in .success }
+        let looks = Mutex(0)
+        try await h.hands.pressMenuItem(path: ["View", "RPN Mode"], verify: {
+            if looks.withLock({ $0 += 1; return $0 }) > 1 { return true }
+            try? await Task.sleep(for: .milliseconds(60))
+            return false
+        })
+        #expect(looks.withLock { $0 } == 2)
+        #expect(h.calculator.tree.performedActions.count == 1, "pressed exactly once")
+        // An effect that never comes is still not waited for.
+        await #expect(throws: OutcomeUnknown(technique: .axMenuItem)) {
+            try await h.hands.pressMenuItem(path: ["View", "RPN Mode"], verify: { false })
+        }
+    }
+
     @Test func axMenuItemWorksByCommandShortcutViaHandsPerform() async throws {
         let h = Harness()
         let tree = h.calculator.tree
@@ -347,6 +355,46 @@ private struct Harness: @unchecked Sendable {
 
         #expect(tree.performedActions.count == 1)
         #expect(CFEqual(tree.performedActions.first?.element, rpn))
+    }
+
+    /// What the Pilot presses for a menu command named by its path.
+    @Test func aPressOnAMenuCommandFoundByItsPathRunsItOnceWithoutOpeningItsMenu() async throws {
+        let h = Harness()
+        let tree = h.calculator.tree
+        let rpn = h.calculator.rpnMode
+        tree.onAction = { element, action in
+            if CFEqual(element, rpn), action == AX.press { tree.set(rpn, AX.menuItemMarkChar, nil) }
+            return .success
+        }
+        let found = try #require(await h.scoped.menuCommand(path: ["view", "RPN mode"]))
+        #expect(found.command.path == ["View", "RPN Mode"] && found.inKeyWindow && found.isChecked)
+
+        try await h.hands.perform(.press(found.element))
+        #expect(tree.performedActions.map(\.action) == [AX.press])
+        #expect(CFEqual(tree.performedActions.first?.element, rpn))
+        #expect(h.poster.events.isEmpty)
+    }
+
+    @Test func aPressOnAMenuCommandKeepsEveryRuleOfMenuCommands() async throws {
+        let h = Harness()
+        // Settings, wherever it is, a command that opens a window, a disabled one, and the app's own menu.
+        h.calculator.tree.add("AXMenuItem", parent: h.calculator.viewMenu, title: "Options",
+                              actions: ["AXPress"], extra: [AX.menuItemCmdChar: "," as NSString])
+        for path in [["View", "Options"], ["File", "New"], ["File", "Save As…"], ["Calculator", "Quit Calculator"]] {
+            let found = try #require(await h.scoped.menuCommand(path: path), "\(path)")
+            await #expect(throws: NeedsForeground.self, "\(path)") { try await h.hands.perform(.press(found.element)) }
+        }
+        #expect(await h.scoped.menuCommand(path: ["View", "Nothing Like It"]) == nil)
+        #expect(h.calculator.tree.performedActions.isEmpty)
+
+        // Another window of the app is its front one: the command would act there.
+        let behind = Harness(keyWindow: false)
+        let rpn = try #require(await behind.scoped.menuCommand(path: ["View", "RPN Mode"]))
+        #expect(!rpn.inKeyWindow)
+        await #expect(throws: NeedsForeground(reason: BackgroundPolicy.Reason.otherWindowCommand)) {
+            try await behind.hands.perform(.press(rpn.element))
+        }
+        #expect(behind.calculator.tree.performedActions.isEmpty)
     }
 
     @Test func axMenuItemObservesEffectViaEyesWhenNoVerifyOrMarkChange() async throws {
@@ -514,7 +562,6 @@ private struct Harness: @unchecked Sendable {
         let editedAfterInsert = try await h.hands.insertText("there", into: uiField, isDocument: false)
         #expect(AX.string(h.calculator.tree.attribute(field, AX.value)) == "hi there")
         #expect(editedAfterInsert == false)
-        #expect(h.hands.lastWriteEdited == false)
 
         // When AXSelectedText is unsupported on an unfocused native field, insertText falls back to AXValue append.
         h.calculator.tree.onSetAttribute = { _, attr, _ in
@@ -528,7 +575,6 @@ private struct Harness: @unchecked Sendable {
         let editedAfterSet = try await h.hands.setValue("fresh", on: uiField, isDocument: false)
         #expect(AX.string(h.calculator.tree.attribute(field, AX.value)) == "fresh")
         #expect(editedAfterSet == true)
-        #expect(h.hands.lastWriteEdited == true)
         #expect(h.poster.events.isEmpty)
     }
 
@@ -732,10 +778,56 @@ private struct Harness: @unchecked Sendable {
         #expect(AX.string(h5.calculator.tree.attribute(f5, AX.value)) == "hi")
     }
 
+    /// A busy app takes the keys in late: putting the text in another way by then would write it twice.
+    @Test func keysAnAppTakesInLateAreNotFollowedByTheSameTextAgain() async throws {
+        #expect(BackgroundHands.Config().keyVerifyTimeout >= .milliseconds(500), "longer than the app below takes")
+        let h = Harness(config: Harness.fastConfig(keyVerifyTimeout: Starved.patience))
+        let tree = h.calculator.tree
+        let field = SendableAX(raw: tree.add("AXTextField", parent: h.calculator.window,
+                                             frame: CGRect(x: 170, y: 470, width: 150, height: 24), identifier: "slow", value: ""))
+        tree.set(tree.app, AX.focusedUIElement, field.raw)
+        h.poster.onPost.withLock {
+            $0 = { count, _ in
+                // Both letters are down and up.
+                guard count == 4 else { return }
+                DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(200)) { tree.set(field.raw, AX.value, "ok" as NSString) }
+            }
+        }
+        let uiField = try #require(await h.scoped.element(identifier: "slow"))
+        try await h.hands.type("ok", into: uiField, isDocument: false)
+        #expect(AX.string(tree.attribute(field.raw, AX.value)) == "ok")
+        #expect(!tree.writtenAttributes.contains { $0.attribute == AX.selectedText || $0.attribute == AX.value })
+    }
+
+    /// Return sent it and the field is empty again: that isn't text that never arrived.
+    @Test func textThatWasSentIsNotPutInTheEmptyFieldAgain() async throws {
+        let h = Harness()
+        let tree = h.calculator.tree
+        let field = tree.add("AXTextField", parent: h.calculator.window,
+                             frame: CGRect(x: 170, y: 470, width: 150, height: 24), identifier: "message", value: "")
+        tree.set(tree.app, AX.focusedUIElement, field)
+        let uiField = try #require(await h.scoped.element(identifier: "message"))
+        try await h.hands.type("ok\n", into: uiField, isDocument: false)
+        #expect(h.poster.keyDowns.count == 3)
+        #expect(AX.string(tree.attribute(field, AX.value)) == "")
+        #expect(!tree.writtenAttributes.contains { $0.attribute == AX.selectedText || $0.attribute == AX.value })
+    }
+
     // MARK: axEditCommand & AgentClipboard (Rule 10)
 
     @Test func axEditCommandsUseAgentClipboardAndNeverChangeSystemPasteboard() async throws {
-        let pasteboardBefore = NSPasteboard.general.changeCount
+        // Whoever uses this Mac may copy something in that moment. One round that leaves the real clipboard alone is proof all
+        // the same: a write of ours would change it in every one.
+        var isUntouched = false
+        for _ in 0..<5 where !isUntouched {
+            let before = NSPasteboard.general.changeCount
+            try await editCommandsUseAgentClipboard()
+            isUntouched = NSPasteboard.general.changeCount == before
+        }
+        #expect(isUntouched, "NSPasteboard.general.changeCount must stay unchanged across Copy, Cut, and Paste")
+    }
+
+    private func editCommandsUseAgentClipboard() async throws {
         let h = Harness(systemClipboard: { "from-user" })
         let close = h.calculator.tree.add("AXButton", parent: h.calculator.window, subrole: "AXCloseButton",
                                           extra: [AX.edited: false as NSNumber])
@@ -753,7 +845,6 @@ private struct Harness: @unchecked Sendable {
         // Paste before agent copied anything: reads user pasteboard read-only!
         try await h.hands.perform(.keys(KeyChord(modifiers: [.command], key: "v")))
         #expect(AX.string(h.calculator.tree.attribute(field, AX.value)) == "hello from-user")
-        #expect(h.hands.lastWriteEdited == false)
 
         // Select All sets AXSelectedTextRange to (0, length).
         h.calculator.tree.set(field, AX.numberOfCharacters, 15 as NSNumber)
@@ -778,9 +869,6 @@ private struct Harness: @unchecked Sendable {
         h.calculator.tree.set(field, AX.selectedTextRange, AX.makeRange(location: 6, length: 0))
         try await h.hands.perform(.keys(KeyChord(modifiers: [.command], key: "v")))
         #expect(AX.string(h.calculator.tree.attribute(field, AX.value)) == "alpha beta")
-
-        #expect(NSPasteboard.general.changeCount == pasteboardBefore,
-                "NSPasteboard.general.changeCount must stay unchanged across Copy, Cut, and Paste")
     }
 
     @Test func cutAndPasteAreRefusedInDocumentsAndWebFieldsWhileSelectAllAndCopyWork() async throws {
@@ -819,44 +907,7 @@ private struct Harness: @unchecked Sendable {
         }
     }
 
-    // MARK: launchInBackground & unsupported actions
-
-    @Test func launchInBackgroundLaunchesWithoutActivationAndRefusesSensitiveOrGameOrOwnBundles() async throws {
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("bg5-launch-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: folder) }
-
-        func makeBundle(_ name: String, plist: [String: Any]) throws -> URL {
-            let app = folder.appendingPathComponent("\(name).app")
-            try FileManager.default.createDirectory(at: app.appendingPathComponent("Contents"), withIntermediateDirectories: true)
-            let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
-            try data.write(to: app.appendingPathComponent("Contents/Info.plist"))
-            return app
-        }
-
-        let calcURL = try makeBundle("Calc", plist: ["CFBundleIdentifier": "com.example.calc"])
-        let termURL = try makeBundle("Term", plist: ["CFBundleIdentifier": "com.apple.Terminal"])
-        let gameURL = try makeBundle("Game", plist: ["CFBundleIdentifier": "com.example.game",
-                                                     "LSApplicationCategoryType": "public.app-category.action-games"])
-        let selfURL = try makeBundle("Superdive", plist: ["CFBundleIdentifier": "com.haugas.superdive"])
-
-        let h = Harness(ownBundleID: "com.haugas.superdive")
-
-        let launched = try await h.hands.launchInBackground(bundleURL: calcURL)
-        #expect(!launched.activated)
-        #expect(h.launcher.calls.map(\.url) == [calcURL])
-
-        await #expect(throws: NeedsForeground(reason: BackgroundPolicy.Reason.sensitive)) {
-            _ = try await h.hands.launchInBackground(bundleURL: termURL)
-        }
-        await #expect(throws: NeedsForeground(reason: BackgroundPolicy.Reason.game)) {
-            _ = try await h.hands.launchInBackground(bundleURL: gameURL)
-        }
-        await #expect(throws: NeedsForeground.self) {
-            _ = try await h.hands.launchInBackground(bundleURL: selfURL)
-        }
-        #expect(h.launcher.calls.count == 1, "refused bundles never reached the launcher")
-    }
+    // MARK: unsupported actions
 
     @Test func unsupportedHandsActionsThrowNeedsForegroundWithZeroAXCalls() async {
         let h = Harness()
@@ -896,11 +947,12 @@ private struct Harness: @unchecked Sendable {
         #expect(config.keyHold == .milliseconds(1))
         #expect(config.focusPollInterval == .milliseconds(5))
         #expect(config.postActionFocusWindow == .milliseconds(12))
-        #expect(config.keyVerifyTimeout == .milliseconds(50))
+        #expect(config.focusWatch == .seconds(1))
+        #expect(config.keyVerifyTimeout == .seconds(1))
     }
 
     @Test func focusSkipsPostActionFocusWindowWhenAlreadyFocused() async throws {
-        let h = Harness(config: Harness.fastConfig(postActionFocusWindow: Starved.lag * 4))
+        let h = Harness(config: Harness.fastConfig(postActionFocusWindow: Starved.never))
         let field = h.calculator.tree.add("AXTextField", parent: h.calculator.window,
                                           frame: CGRect(x: 170, y: 470, width: 150, height: 24), identifier: "already")
         h.calculator.tree.set(h.calculator.tree.app, AX.focusedUIElement, field)
@@ -910,7 +962,7 @@ private struct Harness: @unchecked Sendable {
         let started = ContinuousClock.now
         try await h.hands.focus(uiField)
         let elapsed = started.duration(to: .now)
-        #expect(elapsed < Starved.lag, "already-focused field skips postActionFocusWindow sleep (\(elapsed))")
+        #expect(elapsed < Starved.hang, "already-focused field skips postActionFocusWindow sleep (\(elapsed))")
         #expect(h.calculator.tree.writtenAttributes.isEmpty)
     }
 
@@ -1043,7 +1095,7 @@ private struct Harness: @unchecked Sendable {
     @Test func rule3FocusSentinelDetectsStolenMenuImmediatelySendsAXCancelAndEndsBackgroundMode() async throws {
         let stolenEvents = Mutex<[FocusTheft]>([])
         let h = Harness(
-            config: Harness.fastConfig(sentinelPollInterval: .milliseconds(10), postActionFocusWindow: .milliseconds(30)),
+            config: Harness.fastConfig(sentinelPollInterval: .milliseconds(10), postActionFocusWindow: Starved.never),
             onFocusStolen: { theft in stolenEvents.withLock { $0.append(theft) } }
         )
         let openMenu = h.calculator.tree.add("AXMenu", parent: h.calculator.tree.app,
@@ -1067,7 +1119,7 @@ private struct Harness: @unchecked Sendable {
             try await h.hands.press(seven)
         }
         let elapsed = started.duration(to: .now)
-        #expect(elapsed < .milliseconds(50) + Starved.lag)
+        #expect(elapsed < Starved.hang, "it says so as the menu opens, not once the time to watch is over")
 
         // AXCancel was sent to the open menu, focus was restored, callback fired, and background mode ended!
         #expect(h.calculator.tree.performedActions.contains { CFEqual($0.element, openMenu) && $0.action == AX.cancel })
@@ -1086,7 +1138,7 @@ private struct Harness: @unchecked Sendable {
     }
 
     @Test func rule3FocusSentinelCatchesDelayedMenuDuringAsyncMenuItemWindow() async throws {
-        let h = Harness(config: Harness.fastConfig(menuEffectTimeout: .milliseconds(200), sentinelPollInterval: .milliseconds(10)))
+        let h = Harness(config: Harness.fastConfig(menuEffectTimeout: Starved.never, sentinelPollInterval: .milliseconds(10)))
         let popupMenu = h.calculator.tree.add("AXMenu", parent: h.calculator.window,
                                               frame: CGRect(x: 200, y: 520, width: 120, height: 80), actions: [AX.cancel])
         let item = h.calculator.tree.add("AXMenuItem", parent: h.calculator.viewMenu, title: "Popup Command", actions: ["AXPress"])
@@ -1109,7 +1161,23 @@ private struct Harness: @unchecked Sendable {
         #expect(h.hands.isBackgroundEnded)
     }
 
-    @Test func rule3ContinuousFocusSentinelCatchesTimerTriggeredMenuWithin50ms() async throws {
+    /// Kept from looking until the time is over (a busy Mac), it looks once more before it says that nothing happened.
+    @Test func rule3TheLastLookIsNeverOlderThanTheTimeToWatch() async throws {
+        let h = Harness()
+        let tree = h.calculator.tree
+        let waits = Mutex(0)
+        let theft = await h.hands.sentinel.watch(for: .milliseconds(20), stopWhen: {
+            if waits.withLock({ $0 += 1; return $0 }) == 1 {
+                try? await Task.sleep(for: .milliseconds(60))
+                tree.focusedApplication = FakeCalculator.pid
+            }
+            return false
+        })
+        #expect(theft?.targetPID == FakeCalculator.pid)
+        #expect(h.hands.isBackgroundEnded)
+    }
+
+    @Test func rule3FocusSentinelCatchesTimerTriggeredMenuAtItsSecondLook() async throws {
         let h = Harness(config: Harness.fastConfig(sentinelPollInterval: .milliseconds(10)))
         let openMenu = h.calculator.tree.add("AXMenu", parent: h.calculator.tree.app,
                                              frame: CGRect(x: 200, y: 520, width: 140, height: 80), actions: [AX.cancel])
@@ -1120,18 +1188,128 @@ private struct Harness: @unchecked Sendable {
             return .success
         }
 
-        h.hands.sentinel.start()
-        defer { h.hands.sentinel.stop() }
+        // Counted in looks, one per poll interval, as a busy test run makes any of them late.
+        let looks = Mutex(0)
+        h.calculator.tree.onFocusedApplicationRead = { if $0 == FakeCalculator.pid { looks.withLock { $0 += 1 } } }
+        h.hands.sentinel.keepWatching(for: .seconds(60))
+        defer { h.hands.sentinel.stopWatching() }
 
-        let stoleAt = ContinuousClock.now
         h.calculator.tree.focusedApplication = FakeCalculator.pid
-
-        let caught = await Starved.eventually { h.hands.isBackgroundEnded }
-        let latency = stoleAt.duration(to: .now)
-        #expect(caught)
-        #expect(latency < .milliseconds(50) + Starved.lag)
+        #expect(await Starved.eventually { h.hands.isBackgroundEnded })
+        #expect(looks.withLock { $0 } == 2, "seen at the first look, and sure at the next")
+        #expect(BackgroundHands.Config().sentinelPollInterval * 2 <= .milliseconds(50))
         #expect(h.hands.focusTheft?.dismissed == true)
         #expect(h.calculator.tree.performedActions.contains { CFEqual($0.element, openMenu) && $0.action == AX.cancel })
+    }
+
+    /// A menu that opens about 300 ms after the press (measured): long after the press has returned, and before the next
+    /// step. The next step doesn't wait for the watch.
+    @Test func rule3TheWatchGoesOnAfterAnActionWithoutHoldingUpTheNextOne() async throws {
+        let told = Mutex<[FocusTheft]>([])
+        let h = Harness(config: Harness.fastConfig(sentinelPollInterval: .milliseconds(10), focusWatch: .seconds(60)),
+                        onFocusStolen: { theft in told.withLock { $0.append(theft) } })
+        defer { h.hands.sentinel.stopWatching() }
+        let menu = h.calculator.tree.add("AXMenu", parent: h.calculator.tree.app,
+                                         frame: CGRect(x: 180, y: 500, width: 150, height: 90), actions: [AX.cancel])
+        h.calculator.tree.onAction = { element, action in
+            if CFEqual(element, menu), action == AX.cancel { h.calculator.tree.focusedApplication = 77 }
+            return .success
+        }
+        let seven = try #require(await h.scoped.element(identifier: "Seven"))
+        let eight = try #require(await h.scoped.element(identifier: "Eight"))
+        let started = ContinuousClock.now
+        try await h.hands.press(seven)
+        try await h.hands.press(eight)
+        #expect(started.duration(to: .now) < Starved.patience, "neither press waited for the watch")
+        #expect(!h.hands.isBackgroundEnded)
+
+        h.calculator.tree.focusedApplication = FakeCalculator.pid
+        #expect(await Starved.eventually { told.withLock { !$0.isEmpty } })
+        let theft = try #require(told.withLock { $0.first })
+        #expect(theft.afterAction, "no action failed with it, so the app has to tell the user")
+        #expect(theft.dismissed)
+        #expect(theft.message == "Calculator opened a menu that took your keyboard. Superdive closed it.")
+        #expect(h.calculator.tree.focusedApplication == 77, "the user has the keyboard back")
+
+        // The next step asks for the front, by name, before it touches anything.
+        do {
+            try await h.hands.press(seven)
+            Issue.record("background mode should have ended")
+        } catch let need as NeedsForeground {
+            #expect(need.reason.contains("Calculator"))
+        }
+    }
+
+    /// The keyboard goes to the app a moment before the system says it came to the front: that is the user, and an open
+    /// sheet of theirs mustn't be cancelled.
+    @Test func rule3TheWatchAfterAnActionLeavesTheUserClickingIntoTheAppAlone() async throws {
+        let h = Harness(config: Harness.fastConfig(sentinelPollInterval: .milliseconds(20), focusWatch: .seconds(60)))
+        let seven = try #require(await h.scoped.element(identifier: "Seven"))
+        try await h.hands.press(seven)
+        // The watch sees the keyboard there once; by its second look the app is in front.
+        let server = h.calculator.server
+        h.calculator.tree.onFocusedApplicationRead = { if $0 == FakeCalculator.pid { server.frontmost = $0 } }
+        h.calculator.tree.focusedApplication = FakeCalculator.pid
+        #expect(await Starved.eventually { server.frontmost == FakeCalculator.pid })
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(!h.hands.isBackgroundEnded)
+        #expect(!h.calculator.tree.performedActions.contains { $0.action == AX.cancel })
+        h.hands.sentinel.stopWatching()
+    }
+
+    @Test func rule3TheWatchEndsByItselfAndWhenTheAppIsBroughtForward() async throws {
+        let h = Harness(config: Harness.fastConfig(sentinelPollInterval: .milliseconds(5), focusWatch: .milliseconds(30)))
+        let seven = try #require(await h.scoped.element(identifier: "Seven"))
+        let looks = { h.calculator.tree.calls.filter { $0 == "systemWide:AXFocusedApplication" }.count }
+        /// No look for 60 ms, twelve of its intervals.
+        func hasEnded() async -> Bool {
+            for _ in 0..<100 {
+                let before = looks()
+                try? await Task.sleep(for: .milliseconds(60))
+                if looks() == before { return true }
+            }
+            return false
+        }
+        try await h.hands.press(seven)
+        #expect(await hasEnded(), "about focusWatch after the last action")
+
+        h.hands.sentinel.keepWatching(for: .seconds(60))
+        h.hands.sentinel.stopWatching()
+        #expect(await hasEnded())
+        h.calculator.tree.focusedApplication = FakeCalculator.pid
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(!h.hands.isBackgroundEnded, "nobody looks any more")
+    }
+
+    /// Found between two keys, it isn't "nothing happened": asking for the front would type the text a second time there.
+    @Test func rule3ATheftFoundWhileTypingEndsTheTaskInsteadOfTypingAgainInFront() async throws {
+        let h = Harness(config: Harness.fastConfig())
+        let field = h.calculator.tree.add("AXTextField", parent: h.calculator.window,
+                                          frame: CGRect(x: 170, y: 470, width: 150, height: 24), identifier: "f")
+        h.calculator.tree.set(h.calculator.tree.app, AX.focusedUIElement, field)
+        // The watch latches the theft from its own task, between two keys.
+        let latched = DispatchSemaphore(value: 0)
+        h.poster.onPost.withLock {
+            $0 = { count, _ in
+                guard count == 4 else { return }
+                h.calculator.tree.focusedApplication = FakeCalculator.pid
+                Task.detached {
+                    await h.hands.sentinel.checkOnce()
+                    latched.signal()
+                }
+                _ = latched.wait(timeout: .now() + .seconds(Int(Starved.patience.components.seconds)))
+                h.calculator.tree.focusedApplication = 77
+            }
+        }
+        do {
+            // On a thread of its own: the wait above holds it, and the watch needs one of the few that tasks share.
+            try await withTaskExecutorPreference(OwnThreads()) { try await h.hands.postKeys(text: "hello") }
+            Issue.record("typing should have stopped")
+        } catch let stolen as FocusStolen {
+            #expect(stolen.endingMessage == "Calculator took your keyboard while Superdive worked in it in the background. "
+                + "The task stopped there.")
+        }
+        #expect(h.poster.keyDowns.map(\.text) == ["h", "e"])
     }
 
     @Test func rule3FocusSentinelIgnoresGenuineFrontmostActivationByUser() async {
@@ -1227,7 +1405,7 @@ private struct Harness: @unchecked Sendable {
     // Rule 8: Wait for user-held modifiers and mouse buttons; timeout -> NeedsForeground.
 
     @Test func rule8WaitsForUserHeldModifiersToReleaseThenPostsKeysCleanly() async throws {
-        let h = Harness(config: Harness.fastConfig(modifierTimeout: .seconds(3)))
+        let h = Harness(config: Harness.fastConfig(focusTimeout: Starved.patience, modifierTimeout: Starved.patience))
         let field = h.calculator.tree.add("AXTextField", parent: h.calculator.window,
                                           frame: CGRect(x: 170, y: 470, width: 150, height: 24), identifier: "f")
         h.calculator.tree.set(h.calculator.tree.app, AX.focusedUIElement, field)
@@ -1367,7 +1545,7 @@ private struct Harness: @unchecked Sendable {
         await #expect(throws: ActionInterrupted(partial: false)) {
             try await h3.hands.postKeys(text: "abc")
         }
-        #expect(started.duration(to: .now) < Starved.patience - Starved.lag)
+        #expect(started.duration(to: .now) < Starved.hang)
         #expect(h3.poster.events.isEmpty)
     }
 
@@ -1410,23 +1588,14 @@ private struct Harness: @unchecked Sendable {
 @Suite(.serialized, .enabled(if: ProcessInfo.processInfo.environment["SUPERDIVE_LIVE"] == "1"))
 struct BackgroundHandsLiveTests {
     @Test func calculator12Times7InCurrentModeWithoutActivating() async throws {
-        guard CheckEnvironment.screenBlocker() == nil, AXIsProcessTrusted() else { return }
+        try LiveMac.require()
         let bundleID = "com.apple.calculator"
-        let alreadyRunning = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first
-        let running: NSRunningApplication
-        let launchedByTest: Bool
-        if let existing = alreadyRunning {
-            running = existing
-            launchedByTest = false
-        } else {
-            guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else { return }
-            let launched = try await LiveBackgroundAppLauncher().launch(at: url, opening: [])
-            guard let app = NSRunningApplication(processIdentifier: launched.pid) else { return }
-            running = app
-            launchedByTest = true
-        }
+        try await LiveMac.requireCalculatorIsNotOpen()
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else { try skipLive("Calculator isn't installed") }
+        let launched = try await LiveBackgroundAppLauncher().launch(at: url, opening: [])
+        let running = try #require(NSRunningApplication(processIdentifier: launched.pid), "the launched Calculator is gone")
         defer {
-            if launchedByTest && !running.isActive { running.terminate() }
+            if !running.isActive { running.terminate() }
         }
 
         let finder = TargetFinder()
@@ -1436,9 +1605,9 @@ struct BackgroundHandsLiveTests {
             foundTarget = await finder.target(in: appInfo)
             if foundTarget == nil { try? await Task.sleep(for: .milliseconds(100)) }
         }
-        guard let target = foundTarget else { return }
+        guard let target = foundTarget else { try skipLive("Calculator has no usable window on screen") }
         // Never touch Calculator if the user is currently in it.
-        guard !(await finder.userPIDs().contains(target.app.pid)) else { return }
+        guard !(await finder.userPIDs().contains(target.app.pid)) else { try skipLive("the user is in Calculator") }
 
         let scoped = ScopedAccessibility(target: target)
         let hands = BackgroundHands(target: target, accessibility: scoped)
@@ -1478,7 +1647,7 @@ struct BackgroundHandsLiveTests {
         } ?? ""
         #expect(display.contains("84"), "Expected 84 in Calculator display (\(isRPN ? "RPN" : "Basic")), saw: \(display)")
 
-        // Restore display to 0.
+        // The test's own sum doesn't stay behind in it.
         let clear = if let allClear = await scoped.element(identifier: "AllClear") {
             allClear
         } else {
@@ -1496,11 +1665,11 @@ struct BackgroundHandsLiveTests {
     }
 
     @MainActor @Test func fixtureKeyWindowTypingAndNonKeyWindowRefusal() async throws {
-        guard CheckEnvironment.screenBlocker() == nil, AXIsProcessTrusted() else { return }
+        try LiveMac.require()
         let buildDir = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent(".build/debug/BackgroundFixture")
-        guard FileManager.default.isExecutableFile(atPath: buildDir.path) else { return }
+        guard FileManager.default.isExecutableFile(atPath: buildDir.path) else { try skipLive("BackgroundFixture isn't built") }
         let bundle = try FixtureBundle.locate(explicit: nil, executable: buildDir)
         let logURL = FileManager.default.temporaryDirectory.appendingPathComponent("bg5-live-\(UUID().uuidString).log")
         defer { try? FileManager.default.removeItem(at: logURL) }
@@ -1532,12 +1701,12 @@ struct BackgroundHandsLiveTests {
         #expect(session.activations == 0)
     }
 
-    @MainActor @Test func fixtureFocusSentinelCatchesStolenMenuWithin50ms() async throws {
-        guard CheckEnvironment.screenBlocker() == nil, AXIsProcessTrusted() else { return }
+    @MainActor @Test func fixtureFocusSentinelCatchesStolenMenuWithin100ms() async throws {
+        try LiveMac.require()
         let buildDir = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent(".build/debug/BackgroundFixture")
-        guard FileManager.default.isExecutableFile(atPath: buildDir.path) else { return }
+        guard FileManager.default.isExecutableFile(atPath: buildDir.path) else { try skipLive("BackgroundFixture isn't built") }
         let bundle = try FixtureBundle.locate(explicit: nil, executable: buildDir)
         let logURL = FileManager.default.temporaryDirectory.appendingPathComponent("bg5-sentinel-\(UUID().uuidString).log")
         defer { try? FileManager.default.removeItem(at: logURL) }
@@ -1548,21 +1717,26 @@ struct BackgroundHandsLiveTests {
         let app = AppInfo(name: "Superdive Fixture", bundleID: FixtureBundle.bundleID, pid: session.pid)
         let main = TargetWindow(app: app, windowID: session.mainWindow)
         let scoped = ScopedAccessibility(target: main)
-        let hands = BackgroundHands(target: main, accessibility: scoped,
-                                    config: BackgroundHands.Config(sentinelPollInterval: .milliseconds(15)))
+        let hands = BackgroundHands(target: main, accessibility: scoped)
 
-        guard let popup = await scoped.element(identifier: "fixture.popup") else { return }
-        hands.sentinel.start()
-        defer { hands.sentinel.stop() }
+        let popup = try #require(await scoped.element(identifier: "fixture.popup"), "the fixture shows no pop-up")
+        hands.sentinel.keepWatching(for: .seconds(2))
+        defer { hands.sentinel.stopWatching() }
 
         // Open the fixture's pop-up directly through raw AX (BackgroundHands itself refuses AXPopUpButton).
-        let openedAt = ContinuousClock.now
+        session.log.read()
+        let mark = session.log.mark
         _ = await scoped.withLiveElement(popup) { AXUIElementPerformAction($0, AX.press as CFString) }
         let caught = await Starved.eventually(within: .seconds(1)) { hands.isBackgroundEnded }
-        if caught, let theft = hands.focusTheft {
-            let delay = openedAt.duration(to: theft.detectedAt)
-            #expect(theft.cancelSent)
-            #expect(delay < .milliseconds(500), "Sentinel detected menu theft in \(delay)")
-        }
+        #expect(caught, "the pop-up's menu took the keyboard and nobody noticed, or it never took it")
+        let theft = try #require(hands.focusTheft)
+        #expect(theft.cancelSent)
+        // From the menu opening, which can be long after the press. The fixture's log has the time since the Mac started.
+        let (opened, _) = try #require(await session.log.wait(after: mark, timeout: .seconds(1)) { $0.name == "menuOpened" })
+        let openedAt = try #require(opened["t"].flatMap(UInt64.init))
+        let uptime = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), sinceCaught = theft.detectedAt.duration(to: .now)
+        let delay = Duration.nanoseconds(Int64(uptime) - Int64(openedAt)) - sinceCaught
+        // Two looks 25 ms apart, the reads and the cancel. The fixture's menus close by themselves after 150 ms.
+        #expect(delay > .zero && delay < .milliseconds(100), "caught \(delay) after the menu opened")
     }
 }

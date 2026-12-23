@@ -64,6 +64,13 @@ import Testing
         }
     }
 
+    @Test func theSafetyPageListsEveryRiskyWord() throws {
+        let line = try #require(try read("docs/safety.md").split(separator: "\n").first { $0.contains("contains a risky word:") })
+        let listed = line.split(separator: ":", maxSplits: 1)[1].replacingOccurrences(of: " or ", with: ", ")
+            .split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces.union(.punctuationCharacters)) }
+        #expect(Set(listed) == Set(RiskWords.words))
+    }
+
     /// Whole rows, so a value on the wrong row fails.
     @Test func theSafetyPageStatesTheDefaultLimits() throws {
         let safety = try read("docs/safety.md")
@@ -159,6 +166,53 @@ import Testing
         #expect(guide.contains("**Escape twice** (within \(decided) seconds)"))
         #expect(try read("README.md").contains("Escape twice (within \(decided) seconds)"))
         #expect(window == decided)
+    }
+
+    /// A nudge of the mouse is waited out; the limits the safety page gives are `HandMotion`'s, and the guide says both
+    /// that a bump doesn't stop the work and that taking the mouse does.
+    @Test func thePagesSayWhatANudgeIs() throws {
+        let safety = try read("docs/safety.md")
+        #expect(HandMotion.smallReach == 40 && HandMotion.briefTime == 0.25)
+        #expect(HandMotion.steadyTime == 0.5 && HandMotion.farReach == 120 && HandMotion.longest == 1)
+        #expect(safety.contains("Going on past 40 points for a quarter of a second, moving steadily for half a second, 120 points "
+            + "in all, shaking the pointer, or never quite resting for a second is you taking the mouse, and pauses."))
+        #expect(ActionBrake.handRest == .milliseconds(150))
+        #expect(safety.contains("waits until the mouse has been still for 0.15 seconds, looks at the screen again and goes on"))
+        #expect(safety.contains("Right before every press Superdive checks that the pointer is where it aimed"))
+        let guide = try read("docs/user-guide.md")
+        #expect(guide.contains("**A bumped mouse doesn't stop the work.**"))
+        let reason = try #require(HUDCopy.pauseReason(.clicked, app: "Mail"))
+        for page in [safety, guide] { #expect(page.contains("\"Paused: \(reason)\"")) }
+    }
+
+    /// Review cards by voice: the words, the limits and the click-only list are the code's, and the pages say honestly
+    /// what it can't tell.
+    @MainActor @Test func thePagesSayHowACardIsAnsweredByVoice() throws {
+        let safety = try read("docs/safety.md"), guide = try read("docs/user-guide.md")
+        #expect(SpokenReview.readTime == .milliseconds(700) && safety.contains("at least 0.7 seconds after the card came up"))
+        #expect(HUDModel.countdownAfterSpeech == 2 && safety.contains("runs for at least 2 seconds after they finish"))
+        #expect(AppPreferences().voiceReviews && safety.contains("**Settings › Answering by voice** (on by default)"))
+        #expect(guide.contains("| Answering by voice | Answer review cards by voice, such as \"send it\" or \"no\" (on by default) |"))
+        let shown = ContinuousClock.now
+        func answer(_ words: String, _ verb: SpokenReview.Verb = .send, hand: ReviewHand? = nil) -> SpokenReview.Answer {
+            SpokenReview(request: 1, verb: verb, hand: hand, shownAt: shown)
+                .answer(to: words, heard: .init(said: .init(began: shown + .seconds(2), alone: true)))
+        }
+        for (words, verb) in [("send it", SpokenReview.Verb.send), ("post it", .post), ("delete it", .delete),
+                              ("bring it forward", .bringForward), ("saada ära", .send), ("postita", .post),
+                              ("kustuta ära", .delete), ("too ette", .bringForward), ("approve", .send), ("kinnita", .send)] {
+            #expect(safety.contains("\"\(words)\"") && answer(words, verb) == .approve, "\(words)")
+        }
+        for words in ["Yes", "ok", "go ahead", "send it?"] {
+            #expect(safety.contains("\"\(words)\"") && answer(words) != .approve, "\(words)")
+        }
+        for words in ["cancel", "don't send it yet", "not now", "ei", "ära saada", "tühista"] {
+            #expect(safety.contains("\"\(words)\"") && answer(words) == .decline, "\(words)")
+        }
+        #expect(safety.contains("These need a click however you say it: payments, deleting several items, calls, sensitive data, "))
+        #expect(safety.contains("everything asked for by a coding agent or a schedule. \"No\" still cancels them."))
+        #expect(safety.contains("Superdive doesn't know whose voice it hears."))
+        #expect(try read("docs/privacy.md").contains("Answering a review card by voice sends nothing more than listening does"))
     }
 
     /// CodexBrain falls back to `codex exec`, which needs the screenshot in a file, whenever the app-server check says
@@ -386,8 +440,8 @@ import Testing
         #expect(guide.contains("Reset memory"))
     }
 
-    /// G11: first-plan risky steps count down for 5 s by default; payments, new recipients, multi-item deletes,
-    /// re-plans, sensitive apps and Settings' "Ask me every time" always wait explicitly.
+    /// G11: risky steps count down for 5 s by default, re-planned ones too; payments, new recipients, multi-item deletes,
+    /// sensitive apps and Settings' "Ask me every time" always wait explicitly.
     @Test func thePagesDocumentTheFiveSecondCountdownDefaultAndAlwaysExplicitRules() throws {
         let seconds = ApprovalMode.defaultCountdownSeconds
         #expect(seconds == 5)
@@ -411,7 +465,7 @@ import Testing
 @MainActor
 @Suite struct DocsShortcutTests {
     let session = HUDTestSession()
-    let settings = SettingsStore(defaults: UserDefaults(suiteName: "superdive.tests.docs.\(UUID().uuidString)")!)
+    let settings = SettingsStore(defaults: MemoryDefaults(suiteName: "superdive.tests.docs.\(UUID().uuidString)")!)
     let hud: HUDModel
 
     init() {
@@ -471,7 +525,7 @@ import Testing
         #expect(hud.talk() == .finish)
         #expect(session.calls == ["pause", "startListening", "stopListening"])
         #expect(hud.isTaskActive && !hud.minimized)
-        #expect(guide.contains("click its **X**: it shrinks to a small orb. Neither shortcut minimizes it."))
+        #expect(guide.contains("click its **X**: it shrinks to a small orb. No shortcut minimizes it."))
         hud.minimize()
         #expect(hud.minimized)
     }

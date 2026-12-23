@@ -16,6 +16,15 @@ import Synchronization
 /// behind the user's own input. A brake throws `ActionInterrupted` (saying whether anything with an effect landed
 /// first); a stop throws `CancellationError`, or `ActionInterrupted(partial: true)` once something with an effect
 /// landed (the Return that sent a message's first line), so the Pilot never reports that nothing was sent.
+///
+/// A nudge of the mouse stops it at the same boundaries, but only until the hand rests (`ActionBrake.handMoved`): typing
+/// goes on where it was, and an action on its way to a point is dropped for the Pilot to look again (`ActionHeld`). Where
+/// the pointer is gets checked right before a button goes down (`holdAim`), so no click lands where a hand moved it.
+///
+/// Never into an app the user hides from Superdive (`HiddenApps`), which the pictures leave out: right before a press,
+/// a drag or a scroll it checks the window on top there, before keys who has the keyboard, and before opening an app
+/// which one it is. Then it throws `HiddenAppInTheWay` and the Pilot asks the user. With nothing hidden, none of that
+/// is read.
 public final class CGEventHands: Hands, @unchecked Sendable {
     // @unchecked: `source` is only used to create events (thread-safe in CoreGraphics); `actionSpeedSetting` is behind a Mutex.
 
@@ -43,7 +52,11 @@ public final class CGEventHands: Hands, @unchecked Sendable {
     private let ownPID: Int32
     private let activatePID: (@Sendable (Int32) async throws -> Void)?
     private let activationNotificationCenter: NotificationCenter
+    private let hidden: HiddenApps
+    private let keyboardOwners: (@Sendable () async -> Set<Int32>)?
     private let lastPost = Mutex<ContinuousClock.Instant?>(nil)
+    /// The point the pointer didn't come to, with no hand seen (`holdAim`).
+    private let missedAim = Mutex<CGPoint?>(nil)
 
     /// How often `type(_:into:)` polls Accessibility for focus to settle after clicking a field, and its cap.
     static let focusPollInterval: Duration = .milliseconds(3)
@@ -60,6 +73,13 @@ public final class CGEventHands: Hands, @unchecked Sendable {
     /// Poll interval and Accessibility nudge delay when waiting for an activated app to come to the front.
     static let frontmostPollInterval: Duration = .milliseconds(5)
     static let frontmostNudgeDelay: Duration = .milliseconds(50)
+    /// How often a nudge is checked for being over, and how long and how often the pointer is waited for at the point to
+    /// press: a move just posted takes the window server a moment.
+    static let handPollInterval: Duration = .milliseconds(10)
+    static let arrivalTimeout: Duration = .milliseconds(40)
+    static let arrivalPollInterval: Duration = .milliseconds(2)
+    /// The pointer is at the point within this many points (it stops at the last pixel of a screen).
+    static let aimTolerance: CGFloat = 2
     /// Maximum wait for a non-frontmost normal-layer window's app to become frontmost before clicking it.
     static let clickActivationTimeout: Duration = .milliseconds(300)
 
@@ -136,7 +156,8 @@ public final class CGEventHands: Hands, @unchecked Sendable {
     /// `focusedElement` what has keyboard focus (nil: ask Accessibility), `now`/`sleep` drive post-click focus and
     /// scroll-end polling, `onSyntheticPointer` reports synthetic pointer coordinates before posting, and
     /// `clickWindowServer`/`ownPID`/`activatePID` activate non-frontmost normal-layer windows before clicking (nil in
-    /// tests so fake posters never touch live WindowServer state).
+    /// tests so fake posters never touch live WindowServer state). `keyboardOwners` says which processes keys go to, asked
+    /// only while an app is `hidden`.
     init(accessibility: AXAccessibility, apps: any AppCatalog, actionSpeed: ActionSpeed, brake: ActionBrake?,
          poster: any EventPoster, pointer: @escaping @Sendable () -> CGPoint,
          reduceMotion: @escaping @Sendable () -> Bool = { false },
@@ -152,7 +173,10 @@ public final class CGEventHands: Hands, @unchecked Sendable {
          clickWindowServer: (any WindowServerReads)? = nil,
          ownPID: Int32 = ProcessInfo.processInfo.processIdentifier,
          activatePID: (@Sendable (Int32) async throws -> Void)? = nil,
-         activationNotificationCenter: NotificationCenter = NSWorkspace.shared.notificationCenter) {
+         activationNotificationCenter: NotificationCenter = NSWorkspace.shared.notificationCenter,
+         hidden: HiddenApps = .shared, keyboardOwners: (@Sendable () async -> Set<Int32>)? = nil) {
+        self.hidden = hidden
+        self.keyboardOwners = keyboardOwners
         self.accessibility = accessibility
         self.apps = apps
         self.brake = brake
@@ -194,8 +218,10 @@ public final class CGEventHands: Hands, @unchecked Sendable {
     }
 
     public func perform(_ action: Action) async throws {
-        let stroke = Stroke()
+        let stroke = newStroke()
         do {
+            // The hand is on the mouse: nothing happens until it rests. What was aimed before that is aimed again.
+            if try await waitForHand(stroke), Self.usesPointer(action) { throw ActionHeld(handMoved: true) }
             switch action {
             case let .click(point, button, count):
                 try await click(at: point, button: button, count: count, stroke: stroke)
@@ -205,8 +231,8 @@ public final class CGEventHands: Hands, @unchecked Sendable {
                 try await type(text, into: into, stroke: stroke)
             case let .keys(chord):
                 try await press(chord, stroke: stroke)
-            case let .scroll(direction, point):
-                try await scroll(direction, at: point, stroke: stroke)
+            case let .scroll(direction, point, pages):
+                try await scroll(direction, at: point, pages: pages, stroke: stroke)
             case let .openApp(name):
                 try checkpoint(stroke)
                 try await openApp(name)
@@ -228,13 +254,117 @@ public final class CGEventHands: Hands, @unchecked Sendable {
     /// posted, so an action cut off part-way says so. Pointer moves don't count.
     private final class Stroke {
         var landed = false
+        /// The nudges of the mouse before it began, or that it has made up for since (`ActionBrake.nudges`).
+        var nudges: Int
+
+        init(nudges: Int) { self.nudges = nudges }
     }
+
+    private func newStroke() -> Stroke { Stroke(nudges: brake?.nudges ?? 0) }
 
     /// Before each event: Stop (cancellation) or a takeover (the brake) drops the rest of the action. Stop comes first:
     /// a stopped task ends, where a cut-off one pauses.
     private func checkpoint(_ stroke: Stroke) throws {
         if Task.isCancelled { throw CancellationError() }
         if brake?.isEngaged == true { throw ActionInterrupted(partial: stroke.landed) }
+    }
+
+    // MARK: Nudges
+
+    private static func usesPointer(_ action: Action) -> Bool {
+        switch action {
+        case .click, .drag, .move, .scroll: true
+        case .type(_, let into): into != nil
+        case .press, .keys, .openApp: false
+        }
+    }
+
+    /// Waits while the user's hand moves the mouse, and says whether it did. A hand that turns out to be taking over, or
+    /// Stop, ends the wait at once.
+    @discardableResult
+    private func waitForHand(_ stroke: Stroke) async throws -> Bool {
+        guard let brake, brake.isHandMoving() else { return false }
+        repeat {
+            try checkpoint(stroke)
+            try await sleep(Self.handPollInterval)
+        } while brake.isHandMoving()
+        try checkpoint(stroke)
+        return true
+    }
+
+    /// The hand has nudged the mouse since `stroke` was aimed.
+    private func isNudged(_ stroke: Stroke) -> Bool {
+        guard let brake else { return false }
+        return brake.nudges != stroke.nudges
+    }
+
+    /// Lets go of the pointer when the hand nudged it: once the hand rests, the action is dropped for the Pilot to look
+    /// again. One that already did something was cut off instead.
+    private func yieldToHand(_ stroke: Stroke) async throws {
+        guard isNudged(stroke) else { return }
+        try await waitForHand(stroke)
+        guard !stroke.landed else { throw ActionInterrupted(partial: true, handMoved: true) }
+        throw ActionHeld(handMoved: true)
+    }
+
+    /// Right before a button goes down at `point`: returns only with the pointer there, so nothing is pressed while the
+    /// hand has it. A resting hand's tremor is put right. Anywhere else, the action is dropped for the Pilot to look again,
+    /// also when no nudge was seen (the move may not have come through yet) — but not twice running for one point: a
+    /// pointer that never comes there though no hand moves it is held by the app (a game), and the press says itself where
+    /// it goes, as it always did.
+    private func holdAim(at point: CGPoint, stroke: Stroke) async throws {
+        let deadline = ContinuousClock.now + Self.arrivalTimeout
+        var off = CGFloat.zero
+        while true {
+            try checkpoint(stroke)
+            try await yieldToHand(stroke)
+            let here = pointer()
+            off = hypot(here.x - point.x, here.y - point.y)
+            if off <= Self.aimTolerance { return missedAim.withLock { $0 = nil } }
+            guard ContinuousClock.now < deadline else { break }
+            try await sleep(Self.arrivalPollInterval)
+        }
+        guard off > TakeoverFilter.defaultJitter else {
+            return try post(mouse: .mouseMoved, at: point, button: .left)
+        }
+        let missedBefore = missedAim.withLock { missed -> Bool in
+            let near = missed.map { hypot($0.x - point.x, $0.y - point.y) <= TakeoverFilter.defaultJitter } ?? false
+            missed = near ? nil : point
+            return near
+        }
+        guard missedBefore else { throw ActionHeld(handMoved: true) }
+    }
+
+    // MARK: Hidden apps
+
+    /// The hidden app whose window takes a press at `point`, in `windows` front to back. Superdive's own windows, and
+    /// whatever clicks pass through (`VisibleArea.isOccluder`), are looked through; a hidden app's own window never is.
+    static func hiddenAppOnTop(at point: CGPoint, in windows: [WindowRecord], ownPID: Int32, screens: [CGRect],
+                               hidden: HiddenApps) -> HiddenApp? {
+        for window in windows where window.isOnScreen && window.pid != ownPID && window.alpha > 0 && window.bounds.contains(point) {
+            if let app = hidden.app(owning: window.pid) { return app }
+            if VisibleArea.isOccluder(window, ownPID: ownPID, screens: screens) { return nil }
+        }
+        return nil
+    }
+
+    private func refuseHidden(at point: CGPoint) throws {
+        guard hidden.isActive else { return }
+        let server = clickWindowServer ?? LiveWindowServer(hidden: hidden)
+        if let app = Self.hiddenAppOnTop(at: point, in: server.onScreenWindows(), ownPID: ownPID, screens: server.screens(),
+                                         hidden: hidden) {
+            throw HiddenAppInTheWay(app: app)
+        }
+    }
+
+    /// Before keys. `begun`: some of them are in already, so typing them again would repeat them; the user (or the app)
+    /// moved the keyboard meanwhile, and the task is theirs until Resume, as after any takeover.
+    private func refuseHiddenKeyboard(begun: Bool = false) async throws {
+        guard hidden.isActive else { return }
+        let owners = if let keyboardOwners { await keyboardOwners() } else { await accessibility.keyboardPIDs() }
+        guard let app = owners.lazy.compactMap({ self.hidden.app(owning: $0) }).first else { return }
+        if begun { throw ActionInterrupted(partial: true) }
+        throw HiddenAppInTheWay(app: app)
     }
 
     // MARK: Pointer
@@ -248,7 +378,7 @@ public final class CGEventHands: Hands, @unchecked Sendable {
     /// visible cursor and updates hover state. (No `CGWarpMouseCursorPosition`: a warp briefly suppresses the user's
     /// own hardware events, which would delay takeover.)
     public func move(to point: CGPoint) async throws {
-        try await move(to: point, stroke: Stroke())
+        try await move(to: point, stroke: newStroke())
     }
 
     private func sleep(for duration: Duration) async throws {
@@ -279,6 +409,7 @@ public final class CGEventHands: Hands, @unchecked Sendable {
                 }
             }
             try checkpoint(stroke)
+            try await yieldToHand(stroke)
             try post(mouse: .mouseMoved, at: step, button: .left, from: previous)
             previous = step
         }
@@ -338,11 +469,12 @@ public final class CGEventHands: Hands, @unchecked Sendable {
     }
 
     public func click(at point: CGPoint, button: MouseButton = .left, count: Int = 1) async throws {
-        try await click(at: point, button: button, count: count, stroke: Stroke())
+        try await click(at: point, button: button, count: count, stroke: newStroke())
     }
 
     private func click(at point: CGPoint, button: MouseButton = .left, count: Int = 1, stroke: Stroke) async throws {
         try validate(point)
+        try refuseHidden(at: point)
         try await activateWindowIfNeeded(at: point, stroke: stroke)
         let pacing = self.pacing
         let here = pointer()
@@ -359,8 +491,20 @@ public final class CGEventHands: Hands, @unchecked Sendable {
             : (.leftMouseDown, .leftMouseUp, .left)
         let clicks = min(3, max(1, count))
         for clickState in 1...clicks {
-            if clickState > 1 { try await sleep(for: pacing.multiClickGap) }
-            try checkpoint(stroke)
+            if clickState > 1 {
+                try await sleep(for: pacing.multiClickGap)
+                try checkpoint(stroke)
+                // Nudged between two clicks of one double click: back to the point for the rest of it, a moment after
+                // the look it was aimed on.
+                let here = pointer()
+                if hypot(here.x - point.x, here.y - point.y) > Self.aimTolerance {
+                    try post(mouse: .mouseMoved, at: point, button: .left)
+                }
+            } else {
+                try await holdAim(at: point, stroke: stroke)
+                // Again right before the press: one may have opened there during the glide, or the wait for a resting hand.
+                try refuseHidden(at: point)
+            }
             try post(mouse: down, at: point, button: cgButton, clickState: clickState)
             stroke.landed = true
             // The button never stays down: the up follows whatever happens meanwhile.
@@ -385,13 +529,14 @@ public final class CGEventHands: Hands, @unchecked Sendable {
         if hypot(here.x - first.x, here.y - first.y) > 0.5 {
             try await move(to: first, stroke: stroke)
         }
-        try checkpoint(stroke)
+        try await holdAim(at: first, stroke: stroke)
+        for end in [first, points[points.count - 1]] { try refuseHidden(at: end) }
         try post(mouse: .leftMouseDown, at: first, button: .left)
         stroke.landed = true
         var last = first
         do {
-            await holdStill(for: pacing.dragHold)
-            try checkpoint(stroke)
+            await holdStill(for: pacing.dragHold, stroke)
+            try dragCheckpoint(stroke)
             let interval = Duration.seconds(1 / CursorPath.rate)
             let clock = ContinuousClock()
             var deadline = clock.now
@@ -403,14 +548,14 @@ public final class CGEventHands: Hands, @unchecked Sendable {
                     // Not throwing: Stop is caught at the checkpoint, which lets the button up.
                     try? await clock.sleep(until: deadline, tolerance: .milliseconds(1))
                 }
-                try checkpoint(stroke)
+                try dragCheckpoint(stroke)
                 try post(mouse: .leftMouseDragged, at: sample, button: .left, from: last)
                 last = sample
             }
-            await holdStill(for: pacing.dragDwell)
+            await holdStill(for: pacing.dragDwell, stroke)
             // Taken over (the user's hand may have moved it on) or stopped while it held still at the end: it was cut
             // off, and a Stop says part of it landed (`perform`).
-            try checkpoint(stroke)
+            try dragCheckpoint(stroke)
         } catch {
             try? post(mouse: .leftMouseUp, at: last, button: .left)
             throw error
@@ -418,9 +563,16 @@ public final class CGEventHands: Hands, @unchecked Sendable {
         try post(mouse: .leftMouseUp, at: last, button: .left)
     }
 
-    /// Waits `duration` with the button down, cut short as soon as a takeover engages the brake or Stop cancels the
-    /// task (polled every 5 ms): the button then goes up well within the takeover's 50 ms.
-    private func holdStill(for duration: Duration) async {
+    /// With the button down there is no waiting out a nudge: what is dragged could be dropped anywhere. It is let go where
+    /// the stroke got to, and the task pauses, as for any hand on a drag.
+    private func dragCheckpoint(_ stroke: Stroke) throws {
+        try checkpoint(stroke)
+        if isNudged(stroke) { throw ActionInterrupted(partial: true, handMoved: true) }
+    }
+
+    /// Waits `duration` with the button down, cut short as soon as a takeover engages the brake, the hand nudges the mouse
+    /// or Stop cancels the task (polled every 5 ms): the button then goes up well within the takeover's 50 ms.
+    private func holdStill(for duration: Duration, _ stroke: Stroke) async {
         guard duration > .zero else { return }
         if let pauseOverride {
             try? await pauseOverride(duration)
@@ -428,7 +580,7 @@ public final class CGEventHands: Hands, @unchecked Sendable {
         }
         let clock = ContinuousClock()
         let deadline = clock.now + duration
-        while clock.now < deadline, brake?.isEngaged != true, !Task.isCancelled {
+        while clock.now < deadline, brake?.isEngaged != true, !isNudged(stroke), !Task.isCancelled {
             try? await clock.sleep(until: min(deadline, clock.now + .milliseconds(5)), tolerance: .milliseconds(1))
         }
     }
@@ -468,11 +620,12 @@ public final class CGEventHands: Hands, @unchecked Sendable {
     // MARK: Press
 
     public func press(_ element: UIElement, clickIfFails: Bool = true) async throws {
-        try await press(element, clickIfFails: clickIfFails, stroke: Stroke())
+        try await press(element, clickIfFails: clickIfFails, stroke: newStroke())
     }
 
     private func press(_ element: UIElement, clickIfFails: Bool, stroke: Stroke) async throws {
         try checkpoint(stroke)
+        if let app = hidden.app(for: element.ownerBundleID) { throw HiddenAppInTheWay(app: app) }
         switch await accessibility.press(element) {
         case .pressed, .timedOut:
             return
@@ -490,7 +643,7 @@ public final class CGEventHands: Hands, @unchecked Sendable {
     // MARK: Keyboard
 
     public func type(_ text: String, into point: CGPoint? = nil) async throws {
-        try await type(text, into: point, stroke: Stroke())
+        try await type(text, into: point, stroke: newStroke())
     }
 
     /// Identity of the focused element for post-click focus polling, ignoring `UIElement.snapshot` (which increments on
@@ -582,7 +735,9 @@ public final class CGEventHands: Hands, @unchecked Sendable {
         let clock = ContinuousClock()
         var deadline = clock.now
         for (index, piece) in pieces.enumerated() {
+            try await waitForHand(stroke)
             try checkpoint(stroke)
+            try await refuseHiddenKeyboard(begun: index > 0)
             switch piece {
             case .returnKey:
                 try await tap(key: KeyCodes.returnKey, flags: [], pacing: pacing, stroke: stroke)
@@ -626,13 +781,14 @@ public final class CGEventHands: Hands, @unchecked Sendable {
     }
 
     public func press(_ chord: KeyChord) async throws {
-        try await press(chord, stroke: Stroke())
+        try await press(chord, stroke: newStroke())
     }
 
     private func press(_ chord: KeyChord, stroke: Stroke) async throws {
         guard let (code, flags) = KeyCodes.resolve(chord) else {
             throw SuperdiveError.invalidOutput("unknown key \(chord.key)")
         }
+        try await refuseHiddenKeyboard()
         let pacing = self.pacing
         // Modifier keys go down first and up last, like fingers on a keyboard. Cut off part-way, the ones down go up:
         // a modifier left down would change every key the user presses next.
@@ -685,7 +841,7 @@ public final class CGEventHands: Hands, @unchecked Sendable {
     // MARK: Scroll
 
     public func scroll(_ direction: ScrollDirection, at point: CGPoint? = nil) async throws {
-        try await scroll(direction, at: point, stroke: Stroke())
+        try await scroll(direction, at: point, pages: nil, stroke: newStroke())
     }
 
     /// Gestures at most for a scroll to the top or bottom by the wheel (`wheelToEnd`), and the ticks/pixels/interval in them.
@@ -697,7 +853,7 @@ public final class CGEventHands: Hands, @unchecked Sendable {
     /// Scrolls at `point`, or with no point under the pointer while it is over a window of the app in front, otherwise in
     /// that app's frontmost window (`AXAccessibility.unaimedScrollPoint`): never over another app's window. The pointer
     /// goes there first: the window under it is what scrolls.
-    private func scroll(_ direction: ScrollDirection, at point: CGPoint?, stroke: Stroke) async throws {
+    private func scroll(_ direction: ScrollDirection, at point: CGPoint?, pages: Double?, stroke: Stroke) async throws {
         let location: CGPoint
         if let point {
             location = point
@@ -713,6 +869,12 @@ public final class CGEventHands: Hands, @unchecked Sendable {
         switch direction {
         case .up, .down:
             let pacing = self.pacing
+            if let pages {
+                let height = await pageHeight(at: location)
+                let ticks = Self.ticks(for: ScrollAmount.points(pages: pages, height: height), atLeast: pacing.scrollSteps)
+                return try await wheel(direction == .up ? ticks : ticks.map(-), interval: pacing.scrollStepInterval, at: location,
+                                       stroke: stroke)
+            }
             let delta = direction == .up ? pacing.scrollStepDelta : -pacing.scrollStepDelta
             try await wheel(delta, steps: pacing.scrollSteps, interval: pacing.scrollStepInterval, at: location, stroke: stroke)
         case .top, .bottom:
@@ -750,6 +912,25 @@ public final class CGEventHands: Hands, @unchecked Sendable {
         }
     }
 
+    /// How much of what scrolls at `location` shows: its pane's height, else the front window's, less its title bar.
+    private func pageHeight(at location: CGPoint) async -> CGFloat {
+        let pane = await scrollPane(at: location)
+        if let height = pane?.height, height >= 80 { return min(height, 4000) }
+        if let window = await accessibility.focusedWindowFrame(), window.height >= 160 { return window.height - 80 }
+        return 700
+    }
+
+    /// The most one tick scrolls when a scroll has a length: more, and some apps skip or blur the lines between.
+    static let longestTick: CGFloat = 120
+
+    /// `points` split into ticks that add up to it exactly.
+    static func ticks(for points: CGFloat, atLeast least: Int) -> [Int32] {
+        let total = Int(points)
+        guard total > 0 else { return [] }
+        let count = max(1, min(total, max(least, Int((points / longestTick).rounded(.up)))))
+        return (1...count).map { Int32(total * $0 / count - total * ($0 - 1) / count) }
+    }
+
     private func unaimedScrollPoint() async -> CGPoint? {
         if let unaimedScroll { return await unaimedScroll() }
         return await accessibility.unaimedScrollPoint()
@@ -763,17 +944,32 @@ public final class CGEventHands: Hands, @unchecked Sendable {
     /// One wheel gesture at `location`: `steps` ticks of `delta` pixels spaced by `interval` (no sleep after the final
     /// tick). A gesture that began ends, also when it is cut off: an app left mid-gesture may keep scrolling.
     private func wheel(_ delta: Int32, steps: Int, interval: Duration, at location: CGPoint, stroke: Stroke) async throws {
-        let tickCount = max(1, steps)
+        try await wheel(Array(repeating: delta, count: max(1, steps)), interval: interval, at: location, stroke: stroke)
+    }
+
+    /// One wheel gesture at `location` with a tick for each of `deltas`, as above.
+    private func wheel(_ deltas: [Int32], interval: Duration, at location: CGPoint, stroke: Stroke) async throws {
+        try refuseHidden(at: location)
+        let tickCount = deltas.count
         var began = false
         do {
-            for step in 0..<tickCount {
+            for (step, delta) in deltas.enumerated() {
                 try checkpoint(stroke)
+                if isNudged(stroke) {
+                    // The hand may have moved the pointer over something else that scrolls: the gesture ends, and goes on
+                    // once the hand rests and the pointer is back.
+                    if began { endScroll(at: location) }
+                    began = false
+                    try await waitForHand(stroke)
+                    stroke.nudges = brake?.nudges ?? 0
+                    try post(mouse: .mouseMoved, at: location, button: .left)
+                }
                 guard let event = CGEvent(scrollWheelEvent2Source: source, units: .pixel, wheelCount: 1,
                                           wheel1: delta, wheel2: 0, wheel3: 0)
                 else { throw SuperdiveError.permission(Permission.accessibility.title) }
                 event.location = location
                 event.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
-                event.setIntegerValueField(.scrollWheelEventScrollPhase, value: step == 0 ? 1 : 2)  // began, changed
+                event.setIntegerValueField(.scrollWheelEventScrollPhase, value: began ? 2 : 1)  // changed, began
                 post(event)
                 began = true
                 stroke.landed = true
@@ -819,7 +1015,14 @@ public final class CGEventHands: Hands, @unchecked Sendable {
     // MARK: Apps
 
     public func openApp(_ name: String) async throws {
+        if name == AppInfo.hiddenAppName {
+            // The Brain's name for the app in front: nothing to open, only to ask about while it is hidden.
+            guard let front = (clickWindowServer ?? LiveWindowServer(hidden: hidden)).frontmostPID(),
+                  let app = hidden.app(owning: front) else { return }
+            throw HiddenAppInTheWay(app: app, wanted: true)
+        }
         guard let url = await resolveApp(name) else { throw SuperdiveError.refused("No app named \(name)") }
+        if let app = Self.hiddenApp(at: url, hidden: hidden) { throw HiddenAppInTheWay(app: app, wanted: true) }
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.activates = true
         let app: NSRunningApplication
@@ -829,6 +1032,12 @@ public final class CGEventHands: Hands, @unchecked Sendable {
             throw SuperdiveError.refused("Couldn't open \(url.deletingPathExtension().lastPathComponent).")
         }
         try await waitUntilFrontmost(pid: app.processIdentifier, timeout: .seconds(3))
+    }
+
+    /// The hidden app in the bundle at `url`.
+    static func hiddenApp(at url: URL, hidden: HiddenApps) -> HiddenApp? {
+        guard hidden.isActive else { return nil }
+        return hidden.app(for: Bundle(url: url)?.bundleIdentifier)
     }
 
     struct RunningAppRecord: Sendable {
@@ -1007,7 +1216,7 @@ public final class CGEventHands: Hands, @unchecked Sendable {
     /// meanwhile, it stops waiting and never nudges: the user's app stays in front. Opening again only brings the app
     /// forward, so nothing landed that a second try would repeat (`ActionInterrupted.partial` is false).
     func waitUntilFrontmost(pid: pid_t, timeout: Duration) async throws {
-        try await waitUntilFrontmost(pid: pid, timeout: timeout, stroke: Stroke())
+        try await waitUntilFrontmost(pid: pid, timeout: timeout, stroke: newStroke())
     }
 
     private func waitUntilFrontmost(pid: pid_t, timeout: Duration, stroke: Stroke) async throws {

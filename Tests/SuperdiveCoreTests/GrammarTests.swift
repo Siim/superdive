@@ -49,7 +49,7 @@ import Testing
         "write an email to Anna",
         "open superstition",          // no such app
         "show me how to add a mask",  // teach: Brain
-        "what's on my calendar",
+        "when is my flight",          // the calendar's own words are in CalendarPhraseTests
         "press the button then wait",
         "open super",                 // ambiguous: Superscribe / Superdive
     ])
@@ -500,7 +500,7 @@ import Testing
         // Compound, deictic, teach, and freeform Estonian requests stay with the Brain.
         for request in [
             "ava Mail ja kirjuta Siimule",
-            "ava Safari ning otsi ilma",
+            "ava Safari ning võrdle hindu",
             "ava Notes ja siis kirjuta tekst",
             "kliki seda",
             "kliki see",
@@ -763,7 +763,9 @@ import Testing
     }
 
     @Test(arguments: [("Send", true), ("Delete Forever", true), ("Reply All", true), ("Sender details", false),
-                      ("Compose", false), (nil, false), ("Empty Trash", true), ("Postpone", false)])
+                      ("Compose", false), (nil, false), ("Empty Trash", true), ("Postpone", false),
+                      ("Restart…", true), ("Shut Down…", true), ("Log Out Jane Appleseed…", true), ("Shut", false), ("Scroll Down", false),
+                      ("Log In", false), ("Login", false), ("Zoom Out", false), ("Restarted 5 minutes ago", false)])
     func riskWords(label: String?, risky: Bool) {
         #expect(RiskWords.isRisky(label) == risky)
     }

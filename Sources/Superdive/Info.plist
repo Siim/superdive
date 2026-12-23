@@ -15,9 +15,9 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.2.1</string>
+	<string>0.3.0</string>
 	<key>CFBundleVersion</key>
-	<string>4</string>
+	<string>5</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>26.0</string>
 	<key>LSUIElement</key>
@@ -28,6 +28,12 @@
 	<string>Superdive watches the screen while a task runs, so it can find what to click.</string>
 	<key>NSAccessibilityUsageDescription</key>
 	<string>Superdive clicks and types for you, and reads control names to aim precisely.</string>
+	<key>NSCalendarsFullAccessUsageDescription</key>
+	<string>Superdive tells you what is on your calendar and adds events when you ask. It uses this only to read and add.</string>
+	<key>NSCalendarsWriteOnlyAccessUsageDescription</key>
+	<string>Superdive adds events to your calendar when you ask.</string>
+	<key>NSRemindersFullAccessUsageDescription</key>
+	<string>Superdive reads your reminders and adds new ones when you ask. It uses this only to read and add.</string>
 	<key>SUFeedURL</key>
 	<string>https://github.com/Siim/superdive/releases/latest/download/appcast.xml</string>
 	<key>SUPublicEDKey</key>

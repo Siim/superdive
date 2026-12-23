@@ -30,7 +30,9 @@ public enum StartupVisionPromptPolicy: Sendable {
         return true
     }
 
-    /// Whether the currently configured vision/reflex backend is ready to serve requests.
+    /// Whether the currently configured vision/reflex backend is set up to serve requests. Whether an Ollama server runs
+    /// is asked before a task (`OllamaVisionEngine.problem`). Jev never stands in for it: a user who keeps the screenshots
+    /// on a server of their own didn't choose to send them to Jev when that server stops.
     public static func isVisionReady(
         settings: LocalVisionSettings,
         installedModelIDs: Set<String>,
@@ -53,28 +55,11 @@ public enum StartupVisionPromptPolicy: Sendable {
         }
     }
 
-    /// Sane default local MLX profile for a Mac with `ramGB` GB of unified memory.
-    /// Always defaults to `.unified` (a single lightweight ~2.6 GB download) so onboarding stays fast.
-    public static func recommendedProfile(forSystemRAMGB ramGB: Int) -> LocalMLXProfile {
-        _ = ramGB
-        return .unified
-    }
+    /// Whether Dual-Model Turbo is a great fit for a Mac with this much memory.
+    public static func fitsDualTurbo(systemRAMGB: Int) -> Bool { systemRAMGB >= dualTurboRecommendedRAMGB }
 
-    /// Human-readable RAM suitability note shown alongside a local MLX profile option.
-    public static func ramRecommendationNote(for profile: LocalMLXProfile, systemRAMGB: Int) -> String {
-        switch profile {
-        case .unified:
-            return "Recommended default — fast and light on memory"
-        case .dualTurbo:
-            if systemRAMGB >= dualTurboRecommendedRAMGB {
-                return "Great fit for your \(systemRAMGB) GB Mac"
-            }
-            if systemRAMGB > 0 {
-                return "Best on Macs with \(dualTurboRecommendedRAMGB) GB+ memory (this Mac has \(systemRAMGB) GB)"
-            }
-            return "Best on Macs with \(dualTurboRecommendedRAMGB) GB+ memory"
-        case .custom:
-            return "Uses your chosen reflex and grounding models"
-        }
+    /// What the Dual-Model Turbo card says of this Mac.
+    public static func dualTurboNote(systemRAMGB: Int) -> String {
+        fitsDualTurbo(systemRAMGB: systemRAMGB) ? "Great fit for your \(systemRAMGB) GB Mac" : "Best with \(dualTurboRecommendedRAMGB) GB+ RAM"
     }
 }

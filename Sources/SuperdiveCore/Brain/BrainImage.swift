@@ -8,12 +8,6 @@ enum BrainImage {
     static let replanMaxSide = 768
     static let jpegQuality = Double(EyesLimits.defaultQuality)
 
-    private static let base64Alphabet: [UInt8] = Array(
-        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".utf8
-    )
-    private static let jpegDataURLPrefix: [UInt8] = Array("data:image/jpeg;base64,".utf8)
-    private static let pngDataURLPrefix: [UInt8] = Array("data:image/png;base64,".utf8)
-
     /// `frame`'s image as a JPEG whose long side is at most `maxSide` px, and its size in pixels. Passes the frame
     /// through when it already fits as a JPEG, and when it can't be decoded (the harness then sends what it has).
     static func fitted(_ frame: Frame, maxSide: Int) -> (data: Data, format: ImageFormat, size: CGSize) {
@@ -41,40 +35,6 @@ enum BrainImage {
             return (frame.image, frame.format, frame.pixelSize)
         }
         return (jpeg, .jpeg, CGSize(width: image.width, height: image.height))
-    }
-
-    /// Formats `data` as a `data:<mime>;base64,<payload>` URL in a single exact-sized allocation, avoiding an
-    /// intermediate base64 `String` copy.
-    static func dataURL(data: Data, format: ImageFormat) -> String {
-        let prefix = switch format {
-        case .jpeg: jpegDataURLPrefix
-        case .png: pngDataURLPrefix
-        }
-        let encodedCount = ((data.count + 2) / 3) * 4
-        let totalCount = prefix.count + encodedCount
-        return String(unsafeUninitializedCapacity: totalCount) { dst in
-            prefix.withUnsafeBufferPointer { prefixBuf in
-                guard let srcBase = prefixBuf.baseAddress, let dstBase = dst.baseAddress else { return }
-                dstBase.initialize(from: srcBase, count: prefixBuf.count)
-            }
-            let written = encodeBase64(data, into: dst, offset: prefix.count)
-            return prefix.count + written
-        }
-    }
-
-    /// Fits `frame` within `maxSide` and encodes the result directly into a pre-sized data URL without double-encoding.
-    static func dataURL(for frame: Frame, maxSide: Int) -> (url: String, size: CGSize) {
-        let image = fitted(frame, maxSide: maxSide)
-        return (dataURL(data: image.data, format: image.format), image.size)
-    }
-
-    /// Encodes `data` as standard RFC 4648 Base64 in a single exact-sized allocation.
-    static func base64EncodedString(_ data: Data) -> String {
-        guard !data.isEmpty else { return "" }
-        let encodedCount = ((data.count + 2) / 3) * 4
-        return String(unsafeUninitializedCapacity: encodedCount) { dst in
-            encodeBase64(data, into: dst, offset: 0)
-        }
     }
 
     private final class JPEGDataBox {
@@ -127,52 +87,5 @@ enum BrainImage {
             [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary
         )
         return CGImageDestinationFinalize(destination)
-    }
-
-    @inline(__always)
-    private static func encodeBase64(
-        _ data: Data,
-        into dst: UnsafeMutableBufferPointer<UInt8>,
-        offset: Int
-    ) -> Int {
-        guard !data.isEmpty else { return 0 }
-        return data.withUnsafeBytes { rawBuf in
-            let src = rawBuf.bindMemory(to: UInt8.self)
-            let count = src.count
-            var s = 0
-            var d = offset
-            let fullTriplesEnd = count &- (count % 3)
-            base64Alphabet.withUnsafeBufferPointer { table in
-                while s < fullTriplesEnd {
-                    let b0 = Int(src[s])
-                    let b1 = Int(src[s &+ 1])
-                    let b2 = Int(src[s &+ 2])
-                    dst[d] = table[b0 >> 2]
-                    dst[d &+ 1] = table[((b0 & 0x03) << 4) | (b1 >> 4)]
-                    dst[d &+ 2] = table[((b1 & 0x0F) << 2) | (b2 >> 6)]
-                    dst[d &+ 3] = table[b2 & 0x3F]
-                    s &+= 3
-                    d &+= 4
-                }
-                let rem = count &- fullTriplesEnd
-                if rem == 1 {
-                    let b0 = Int(src[s])
-                    dst[d] = table[b0 >> 2]
-                    dst[d &+ 1] = table[(b0 & 0x03) << 4]
-                    dst[d &+ 2] = 0x3D // '='
-                    dst[d &+ 3] = 0x3D // '='
-                    d &+= 4
-                } else if rem == 2 {
-                    let b0 = Int(src[s])
-                    let b1 = Int(src[s &+ 1])
-                    dst[d] = table[b0 >> 2]
-                    dst[d &+ 1] = table[((b0 & 0x03) << 4) | (b1 >> 4)]
-                    dst[d &+ 2] = table[(b1 & 0x0F) << 2]
-                    dst[d &+ 3] = 0x3D // '='
-                    d &+= 4
-                }
-            }
-            return d &- offset
-        }
     }
 }

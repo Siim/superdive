@@ -85,6 +85,7 @@ struct FeedbackReport: Equatable {
         func onOff(_ value: Bool) -> String { value ? "on" : "off" }
         // Free text fields: a private model id or a pasted key never goes in the link.
         func suggested(_ value: String, _ known: [String]) -> String { known.contains(value) ? value : "custom" }
+        let jevModels = ["jev-1.13.0", "jev-1.14.0", "jev-1.16.0"]
         let speed = service.resolvedSpeed(pilot: pilot)
         let model = suggested(speed.model, BrainFactory.suggestedModels.values.flatMap { $0 })
         let effort = speed.effort.isEmpty ? "none" : suggested(speed.effort, BrainFactory.efforts.values.flatMap { $0 })
@@ -92,9 +93,11 @@ struct FeedbackReport: Equatable {
         let visionSummary = "\(localVision.backend.rawValue)"
             + (localVision.backend == .localMLX ? " (\(localVision.mlxProfile.rawValue))" : "")
             + ", ocr \(onOff(localVision.visionOCREnabled)), fast planner \(onOff(localVision.fastPlannerEnabled))"
+        // The built-in ones count whatever was saved.
+        let builtIn = Set(PilotSettings.builtInSensitiveApps), sensitive = builtIn.union(pilot.sensitiveApps)
         var lines = [
             "brain: \(service.brain.rawValue), model \(model), effort \(effort)",
-            "jev: \(suggested(service.jevModel, [ServiceSettings().jevModel])), \(service.framesPerSecond) fps",
+            "jev: \(suggested(service.jevModel, jevModels)), open mic \(suggested(service.jevVoiceModel, jevModels)), \(service.framesPerSecond) fps",
             "vision: \(visionSummary)",
             "speed preset: \(service.speedPreset.rawValue)",
             "approval: \(approval)",
@@ -111,7 +114,7 @@ struct FeedbackReport: Equatable {
             "memory: \(onOff(pilot.memoryEnabled))"
                 + (memoryCount.map { $0 == 1 ? " (1 fact)" : " (\($0) facts)" } ?? ""),
             "reuse steps: \(onOff(pilot.reuseSteps))",
-            "sensitive apps: \(pilot.sensitiveApps.count)\(pilot.sensitiveApps == defaults.sensitiveApps ? " (default)" : "")",
+            "sensitive apps: \(sensitive.count)\(sensitive == builtIn ? " (default)" : "")",
             "background mode: \(onOff(pilot.backgroundModeEnabled)), private clicks \(onOff(pilot.allowPrivateBackgroundClicks)), always in front \(pilot.alwaysInFrontApps.count)",
             "limits: \(pilot.maxSteps) steps, \(pilot.timeLimit.components.seconds) s, \(pilot.maxReplans) re-plans, "
                 + "\(pilot.maxTurns) turns",

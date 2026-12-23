@@ -690,7 +690,7 @@ struct MacRemoteView: View {
             HStack(spacing: 12) {
                 Button(role: .destructive) {
                     UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                    Task { await controller.sendMacControl(.decline) }
+                    Task { await controller.sendMacControl(.decline, review: review) }
                 } label: {
                     Label("Decline", systemImage: "xmark")
                         .font(.headline)
@@ -702,7 +702,7 @@ struct MacRemoteView: View {
 
                 Button {
                     UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                    Task { await controller.sendMacControl(.approve) }
+                    Task { await controller.sendMacControl(.approve, review: review) }
                 } label: {
                     Label("Approve", systemImage: "checkmark")
                         .font(.headline)

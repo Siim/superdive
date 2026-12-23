@@ -238,7 +238,7 @@ extension PlanError {
 }
 
 /// Joins text deltas into lines. A delta may end anywhere: mid-line, mid-character (a surrogate pair split across
-/// two deltas reaches here as two sentinels, see `HarnessJSON.objectAllowingLoneSurrogates`), or between a CR and LF.
+/// two deltas reaches here as two sentinels, see `BrainStreamIO.jsonObjectAllowingLoneSurrogates`), or between a CR and LF.
 struct PlanLineAssembler: Sendable {
     private var buffer: [UInt8] = []
     private var readCursor = 0
@@ -281,11 +281,6 @@ struct PlanLineAssembler: Sendable {
             readCursor = 0
         }
         return lines
-    }
-
-    /// LF and CR only: U+2028, U+2029 and U+0085 may sit unescaped inside a JSON string.
-    static func isLineBreak(_ character: Character) -> Bool {
-        character == "\n" || character == "\r" || character == "\r\n"
     }
 
     /// Ends the current line (a text block or the message ended). Nil when nothing is pending.
@@ -379,71 +374,6 @@ struct PlanLineAssembler: Sendable {
 extension HarnessJSON {
     /// A noncharacter (reserved for internal use) that stands in for a lone surrogate escape, followed by its hex.
     static let surrogateSentinel = Unicode.Scalar(0xFDD0 as UInt32)!
-
-    private static let sentinelEscapeBytes: [UInt8] = Array("\\uFDD0".utf8)
-    private static let upperHexBytes: [UInt8] = Array("0123456789ABCDEF".utf8)
-
-    /// Like `object`, but a JSON string holding half a surrogate pair (`"\ud83d"`, the rest in the next delta)
-    /// still parses: each lone `\uD800`–`\uDFFF` escape becomes the sentinel plus its four hex digits.
-    static func objectAllowingLoneSurrogates(_ line: String) -> [String: Any]? {
-        if let object = object(line) { return object }
-        var copy = line
-        let rewrittenData: Data? = copy.withUTF8 { bytes in
-            let count = bytes.count
-            var hasUnicodeEscape = false
-            var scan = 0
-            while scan &+ 1 < count {
-                if bytes[scan] == 0x5C, bytes[scan &+ 1] == 0x75 { // \u
-                    hasUnicodeEscape = true
-                    break
-                }
-                scan &+= 1
-            }
-            guard hasUnicodeEscape else { return nil }
-
-            var output: [UInt8] = []
-            output.reserveCapacity(count + 16)
-            var index = 0
-            while index < count {
-                guard bytes[index] == 0x5C, index &+ 1 < count else {
-                    output.append(bytes[index])
-                    index &+= 1
-                    continue
-                }
-                guard bytes[index &+ 1] == 0x75, let value = parseHex4(bytes, at: index &+ 2) else {
-                    output.append(bytes[index])
-                    output.append(bytes[index &+ 1]) // any other escape, including an escaped backslash
-                    index &+= 2
-                    continue
-                }
-                if (0xD800...0xDBFF).contains(value),
-                   index &+ 11 < count,
-                   bytes[index &+ 6] == 0x5C,
-                   bytes[index &+ 7] == 0x75,
-                   let low = parseHex4(bytes, at: index &+ 8),
-                   (0xDC00...0xDFFF).contains(low) {
-                    output.append(contentsOf: bytes[index...(index &+ 11)])
-                    index &+= 12
-                } else if (0xD800...0xDFFF).contains(value) {
-                    output.append(contentsOf: sentinelEscapeBytes)
-                    output.append(upperHexBytes[Int((value >> 12) & 0xF)])
-                    output.append(upperHexBytes[Int((value >> 8) & 0xF)])
-                    output.append(upperHexBytes[Int((value >> 4) & 0xF)])
-                    output.append(upperHexBytes[Int(value & 0xF)])
-                    index &+= 6
-                } else {
-                    output.append(contentsOf: bytes[index...(index &+ 5)])
-                    index &+= 6
-                }
-            }
-            return Data(output)
-        }
-        guard let data = rewrittenData,
-              let value = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) else {
-            return nil
-        }
-        return value as? [String: Any]
-    }
 }
 
 @inline(__always)

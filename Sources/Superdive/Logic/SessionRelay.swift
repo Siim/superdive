@@ -18,7 +18,8 @@ import enum SuperdiveCore.TaskCorrection
 /// Each run tells only of itself, so a corrected run that stops says "Stopped. Nothing sent." even when an earlier run
 /// of the task had a risky step approved. Such an outcome reaches the HUD as plain "Stopped." (`outgoing`).
 struct SessionRelay {
-    private var runs = 0
+    /// Runs started so far: right after `runStarted`, the number of the run that starts.
+    private(set) var runs = 0
     private var outcomes = 0
     private var replaced: Set<Int> = []
     private var holdingClose = false
@@ -69,6 +70,9 @@ struct SessionRelay {
         if runs > outcomes { replaced.insert(runs) }
     }
 
+    /// Read before `passes`: the number of the run the next event comes from.
+    var eventRun: Int { outcomes + 1 }
+
     /// Read before `passes`: the next event comes from a run a correction replaced. The HUD has moved on to the corrected
     /// run, so of such a run's events only its usage (and timing) still count.
     var fromReplacedRun: Bool { replaced.contains(outcomes + 1) || holdingClose }
@@ -118,8 +122,6 @@ struct SessionRelay {
 /// It starts with "Task:", which no Grammar command starts with, so "type …" in the original is never typed literally
 /// with the correction appended.
 enum Correction {
-    /// At most this many done steps are listed, the newest ones.
-    static let doneLimit = TaskCorrection.doneLimit
 
     static func request(original: String, corrections: [String], done: [String] = []) -> String {
         TaskCorrection.request(original: original, corrections: corrections, done: done)

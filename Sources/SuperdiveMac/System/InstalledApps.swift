@@ -7,6 +7,9 @@ import Synchronization
 ///
 /// Running regular apps come first, then user-installed `.app` bundles alphabetically, then stock system and utility
 /// apps alphabetically. The list is deduped case-insensitively, capped at `limit` and cached for `ttl`.
+///
+/// Apps the user hides from Superdive are left out of every name it gives away. `resolve(named:)` finds them too, for
+/// the user's own "hide Signal from Superdive".
 public final class InstalledApps: AppCatalog, Sendable {
     public static let shared = InstalledApps()
 
@@ -60,26 +63,98 @@ public final class InstalledApps: AppCatalog, Sendable {
 
     private let cache = Mutex<CacheState>(CacheState())
     private let scanner: CatalogScanner
+    private let hidden: HiddenApps
+    /// The names of the catalog scanned at `at` without the apps hidden at `revision`.
+    private struct Shown {
+        var at: ContinuousClock.Instant
+        var revision: UInt64
+        var names: [String]
+        var searchIndex: AppSearchIndex
+    }
+    private let shown = Mutex<Shown?>(nil)
 
     public init(limit: Int = 254, ttl: Duration = .seconds(60)) {
         self.limit = limit
         self.ttl = ttl
         self.scanner = Self.defaultScan
+        self.hidden = .shared
     }
 
-    internal init(limit: Int = 254, ttl: Duration = .seconds(60), scanner: @escaping CatalogScanner) {
+    internal init(limit: Int = 254, ttl: Duration = .seconds(60), hidden: HiddenApps = .shared,
+                  scanner: @escaping CatalogScanner) {
         self.limit = limit
         self.ttl = ttl
         self.scanner = scanner
+        self.hidden = hidden
     }
 
     public func appNames() async -> [String] {
-        currentSnapshot().cache.names
+        let snapshot = currentSnapshot().cache
+        return withoutHidden(snapshot)?.names ?? snapshot.names
     }
+
+    /// The names for whatever isn't the running task, such as the voice service's hints, which stay with an open
+    /// microphone after it: also without an app that only that task may see (`HiddenApps.outsideTask`).
+    public var outsideTask: any AppCatalog { OutsideTask(apps: self) }
+
+    private struct OutsideTask: AppCatalog {
+        let apps: InstalledApps
+
+        func appNames() async -> [String] {
+            let names = await apps.appNames()
+            // Nothing is allowed, which is most of the time.
+            guard apps.hidden.hiddenNow != apps.hidden.apps else { return names }
+            let left = InstalledApps.names(hiddenBy: apps.hidden.outsideTask)
+            return names.filter { !left.contains($0.lowercased()) }
+        }
+    }
+
+    /// `snapshot` without the hidden apps, made once for each scan and each change of the list. Nil with nothing hidden.
+    private func withoutHidden(_ snapshot: Cache) -> Shown? {
+        guard hidden.isActive else { return nil }
+        let revision = hidden.revision
+        if let kept = shown.withLock({ $0 }), kept.at == snapshot.at, kept.revision == revision { return kept }
+        let left = Self.names(hiddenBy: hidden)
+        let names = snapshot.names.filter { !left.contains($0.lowercased()) }
+        let made = Shown(at: snapshot.at, revision: revision, names: names, searchIndex: AppSearchIndex(names: names))
+        shown.withLock { $0 = made }
+        return made
+    }
+
+    /// Every name, in lower case, that an app in `hidden` may be listed by.
+    private static func names(hiddenBy hidden: HiddenApps) -> Set<String> {
+        let running = runningRegularApps().filter { hidden.hides(pid: $0.processIdentifier) }.compactMap(\.localizedName)
+        return Set((hidden.hiddenNow.flatMap(names(of:)) + running).map { $0.lowercased() })
+    }
+
+    /// What `app` may be listed as while it doesn't run: the name it was hidden by, and its file's.
+    private static func names(of app: HiddenApp) -> [String] {
+        [app.name] + NSWorkspace.shared.urlsForApplications(withBundleIdentifier: app.bundleID)
+            .map { $0.deletingPathExtension().lastPathComponent }
+    }
+
+    /// The app the user means by `name`, hidden or not. For their own commands about Superdive, never for a model.
+    public func resolve(named name: String) -> HiddenApp? {
+        let running = Self.runningRegularApps()
+        let snapshot = currentSnapshot().cache
+        let runningNames = running.compactMap(\.localizedName)
+        guard let match = fuzzyMatchApp(name, in: runningNames + snapshot.names) else { return nil }
+        if let app = running.first(where: { $0.localizedName == match }), let bundleID = app.bundleIdentifier {
+            return HiddenApp(bundleID: bundleID, name: match)
+        }
+        guard let url = snapshot.urls[Self.lowercaseFast(match)], let bundleID = Bundle(url: url)?.bundleIdentifier else {
+            return nil
+        }
+        return HiddenApp(bundleID: bundleID, name: match)
+    }
+
+    /// The names as last read, without waiting for a scan, for the main thread. Empty before the first one.
+    public var namesSoFar: [String] { cache.withLock { $0.snapshot?.names ?? [] } }
 
     /// Fuzzy-matches `query` against the cached catalog's pre-normalized search index without re-normalizing catalog entries.
     public func matchApp(_ query: String) -> String? {
-        currentSnapshot().cache.searchIndex.match(query)
+        let snapshot = currentSnapshot().cache
+        return (withoutHidden(snapshot)?.searchIndex ?? snapshot.searchIndex).match(query)
     }
 
     public func runningApp(named name: String) async -> AppInfo? {
@@ -89,7 +164,7 @@ public final class InstalledApps: AppCatalog, Sendable {
         apps.reserveCapacity(16)
         names.reserveCapacity(16)
         for app in allRunning where app.activationPolicy == .regular {
-            guard let localized = app.localizedName else { continue }
+            guard let localized = app.localizedName, !hidden.hides(pid: app.processIdentifier) else { continue }
             apps.append(app)
             names.append(localized)
         }
@@ -98,6 +173,40 @@ public final class InstalledApps: AppCatalog, Sendable {
               let index = names.firstIndex(of: matched) else { return nil }
         let app = apps[index]
         return AppInfo(name: matched, bundleID: app.bundleIdentifier, pid: app.processIdentifier)
+    }
+
+    /// As `CGEventHands.openApp` finds it, so what is asked about is what would open.
+    public func app(toOpen name: String) async -> AppInfo? {
+        guard let url = await CGEventHands(apps: self).resolveApp(name) else { return nil }
+        let bundleIDs = ProcessOwner.bundleIDs(own: Bundle(url: url)?.bundleIdentifier, at: url)
+        return AppInfo(name: url.deletingPathExtension().lastPathComponent, bundleID: bundleIDs.first,
+                       ownerBundleID: bundleIDs.last)
+    }
+
+    /// What the apps with these bundle IDs are called, for those on this Mac.
+    public static func names(ofApps bundleIDs: [String]) -> [String: String] {
+        var names: [String: String] = [:]
+        for bundleID in bundleIDs where names[bundleID] == nil {
+            guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else { continue }
+            names[bundleID] = url.deletingPathExtension().lastPathComponent
+        }
+        return names
+    }
+
+    /// The app in the bundle at `url`, as Settings lists it.
+    public static func app(at url: URL) -> HiddenApp? {
+        guard let bundleID = Bundle(url: url)?.bundleIdentifier else { return nil }
+        return HiddenApp(bundleID: bundleID, name: url.deletingPathExtension().lastPathComponent)
+    }
+
+    /// The apps with windows or a Dock icon running now, Superdive apart, by name. For Settings, hidden ones too.
+    public static func runningNow() -> [HiddenApp] {
+        runningRegularApps().compactMap { app in
+            guard app.processIdentifier != ProcessInfo.processInfo.processIdentifier, let bundleID = app.bundleIdentifier,
+                  let name = app.localizedName else { return nil }
+            return HiddenApp(bundleID: bundleID, name: name)
+        }
+        .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
     /// The bundle URL for a name from `appNames()` (case-insensitive), or nil.
@@ -325,15 +434,18 @@ public final class InstalledApps: AppCatalog, Sendable {
         }
 
         func visit(_ folder: URL, depth: Int) {
-            let keys: [URLResourceKey]? = depth < 2 ? [.isDirectoryKey] : nil
+            // Hidden files are listed too: macOS flags its own link to Safari in /Applications as hidden, and without it
+            // Safari is only found while it runs.
+            let keys: [URLResourceKey]? = depth < 2 ? [.isDirectoryKey, .isHiddenKey] : nil
             guard let entries = try? manager.contentsOfDirectory(
                 at: folder,
                 includingPropertiesForKeys: keys,
-                options: [.skipsHiddenFiles]
+                options: []
             ) else { return }
 
             for entry in entries {
                 let filename = entry.lastPathComponent
+                if filename.hasPrefix(".") { continue }
                 if let name = appDisplayName(from: filename) {
                     let lowerKey = lowercaseFast(name)
                     if let existing = found[lowerKey] {
@@ -345,7 +457,8 @@ public final class InstalledApps: AppCatalog, Sendable {
                         displayNames.append(name)
                     }
                 } else if depth < 2,
-                          (try? entry.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true,
+                          let values = try? entry.resourceValues(forKeys: [.isDirectoryKey, .isHiddenKey]),
+                          values.isDirectory == true, values.isHidden != true,
                           excludedPaths.isEmpty || !excludedPaths.contains(entry.resolvingSymlinksInPath().standardizedFileURL.path) {
                     visit(entry, depth: depth + 1)
                 }

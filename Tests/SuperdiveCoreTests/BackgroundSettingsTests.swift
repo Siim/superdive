@@ -74,5 +74,6 @@ import Testing
         #expect(settings.keepsInFront(AppInfo(name: "final cut pro", bundleID: "com.apple.FinalCut")))
         #expect(!settings.keepsInFront(AppInfo(name: "Calculator", bundleID: "com.apple.calculator")))
         #expect(!settings.keepsInFront(AppInfo(name: "DesignApp2", bundleID: "com.example.DesignApp2")))
+        #expect(!settings.keepsInFront(AppInfo(name: "", bundleID: nil)), "an empty entry is no app")
     }
 }

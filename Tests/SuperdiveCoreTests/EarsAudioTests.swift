@@ -7,6 +7,18 @@ import Testing
         samples.withUnsafeBufferPointer { Data(buffer: $0) }
     }
 
+    /// The phone app sends what didn't fill a chunk as the last of a sentence. Nothing on the Mac calls it.
+    @Test func flushingGivesTheEndThatFillsNoChunk() {
+        var chunker = PCMChunker()
+        #expect(chunker.flush() == nil)
+        let audio = Data((0..<PCMChunker.bytesPerChunk + 300).map { UInt8(truncatingIfNeeded: $0) })
+        #expect(chunker.append(audio) == [audio.prefix(PCMChunker.bytesPerChunk)])
+        #expect(chunker.flush() == audio.suffix(300))
+        #expect(chunker.flush() == nil)
+        #expect(chunker.append(audio.suffix(20)).isEmpty)
+        #expect(chunker.flush() == audio.suffix(20))
+    }
+
     @Test func chunkerEmitsExact40msChunks() {
         #expect(PCMChunker.samplesPerChunk == 640)
         #expect(PCMChunker.bytesPerChunk == 1280)
@@ -21,8 +33,13 @@ import Testing
         let many = chunker.append(pcm(Array(repeating: 3, count: 640 * 3)))
         #expect(many.count == 3)
         #expect(many.allSatisfy { $0.count == 1280 })
-        #expect(chunker.flush()?.count == 60 * 2)
-        #expect(chunker.flush() == nil)
+        // Sixty wait: 580 more make one chunk, theirs first, and nothing is left.
+        let last = chunker.append(pcm(Array(repeating: 4, count: 580)))
+        #expect(last.count == 1 && last[0].withUnsafeBytes { Array($0.bindMemory(to: Int16.self)) }[58...61] == [3, 3, 4, 4])
+        #expect(chunker.held.bytes == 0)
+        _ = chunker.append(pcm([5, 5]))
+        chunker.reset()
+        #expect(chunker.held.bytes == 0, "what was said before a pause isn't sent after it")
     }
 
     @Test func chunkerStorageStaysSmallWhenAPartialChunkIsAlwaysLeft() {
@@ -31,10 +48,9 @@ import Testing
         var emitted = 0
         for _ in 0..<2_000 { emitted += chunker.append(pcm(Array(repeating: 7, count: 517))).count }
         #expect(emitted == 2_000 * 517 / 640)
-        let layout = chunker.pendingLayout
-        #expect(layout.count == (2_000 * 517 % 640) * 2)
-        // Measured live: the old removeFirst kept every streamed byte behind startIndex (+221 MB over two hours).
-        #expect(layout.startIndex == 0)
+        #expect(chunker.held.bytes == (2_000 * 517 % 640) * 2)
+        // Measured live: an old version kept every streamed byte (+221 MB over two hours).
+        #expect(chunker.held.storage == PCMChunker.bytesPerChunk)
     }
 
     @Test func rmsOfKnownSignals() {

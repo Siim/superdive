@@ -21,7 +21,7 @@ internal struct StoredFrame: Sendable {
 }
 
 /// Lock-based (`Mutex`) latest-frame store fed directly from the serial `.userInteractive` capture queue.
-/// Zero actor hops on the hot 24 fps frame path.
+/// Zero actor hops on the hot frame path.
 internal final class FrameStore: Sendable {
     private struct ObserveWaiter: Sendable {
         let id: UInt64

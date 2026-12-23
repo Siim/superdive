@@ -69,11 +69,7 @@ private final class LaunchSpy: Sendable {
 }
 
 private func waitUntil(_ condition: @escaping @MainActor () -> Bool) async -> Bool {
-    for _ in 0..<200 {
-        if await MainActor.run(body: condition) { return true }
-        try? await Task.sleep(for: .milliseconds(5))
-    }
-    return await MainActor.run(body: condition)
+    await Starved.eventually { await MainActor.run(body: condition) }
 }
 
 @MainActor
@@ -85,7 +81,7 @@ private func waitUntil(_ condition: @escaping @MainActor () -> Bool) async -> Bo
         cleanup: () -> Void
     ) {
         let suite = "superdive.tests.launch.\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suite))
+        let defaults = try #require(MemoryDefaults(suiteName: suite))
         let settings = SettingsStore(defaults: defaults)
         let secrets = LaunchMemorySecrets(jevKey.map { [KeyKind.jev.account: $0] } ?? [:])
         let keys = KeyStore(secrets: secrets, environment: [:], devFiles: [])
@@ -97,7 +93,8 @@ private func waitUntil(_ condition: @escaping @MainActor () -> Bool) async -> Bo
             makeBrain: { spy.makeBrain($0) },
             jevTransport: spy.transport,
             mlxManager: MLXModelManager(modelsRootURL: mlxDir),
-            warmUpServices: { _ in spy.recordServiceWarmUp() })
+            warmUpServices: { _ in spy.recordServiceWarmUp() }, signals: .quiet)
+        controller.prewarmInterval = Starved.never
         return (controller, settings, spy, {
             defaults.removePersistentDomain(forName: suite)
             try? FileManager.default.removeItem(at: mlxDir)

@@ -37,21 +37,33 @@ enum SetupCopy {
     static let typeDetail = "Type a request or a correction instead."
     static let dictateDetail = "Dictate straight into the active text field — hold while speaking, or tap to start and finish."
 
-    /// U8: who gets what, before first use.
-    static let privacy = "While a task runs, screen frames go to Jev (TypeSafe) to find controls and check each step; "
-        + "Jev also gets your request as text with your installed app names, to sort simple commands. While the mic is "
-        + "on, the speech it hears goes to ElevenLabs Scribe, and computer audio too if you turn that on. With the open "
-        + "mic, Jev also gets the text of what the mic hears, with the front app and the task under way, to tell whether "
-        + "it was said to Superdive, also before any task and for speech that wasn't. Each time the Brain you choose "
-        + "(Claude Code, Codex or Antigravity) plans, it gets your request as text, your custom instructions, the names "
-        + "and text of the front window's controls, what the computer said recently when listening to computer audio is "
-        + "on, and, for Claude Code and Codex, a screenshot. To save time, Superdive starts planning while you are still "
-        + "talking: once your words hold still, screen capture starts and the Brain may get your words so far with what "
-        + "is on screen, even if you then stop; capture stops again if no request follows. Frames and audio stay in "
-        + "memory and are never saved, except when Superdive has to run Codex through codex exec (a Codex without "
-        + "app-server, or when checking for it fails): the screenshot then goes in a private temporary file, deleted "
-        + "when Codex answers. Otherwise the screen is captured only while a task runs, and capture stops when it "
-        + "pauses or ends."
+    /// U8: who gets what, before first use. The engines are the user's to choose, so each says where the data goes with
+    /// the default one and with the others.
+    static let screenPrivacy = "While a task runs, screenshots go to Jev (TypeSafe), or to the vision engine you pick, to find "
+        + "controls and check each step; with Built-in Local these checks stay on this Mac. The same engine gets your "
+        + "request as text with some of your app names, to sort simple commands, and after a follow-up question a short "
+        + "record of the last task."
+
+    static let voicePrivacy = "While the mic is on, the speech it hears goes to ElevenLabs, unless you choose On-Device "
+        + "speech, which stays on this Mac. Computer audio goes the same way if you turn that on. With the open mic, Jev "
+        + "also gets the text of what the mic hears, with the front app and the task under way, to tell whether it was said "
+        + "to Superdive, also before any task and for speech that wasn't. With spoken replies on, the text of the answers "
+        + "goes to ElevenLabs."
+
+    static let brainPrivacy = "Each time the Brain you choose (Claude Code, Codex or Antigravity) plans, it gets your "
+        + "request, your custom instructions, saved facts that fit it, a screenshot, the front window's title and the names "
+        + "and text of its controls, up to 500 characters of text you have selected, your last 3 tasks, the names of your "
+        + "apps and displays and, when listening to computer audio is on, what the computer said in the last 5 minutes. "
+        + "To save time, Superdive starts planning while you are still talking: once your words hold still, screen capture "
+        + "starts and the Brain may get your words so far with what is on screen, even if you then stop; capture stops again "
+        + "if no request follows."
+
+    static let diskPrivacy = "Superdive never saves screenshots or audio, except when Superdive has to run Codex through "
+        + "codex exec (a Codex without app-server, or when checking for it fails): the screenshot then goes in a private "
+        + "temporary file, deleted when Codex answers. The screen is captured only while a task runs or Superdive starts "
+        + "planning as you talk; that stops when the task pauses or ends. One window is captured while Superdive watches for "
+        + "something you asked to be told about. Single pictures are taken when a coding agent you let in asks for one and "
+        + "when you scan T3 Code's QR code."
 
     /// G24: the Brain is the user's own account, so its data rules are the user's.
     static let brainAccount = "The Brain runs through the Claude Code, Codex or Antigravity app you are signed in to, "
@@ -59,10 +71,10 @@ enum SetupCopy {
         + "do. Jev and ElevenLabs get their part under your own keys and your agreements with them."
 
     /// The paragraphs of Setup's privacy note, in order.
-    static let privacyNote = [privacy, brainAccount]
+    static let privacyNote = [screenPrivacy, voicePrivacy, brainPrivacy, diskPrivacy, brainAccount]
 
     /// BG10: short note in Setup on what optional background mode can't do.
-    static let backgroundNote = "Optional background mode (Settings › Background mode, off by default) can act in another app behind yours through Accessibility, but right-clicks, drags, hovers, menus, games, sensitive apps and document shortcuts (Save, Undo, Copy, Paste) still need the app in front."
+    static let backgroundNote = "Optional background mode (Settings › Background mode, off by default) can act in another app behind yours through Accessibility, but scrolling, dragging, right-clicks, opening a menu, Save, Undo, games and sensitive apps still need the app in front. While a task of yours works behind your windows, Escape twice stops it only in that app or in Superdive's panel; Stop always works."
 }
 
 /// Setup's sections, in order. G23: the shortcut picker comes after the keys, before the optional voice section.

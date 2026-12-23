@@ -16,6 +16,30 @@ public enum DiagnosticEventKind: String, Codable, Sendable, Equatable, CaseItera
     case voiceGate = "voice_gate"
     /// A wait the Pilot sat in that no other record covers (`DiagnosticHoldKind`), with how long it lasted.
     case hold
+    /// What paused the task (`DiagnosticPauseCause`): one for each pause.
+    case pause
+}
+
+/// What paused a task. The HUD says it in words ("Paused: you clicked in Mail"); the log keeps only this.
+public enum DiagnosticPauseCause: String, Codable, Sendable, Equatable, CaseIterable {
+    /// The user moved the mouse and kept going (a nudge doesn't pause: `DiagnosticHoldKind.handMoving`).
+    case moved
+    case clicked
+    case dragged
+    case scrolled
+    case key
+    /// A modifier key alone (reaching for a shortcut).
+    case modifier
+    /// The app a background task works in came to the front.
+    case appActivated = "app_activated"
+    /// The user said "wait".
+    case asked
+    /// The user opened the HUD's correction field, or its microphone.
+    case correcting
+    case locked
+    /// A password field has the keyboard (secure input).
+    case passwordField = "password_field"
+    case other
 }
 
 /// A wait the Pilot sat in that no other record covers, so a silent stall in the log names its cause.
@@ -30,6 +54,9 @@ public enum DiagnosticHoldKind: String, Codable, Sendable, Equatable, CaseIterab
     case keyboardFocus = "keyboard_focus"
     /// A streaming Brain turn that sent nothing for its stall window, given up and re-planned.
     case brainSilence = "brain_silence"
+    /// The user's hand nudged the mouse: the action waited for it to rest and was decided again. One for each, however
+    /// short, so nudges ridden out can be counted against pauses.
+    case handMoving = "hand_moving"
 }
 
 /// Outcome of the open-mic addressee / echo gate before a task starts (privacy-safe enum only).
@@ -40,6 +67,11 @@ public enum DiagnosticVoiceGateResult: String, Codable, Sendable, Equatable, Cas
     case droppedSpeakers = "dropped_speakers"
     case droppedUnchecked = "dropped_unchecked"
     case droppedReview = "dropped_review"
+    /// It answered the review card.
+    case approvedReview = "approved_review"
+    case declinedReview = "declined_review"
+    /// It would have answered the card, but didn't count (too early, a call, the speakers, a card that needs a click).
+    case uncountedAnswer = "uncounted_answer"
 }
 
 /// How the user started the task session.
@@ -51,6 +83,8 @@ public enum DiagnosticSessionKind: String, Codable, Sendable, Equatable, CaseIte
     case appRetry = "app_retry"
     case cliRun = "cli_run"
     case cliListen = "cli_listen"
+    /// A coding agent's task.
+    case agent
     case other
 }
 
@@ -312,6 +346,8 @@ public struct DiagnosticRecord: Codable, Sendable, Equatable {
     public var inCall: Bool?
     public var wordCount: Int?
 
+    public var pauseCause: DiagnosticPauseCause?
+
     public var holdKind: DiagnosticHoldKind?
     /// The hold hit its cap and the Pilot went on without it.
     public var timedOut: Bool?
@@ -393,6 +429,7 @@ public struct DiagnosticRecord: Codable, Sendable, Equatable {
         case addressThresholdPermille = "address_thr_permille"
         case inCall = "in_call"
         case wordCount = "word_count"
+        case pauseCause = "pause_cause"
         case holdKind = "hold_kind"
         case timedOut = "timed_out"
     }
@@ -427,6 +464,7 @@ public struct DiagnosticRecord: Codable, Sendable, Equatable {
         allowed.formUnion(DiagnosticRoutePath.allCases.map(\.rawValue))
         allowed.formUnion(DiagnosticVoiceGateResult.allCases.map(\.rawValue))
         allowed.formUnion(DiagnosticHoldKind.allCases.map(\.rawValue))
+        allowed.formUnion(DiagnosticPauseCause.allCases.map(\.rawValue))
         return allowed
     }
 }

@@ -72,9 +72,7 @@ struct LocalSpeechControls: View {
         .onAppear {
             speechState.refresh()
         }
-        .task {
-            await speechState.refreshManifest()
-        }
+        .asksForSpeechModelList(speechState, engine: settings.app.speechEngine, listOpen: showOfflineModels || showAllModels)
     }
 
     // MARK: - Top Controls
@@ -196,11 +194,11 @@ struct LocalSpeechControls: View {
         }
 
         VStack(alignment: .leading, spacing: 2) {
-            Text("Models already downloaded by Superscribe Lite are detected automatically — no ElevenLabs API key is required for offline voice or dictation.")
+            Text("Models that Superscribe Lite downloaded are found by themselves. Choosing On-Device, opening this list or downloading a model asks a download server for the current list; that server sees your IP address.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-            Text("Powered by sherpa-onnx with streaming models from Kroko ASR, TalTechNLP, and Alpha Cephei.")
+            Text("Powered by sherpa-onnx with streaming models from Kroko ASR, TalTechNLP, Alpha Cephei and PengChengStarling.")
                 .font(.caption2)
                 .foregroundStyle(.tertiary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -349,6 +347,20 @@ struct LocalSpeechControls: View {
             return nil
         }
         return trimmed
+    }
+}
+
+private extension View {
+    /// Asks the download server for the current model list when the user turns to it: they chose On-Device speech or
+    /// opened the list. Showing Settings or Setup asks nobody; the built-in list is there from the start.
+    func asksForSpeechModelList(_ speechState: LocalSpeechUIState, engine: SpeechEngine, listOpen: Bool = false) -> some View {
+        self
+            .onChange(of: engine) { _, engine in
+                if engine == .local { Task { await speechState.refreshManifest() } }
+            }
+            .onChange(of: listOpen) { _, open in
+                if open { Task { await speechState.refreshManifest() } }
+            }
     }
 }
 
@@ -593,7 +605,7 @@ struct SetupLocalSpeechRow: View {
                         )
                 }
 
-                Text("Use fast, private on-device voice & dictation — no ElevenLabs API key required.")
+                Text("Turns your speech into text on this Mac: no audio leaves it, and no ElevenLabs key is needed. Voice commands still send their text to Jev and your Brain.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -626,9 +638,7 @@ struct SetupLocalSpeechRow: View {
         .onAppear {
             speechState.refresh()
         }
-        .task {
-            await speechState.refreshManifest()
-        }
+        .asksForSpeechModelList(speechState, engine: settings.app.speechEngine)
     }
 
     private func recommendedModelCard(_ model: LocalSpeechModelDescriptor) -> some View {

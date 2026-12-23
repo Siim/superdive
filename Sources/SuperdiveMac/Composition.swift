@@ -60,7 +60,7 @@ public final class Services: Sendable {
         hands = CGEventHands(accessibility: .shared, apps: InstalledApps.shared, actionSpeed: actionSpeed, brake: brake,
                              onSyntheticPointer: onSyntheticPointer)
         jev = JevClient(apiKey: jevKey, model: service.jevModel, transport: jevTransport)
-        let jevRef = JevReflexes(client: jev)
+        let jevRef = JevReflexes(client: jev, listener: JevClient(apiKey: jevKey, model: service.jevVoiceModel, transport: jevTransport))
         self.jevReflexes = jevRef
         ocr = AppleVisionOCR()
         let localVision = service.localVision
@@ -172,13 +172,15 @@ public final class Services: Sendable {
     }
 
     /// Wraps `brain` in Tier 1.5 `HybridLocalFastBrain` when local fast planning is enabled and a local vision backend
-    /// is selected (leaving `NoBrain` untouched).
+    /// is selected (leaving `NoBrain` untouched). High effort chosen in Settings keeps every task with the Brain: a
+    /// request carries only an effort of its own ("think hard"), so the chosen one has to be read here.
     public func wrapFastPlanner(
         around brain: any Brain,
         sensitiveApps: @escaping @Sendable () -> [String] = { PilotSettings.builtInSensitiveApps }
     ) -> any Brain {
         let localVision = service.localVision
-        guard localVision.fastPlannerEnabled, !(brain is NoBrain) else { return brain }
+        guard localVision.fastPlannerEnabled, !(brain is NoBrain),
+              !LocalFastPlannerPolicy.isHighEffort(service.effectiveBrainEffort) else { return brain }
         switch localVision.backend {
         case .localMLX:
             return HybridLocalFastBrain(
@@ -220,14 +222,19 @@ public final class Services: Sendable {
     /// `stage` enables background venue selection when `settings.backgroundMode` is on.
     public func pilot(brain: any Brain, guardian: any ActionGuard, settings: PilotSettings = PilotSettings(),
                       overhearing: (any Overhearing)? = nil, memory: (any MemoryStoring)? = nil,
-                      eyes: (any Eyes)? = nil, hands: (any Hands)? = nil,
+                      eyes: (any Eyes)? = nil, accessibility: (any Accessibility)? = nil, hands: (any Hands)? = nil,
                       diagnostics: (any DiagnosticSink)? = nil, stage: (any Stage)? = nil,
                       recipes: (any RecipeStoring)? = nil, mac: (any MacControl)? = MacController(),
+                      hiddenApps: HiddenApps = .shared,
                       canMovePointerSpeculatively: (@Sendable () -> Bool)? = nil) -> Pilot {
-        Pilot(ports: PilotPorts(eyes: eyes ?? self.eyes, accessibility: accessibility, reflexes: reflexes, brain: brain,
+        // From the start: music the user paused by hand a moment ago looks as if it still played, and the first "pause the
+        // music" would start it.
+        if mac != nil { PlayMemory.shared.listen(.live) }
+        return Pilot(ports: PilotPorts(eyes: eyes ?? self.eyes, accessibility: accessibility ?? self.accessibility, reflexes: reflexes, brain: brain,
                                 hands: hands ?? self.hands, guardian: guardian, apps: apps, overhearing: overhearing,
                                 memory: memory, diagnostics: diagnostics, classifyApp: Self.classifyApp, stage: stage,
                                 ocr: service.localVision.visionOCREnabled ? ocr : nil, recipes: recipes, mac: mac,
+                                sessionDialog: MacSessionDialog(), hiddenApps: hiddenApps,
                                 canMovePointerSpeculatively: canMovePointerSpeculatively),
               settings: service.effectivePilotSettings(from: settings))
     }
@@ -235,16 +242,19 @@ public final class Services: Sendable {
     /// A macOS `Stage` over these foreground adapters for background mode (BG5 `BackgroundHands` + opt-in BG6
     /// `SimulatedBackgroundClick` + BG7 `MacStage`). Background mode stays off unless `PilotSettings.backgroundModeEnabled`
     /// is turned on, and private background clicks stay off unless `PilotSettings.allowPrivateBackgroundClicks` is on.
+    /// `onFocusStolen` hears of a background app that took the keyboard.
     public func stage(settings: @escaping @Sendable () -> PilotSettings = { PilotSettings() },
                       sensitiveApps: [String]? = nil,
                       eyes: (any Eyes)? = nil, hands: (any Hands)? = nil,
+                      onFocusStolen: (@Sendable (FocusTheft) -> Void)? = nil,
                       backgroundHands: MacStage.BackgroundHandsFactory? = nil) -> MacStage {
-        let initialSensitive = sensitiveApps ?? settings().sensitiveApps
+        // The saved list may be from before an app was built in.
+        let initialSensitive = (sensitiveApps ?? settings().sensitiveApps) + PilotSettings.builtInSensitiveApps
         let targetFinder = TargetFinder()
         let brake = self.brake
         let selfTest = self.backgroundClickSelfTest
         let factory: MacStage.BackgroundHandsFactory = backgroundHands ?? { target, scoped, windowEyes in
-            let liveSensitive = sensitiveApps ?? settings().sensitiveApps
+            let liveSensitive = (sensitiveApps ?? settings().sensitiveApps) + PilotSettings.builtInSensitiveApps
             let appClass = AppClassifier.appClass(of: target.app, sensitiveApps: liveSensitive)
             let userPIDs: @Sendable () async -> Set<Int32> = { await targetFinder.userPIDs() }
             let simulatedClick = SimulatedBackgroundClick(
@@ -262,7 +272,8 @@ public final class Services: Sendable {
                 brake: brake,
                 config: BackgroundHands.Config(sensitiveApps: liveSensitive),
                 simulatedClick: simulatedClick,
-                userPIDs: userPIDs
+                userPIDs: userPIDs,
+                onFocusStolen: onFocusStolen
             )
         }
         return MacStage(foregroundEyes: eyes ?? self.eyes, foregroundAccessibility: accessibility,

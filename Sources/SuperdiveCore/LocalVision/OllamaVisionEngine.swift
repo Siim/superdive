@@ -142,16 +142,22 @@ public struct OllamaVisionEngine: LocalVisionEngine, Sendable {
     public let baseURLProvider: @Sendable () -> URL
     public let transport: any HTTPTransport
     public let timeout: TimeInterval
-    private let cache = EngineCache()
+    private let cache: EngineCache
 
     public init(
         baseURLProvider: @escaping @Sendable () -> URL = { OllamaVisionEngine.defaultBaseURL },
         transport: any HTTPTransport = OllamaURLSessionTransport.shared,
         timeout: TimeInterval = 15
     ) {
+        self.init(baseURLProvider: baseURLProvider, transport: transport, timeout: timeout, cache: EngineCache())
+    }
+
+    private init(baseURLProvider: @escaping @Sendable () -> URL, transport: any HTTPTransport, timeout: TimeInterval,
+                 cache: EngineCache) {
         self.baseURLProvider = baseURLProvider
         self.transport = transport
         self.timeout = timeout
+        self.cache = cache
     }
 
     public init(
@@ -250,6 +256,37 @@ public struct OllamaVisionEngine: LocalVisionEngine, Sendable {
         let ready = models.contains { Self.modelNamesMatch(requested: requested, installed: $0.name) }
         cache.setReady(ready, baseKey: baseKey, canonicalModel: canonical, now: .now)
         return ready
+    }
+
+    /// How long the server may take to say what models it has before a task counts it as not running.
+    static let problemTimeout: TimeInterval = 3
+
+    /// Why the server can't serve `modelID` now, in words for the user. Nil when it can, or when only a real request
+    /// would tell. Asked before a task, which would otherwise start and stop at its first check. A model seen ready isn't
+    /// asked about again for a while (`isModelReady`); a problem always is, as the user may have just started the server.
+    public func problem(with modelID: String) async -> String? {
+        let requested = modelID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !requested.isEmpty else { return nil }
+        let baseURL = baseURLProvider()
+        let baseKey = Self.normalizedBaseKey(for: baseURL)
+        let canonical = Self.canonicalModelName(requested)
+        if cache.cachedReady(baseKey: baseKey, canonicalModel: canonical, now: .now) == true { return nil }
+        let quick = OllamaVisionEngine(baseURLProvider: { baseURL }, transport: transport, timeout: Self.problemTimeout, cache: cache)
+        do {
+            let models = try await quick.listModels()
+            if models.contains(where: { Self.modelNamesMatch(requested: requested, installed: $0.name) }) {
+                cache.setReady(true, baseKey: baseKey, canonicalModel: canonical, now: .now)
+                return nil
+            }
+            // Other servers may load a model they don't list. Ollama lists every one it has.
+            return cache.mode(for: baseKey) == .ollama ? Self.missingModelMessage(requested, at: baseURL) : nil
+        } catch SuperdiveError.timeout {
+            return Self.unreachableMessage(for: baseURL)
+        } catch SuperdiveError.refused(Self.unreachableMessage(for: baseURL)) {
+            return Self.unreachableMessage(for: baseURL)
+        } catch {
+            return nil
+        }
     }
 
     // MARK: - Completion
@@ -492,7 +529,12 @@ public struct OllamaVisionEngine: LocalVisionEngine, Sendable {
     }
 
     private static func unreachableMessage(for baseURL: URL) -> String {
-        "Couldn't reach local server at \(hostPort(for: baseURL)). Start Ollama or switch to Built-in Local (MLX) in Settings."
+        "Ollama isn't answering at \(hostPort(for: baseURL)). Start it, or choose another engine in Settings → Vision & Reflexes."
+    }
+
+    private static func missingModelMessage(_ modelID: String, at baseURL: URL) -> String {
+        "Ollama at \(hostPort(for: baseURL)) doesn't have the model \(modelID). Run “ollama pull \(modelID)” in Terminal, or "
+            + "choose another in Settings → Vision & Reflexes."
     }
 
     // MARK: - Wire Encoding & Decoding

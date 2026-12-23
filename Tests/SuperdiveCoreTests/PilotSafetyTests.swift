@@ -84,8 +84,9 @@ private struct SafetyRig {
     }
 
     func run(_ request: String) async -> Outcome {
+        let before = events.get().count
         let outcome = await pilot.run(request)
-        try? await Task.sleep(for: .milliseconds(10))
+        await events.ended(after: before)
         return outcome
     }
 
@@ -93,10 +94,7 @@ private struct SafetyRig {
     func resumeWhenPaused(after hold: Duration = .milliseconds(20), meanwhile: @escaping @Sendable () -> Void = {}) {
         let pilot = pilot
         Task {
-            for _ in 0..<400 {
-                if await pilot.isPaused { break }
-                try? await Task.sleep(for: .milliseconds(5))
-            }
+            _ = await Starved.eventually { await pilot.isPaused }
             try? await Task.sleep(for: hold)
             meanwhile()
             await pilot.resume()
@@ -110,10 +108,7 @@ private struct SafetyRig {
         let pilot = pilot
         Task {
             for _ in 0..<times {
-                for _ in 0..<400 {
-                    if await pilot.isPaused { break }
-                    try? await Task.sleep(for: .milliseconds(5))
-                }
+                _ = await Starved.eventually { await pilot.isPaused }
                 try? await Task.sleep(for: hold)
                 await pilot.resume()
             }
@@ -227,11 +222,11 @@ private let finder = AppInfo(name: "Finder", bundleID: "com.apple.finder", pid: 
             _ = await run.value
             ended.set(true)
         }
-        for _ in 0..<200 where !ended.get() { try? await Task.sleep(for: .milliseconds(5)) }
+        _ = await Starved.eventually { ended.get() }
         #expect(ended.get(), "the stopped run ended")
         guard ended.get() else { return await pilot.stop() }
         if case .stopped = await run.value {} else { Issue.record("not stopped: \(await run.value)") }
-        try? await Task.sleep(for: .milliseconds(10))
+        await events.ended(after: 0)
         #expect(!events.get().contains(.state(.paused)))
         #expect(hands.actions.get().count == 1)
     }
@@ -255,7 +250,7 @@ private let finder = AppInfo(name: "Finder", bundleID: "com.apple.finder", pid: 
             _ = await run.value
             ended.set(true)
         }
-        for _ in 0..<200 where !ended.get() { try? await Task.sleep(for: .milliseconds(5)) }
+        _ = await Starved.eventually { ended.get() }
         #expect(ended.get(), "the stopped run ended")
         guard ended.get() else { return await pilot.stop() }
         #expect(hands.actions.get() == [pressed("cmd+b")], "nothing after Stop")
@@ -268,10 +263,7 @@ private let finder = AppInfo(name: "Finder", bundleID: "com.apple.finder", pid: 
         rig.hands.cuts.set([ActionInterrupted(partial: false)])
         let pilot = rig.pilot
         let run = Task { await pilot.run(request) }
-        for _ in 0..<400 {
-            if await pilot.isPaused { break }
-            try? await Task.sleep(for: .milliseconds(5))
-        }
+        _ = await Starved.eventually { await pilot.isPaused }
         try? await Task.sleep(for: .milliseconds(50))
         await pilot.stopThenPause()
         let ended = Locked(false)
@@ -279,7 +271,7 @@ private let finder = AppInfo(name: "Finder", bundleID: "com.apple.finder", pid: 
             _ = await run.value
             ended.set(true)
         }
-        for _ in 0..<200 where !ended.get() { try? await Task.sleep(for: .milliseconds(5)) }
+        _ = await Starved.eventually { ended.get() }
         #expect(ended.get(), "the stopped run ended")
         guard ended.get() else { return await pilot.stop() }
         #expect(rig.hands.actions.get() == [pressed("cmd+b")], "nothing after Stop")
@@ -296,10 +288,7 @@ private let finder = AppInfo(name: "Finder", bundleID: "com.apple.finder", pid: 
         rig.hands.cuts.set([ActionInterrupted(partial: true)])
         let pilot = rig.pilot
         Task {
-            for _ in 0..<400 {
-                if await pilot.isPaused { break }
-                try? await Task.sleep(for: .milliseconds(5))
-            }
+            _ = await Starved.eventually { await pilot.isPaused }
             await pilot.stop()
         }
         #expect(await rig.run(request) == .stopped("Stopped."))
@@ -310,10 +299,7 @@ private let finder = AppInfo(name: "Finder", bundleID: "com.apple.finder", pid: 
         early.hands.cuts.set([ActionInterrupted(partial: false)])
         let earlyPilot = early.pilot
         Task {
-            for _ in 0..<400 {
-                if await earlyPilot.isPaused { break }
-                try? await Task.sleep(for: .milliseconds(5))
-            }
+            _ = await Starved.eventually { await earlyPilot.isPaused }
             await earlyPilot.stop()
         }
         #expect(await early.run(request) == .stopped("Stopped. Nothing sent."))
@@ -441,6 +427,7 @@ private let finder = AppInfo(name: "Finder", bundleID: "com.apple.finder", pid: 
         ("cmd+option+delete", "com.apple.finder"), ("cmd+shift+option+delete", "com.apple.finder"),
         ("cmd+delete", "com.apple.finder"), ("cmd+shift+delete", "com.apple.finder"),
         ("cmd+shift+d", "com.apple.mail"), ("cmd+return", "com.microsoft.Outlook"),
+        ("cmd+shift+q", "com.apple.finder"), ("cmd+shift+option+q", "com.apple.TextEdit"),
     ])
     func deleteAndSendChordsAreReviewedWhateverThePlanSays(keys: String, app: String) async {
         let rig = SafetyRig(plans: [Plan(steps: [Step(kind: .key, keys: keys, risky: false)])])
@@ -961,7 +948,7 @@ private let finder = AppInfo(name: "Finder", bundleID: "com.apple.finder", pid: 
         rig.ax.windowFrame.set(CGRect(x: 100, y: 100, width: 800, height: 600))
         rig.ax.pointer.set(CGPoint(x: 700, y: 400))
         #expect(await rig.run(request) == .done(nil))
-        guard case .scroll(.down, let point?)? = rig.hands.actions.get().first, rig.hands.actions.get().count == 1 else {
+        guard case .scroll(.down, let point?, _)? = rig.hands.actions.get().first, rig.hands.actions.get().count == 1 else {
             Issue.record("not one scroll with a point: \(rig.hands.actions.get())")
             return
         }
@@ -1893,6 +1880,8 @@ private let finder = AppInfo(name: "Finder", bundleID: "com.apple.finder", pid: 
         afterType.ax.elements.set([button(1, "Send", CGRect(x: 480, y: 480, width: 40, height: 40))])
         #expect(await afterType.run(request) == .done(nil))
         #expect(afterType.guardian.modes.get() == [.explicit, .explicit], "both type and Send are explicit")
+        let hands = afterType.guardian.reviewHands.get()
+        #expect(hands.count == 2 && !hands.contains(nil), "and need a click: \(hands)")
         #expect(afterType.guardian.steps.get().last?.sensitiveFindings.map(\.label) == ["Card number (•••• 1111)"])
 
         // 2) Send chord (cmd+return) when the focused field already holds an IBAN.
@@ -1903,6 +1892,7 @@ private let finder = AppInfo(name: "Finder", bundleID: "com.apple.finder", pid: 
         ibanKey.guardian.answer.set(false)
         #expect(await ibanKey.run(request) == .stopped("Stopped. Nothing sent."))
         #expect(ibanKey.guardian.modes.get() == [.explicit])
+        #expect(ibanKey.guardian.reviewHands.get().first.flatMap(\.self) != nil)
         #expect(ibanKey.guardian.steps.get().first?.sensitiveFindings.map(\.label) == ["IBAN (EE•• •••• 5685)"])
         #expect(ibanKey.hands.actions.get().isEmpty)
 
@@ -1982,6 +1972,7 @@ private let finder = AppInfo(name: "Finder", bundleID: "com.apple.finder", pid: 
         let defaulted = SafetyRig(plans: [Plan(steps: [post])])
         #expect(await defaulted.run("post the update and stop") == .done(nil))
         #expect(defaulted.guardian.modes.get() == [.countdown(.seconds(5))])
+        #expect(defaulted.guardian.reviewHands.get() == [nil], "one the user can also approve by voice")
 
         // Setting explicit-always still forces explicit approval on first-plan non-sensitive steps.
         let explicit = SafetyRig(plans: [Plan(steps: [post])]) { $0.approval = .explicit }
@@ -1989,7 +1980,7 @@ private let finder = AppInfo(name: "Finder", bundleID: "com.apple.finder", pid: 
         #expect(explicit.guardian.modes.get() == [.explicit])
     }
 
-    @Test func replanSensitiveAppsAndMultiDeleteForceExplicitWithDefaultCountdown() async {
+    @Test func aReplanCountsDownByDefaultWhileSensitiveAppsAndMultiDeletesStayExplicit() async {
         // Routine re-plan risky step still goes through the Guard and honors default 5 s countdown.
         let replan = SafetyRig(reflexes: ScriptedReflexes { ask, obs, _ in
             ask.target == "the Missing button" ? .found(obs, x: 0.5, y: 0.5, visible: 0.1) : .found(obs, x: 0.5, y: 0.5, done: nil)
@@ -2012,6 +2003,7 @@ private let finder = AppInfo(name: "Finder", bundleID: "com.apple.finder", pid: 
             rig.ax.front.set(app)
             _ = await rig.run("click Continue and finish")
             #expect(rig.guardian.modes.get() == [.explicit], "\(app.name)")
+            #expect(rig.guardian.reviewHands.get() == [.sensitiveApp], "\(app.name): never approved by voice")
         }
 
         // Multi-item delete stays explicit with default settings.
@@ -2021,6 +2013,7 @@ private let finder = AppInfo(name: "Finder", bundleID: "com.apple.finder", pid: 
         multiDelete.access.selected.set(4)
         _ = await multiDelete.run("delete the selected files and finish")
         #expect(multiDelete.guardian.modes.get() == [.explicit])
+        #expect(multiDelete.guardian.reviewHands.get() == [.severalItems])
     }
 
     @Test func paymentControlsAndPaymentPagesAlwaysForceExplicitApproval() async {
@@ -2032,6 +2025,7 @@ private let finder = AppInfo(name: "Finder", bundleID: "com.apple.finder", pid: 
             rig.ax.elements.set([button(1, label, CGRect(x: 460, y: 480, width: 120, height: 40))])
             _ = await rig.run("finish the purchase and tell me")
             #expect(rig.guardian.modes.get() == [.explicit], "\(label)")
+            #expect(rig.guardian.reviewHands.get() == [.payment], "\(label): paying is never approved by voice")
         }
 
         // Generic "Confirm" button on a payment page (window title "Checkout" or Total + price elements) forces explicit.
@@ -2042,6 +2036,7 @@ private let finder = AppInfo(name: "Finder", bundleID: "com.apple.finder", pid: 
         byWindow.ax.elements.set([button(1, "Confirm", CGRect(x: 460, y: 480, width: 100, height: 40))])
         _ = await byWindow.run("confirm the order and tell me")
         #expect(byWindow.guardian.modes.get() == [.explicit])
+        #expect(byWindow.guardian.reviewHands.get() == [.payment])
 
         let byElements = SafetyRig(plans: [Plan(steps: [Step(kind: .click, target: "the Continue button")])])
         byElements.eyes.app.set(Self.safari)
@@ -2054,6 +2049,7 @@ private let finder = AppInfo(name: "Finder", bundleID: "com.apple.finder", pid: 
         ])
         _ = await byElements.run("continue on the checkout page and tell me")
         #expect(byElements.guardian.modes.get() == [.explicit])
+        #expect(byElements.guardian.reviewHands.get() == [.payment])
 
         // Pressing Return on a checkout page also forces explicit approval.
         let returnPay = SafetyRig(plans: [Plan(steps: [Step(kind: .key, keys: "return")])])
@@ -2062,6 +2058,7 @@ private let finder = AppInfo(name: "Finder", bundleID: "com.apple.finder", pid: 
         returnPay.ax.windowTitle.set("Payment — Acme Store")
         _ = await returnPay.run("submit the payment form and tell me")
         #expect(returnPay.guardian.modes.get() == [.explicit])
+        #expect(returnPay.guardian.reviewHands.get() == [.payment])
 
         // Non-payment controls on a checkout page (e.g. Remove item) don't false-positive as payments.
         let remove = SafetyRig(plans: [Plan(steps: [Step(kind: .click, target: "the Remove button", risky: true)])])
@@ -2170,5 +2167,44 @@ private let finder = AppInfo(name: "Finder", bundleID: "com.apple.finder", pid: 
         #expect(await swapped.run("email Anna and send it") == .stopped("Stopped. Nothing sent."))
         #expect(swapped.guardian.modes.get() == [.countdown(.seconds(5)), .explicit])
         #expect(swapped.hands.actions.get().isEmpty)
+    }
+}
+
+/// Why a card's OK has to be a click (`ReviewHand`): what the app keeps from being approved by voice.
+@Suite struct ReviewHandTests {
+    private let post = Step(kind: .click, target: "the Post button", risky: true)
+
+    @Test func everythingAskedForByAnAgentOrAScheduleNeedsAClick() async {
+        for (origin, hand) in [(RequestOrigin.typed, ReviewHand?.none), (.pushToTalk, nil), (.openMic, nil), (.cli, nil),
+                               (.agent, .askedForYou), (.later, .askedForYou), (.laterOverheard, .askedForYou)] {
+            let rig = PilotRig(reflexes: readyReflexes(), plans: [Plan(steps: [post])])
+            _ = await rig.run("post the update and stop", origin: origin)
+            #expect(rig.guardian.reviewHands.get() == [hand], "\(origin)")
+        }
+    }
+
+    @Test func aSensitiveAppsCardNeedsAClickAndAnOrdinaryOneDoesnt() async {
+        let ordinary = PilotRig(reflexes: readyReflexes(), plans: [Plan(steps: [post])])
+        _ = await ordinary.run("post the update and stop")
+        #expect(ordinary.guardian.reviewHands.get() == [nil])
+        let terminal = AppInfo(name: "Terminal", bundleID: "com.apple.Terminal", pid: 5)
+        let sensitive = PilotRig(reflexes: readyReflexes(), plans: [Plan(steps: [post])])
+        sensitive.eyes.app.set(terminal)
+        sensitive.ax.front.set(terminal)
+        _ = await sensitive.run("post the update and stop")
+        #expect(sensitive.guardian.reviewHands.get() == [.sensitiveApp])
+    }
+
+    @Test func aGuardThatDoesntKnowAboutHandsIsStillAsked() async {
+        struct Plain: ActionGuard {
+            let asked = Locked(0)
+            func confirm(_ step: Step, mode: ConfirmMode) async -> Bool {
+                asked.mutate { $0 += 1 }
+                return true
+            }
+        }
+        let plain = Plain()
+        #expect(await plain.confirm(post, mode: .explicit, hand: .payment))
+        #expect(plain.asked.get() == 1)
     }
 }

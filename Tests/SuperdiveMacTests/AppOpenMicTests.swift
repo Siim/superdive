@@ -243,18 +243,12 @@ import SuperdiveCore
         #expect(request(running: false, review: true) == .newTask)
     }
 
-    @Test func onlyATaskThatEndedByItselfIsCarriedOn() {
-        #expect(VoiceRouting.endedOnItsOwn(.done("Done."), stopping: false))
-        #expect(VoiceRouting.endedOnItsOwn(.failed("No such app."), stopping: false))
-        #expect(!VoiceRouting.endedOnItsOwn(.stopped("Stopped. Nothing sent."), stopping: false),
-                "a declined review stops the run: the user ended it")
-        #expect(!VoiceRouting.endedOnItsOwn(.done("Done."), stopping: true), "Stop")
-        #expect(!VoiceRouting.endedOnItsOwn(nil, stopping: true))
+    @Test func aDeclinedSendDoesNotRunAgain() {
         var spoken = SpokenInput()
         let start = ContinuousClock.now
-        spoken.taskEnded(at: start, stopped: !VoiceRouting.endedOnItsOwn(.stopped("Stopped."), stopping: false))
-        #expect(!spoken.continues("and then we'll go over the numbers", wasCorrection: false, at: start + .seconds(2)),
-                "a declined send doesn't run again")
+        // A declined review stops the run: the user ended it. Which others can be carried on: `AppSpokenRouterTests`.
+        spoken.taskEnded(at: start, stopped: !VoiceRouting.canContinue(after: .stopped("Stopped."), stopping: false))
+        #expect(!spoken.continues("and then we'll go over the numbers", wasCorrection: false, at: start + .seconds(2)))
     }
 
     @Test func pushToTalkRunsWhatWasSaid() {
@@ -289,6 +283,17 @@ import SuperdiveCore
         #expect(VoiceRouting.secondaryLanguages(primarySetting: "et", secondarySetting: "", preferred: ["et-EE"]).isEmpty)
         #expect(VoiceRouting.secondaryLanguages(primarySetting: "et", secondarySetting: "   ", preferred: ["et-EE"]).isEmpty)
         #expect(VoiceRouting.secondaryLanguages(primarySetting: "et", secondarySetting: "auto", preferred: ["et-EE"]).isEmpty)
+    }
+
+    @Test func pushToTalkWaitsLongerForAPauseThanTheOpenMic() {
+        func config(_ staysOpen: Bool) -> ScribeConfig {
+            VoiceRouting.micConfig(staysOpen: staysOpen, model: ServiceSettings().scribeModel, primarySetting: "et",
+                                   secondarySetting: "en", preferred: ["en"])
+        }
+        #expect(config(true).vadSilenceThresholdSecs == 1.15 && config(false).vadSilenceThresholdSecs == 1.5)
+        var same = config(false)
+        same.vadSilenceThresholdSecs = 1.15
+        #expect(same == config(true), "and nothing else")
     }
 
     @Test func openMicConfigUsesV3LiveMultilingualRulesAndProtectsV2() {
@@ -418,10 +423,7 @@ import SuperdiveCore
 
 @MainActor
 private func until(_ condition: () -> Bool) async {
-    for _ in 0..<200 {
-        if condition() { return }
-        try? await Task.sleep(for: .milliseconds(5))
-    }
+    _ = await Starved.eventually(condition)
 }
 
 @MainActor
@@ -431,7 +433,7 @@ private func until(_ condition: () -> Bool) async {
     let store: SettingsStore
 
     init() {
-        store = SettingsStore(defaults: UserDefaults(suiteName: "superdive.tests.openmic.\(UUID().uuidString)")!)
+        store = SettingsStore(defaults: MemoryDefaults(suiteName: "superdive.tests.openmic.\(UUID().uuidString)")!)
         store.app.voiceMode = .openMic
         hud = HUDModel(session: session, settings: store)
         hud.endTyping = { [session] restore in session.calls.append("endTyping \(restore)") }
@@ -562,6 +564,7 @@ private func until(_ condition: () -> Bool) async {
         #expect(session.calls == ["startListening"])
         hud.talkReleased(at: start + .milliseconds(900))
         #expect(session.calls == ["startListening", "stopListening"], "held while speaking: letting go sends")
+        #expect(session.holds == [true], "nothing else ends the request while the key is down")
     }
 
     @Test func pushToTalksQuickTapStillToggles() {
@@ -571,6 +574,7 @@ private func until(_ condition: () -> Bool) async {
         hud.talkPressed(at: start)
         hud.talkReleased(at: start + .milliseconds(120))
         #expect(session.calls == ["startListening"], "a tap leaves the mic open")
+        #expect(session.holds == [true, false], "and the request to end by itself")
         hud.talkPressed(at: start + .seconds(3))
         #expect(session.calls == ["startListening", "stopListening"], "the second press sends at once")
         hud.talkReleased(at: start + .seconds(4))
@@ -593,7 +597,7 @@ private func until(_ condition: () -> Bool) async {
         session.micStaysOpen = false
         let start = ContinuousClock.now
         hud.talkPressed(at: start)
-        session.micLive = false // Scribe committed the sentence while Talk was held (or Escape twice dropped it)
+        session.micLive = false // Escape twice dropped it
         hud.talkReleased(at: start + .seconds(2))
         #expect(session.calls == ["startListening"])
     }
@@ -604,6 +608,7 @@ private func until(_ condition: () -> Bool) async {
         #expect(session.calls == ["unmute"])
         hud.talkReleased(at: start + .seconds(2))
         #expect(session.calls == ["unmute"], "a long press still only unmutes")
+        #expect(!session.holds.contains(true))
     }
 
     @Test func talkFromTheFieldSwitchesToVoice() {
@@ -626,6 +631,21 @@ private func until(_ condition: () -> Bool) async {
         handBack?("reply to Anna that I'll be 10 minutes late")
         hud.beginComposing()
         #expect(hud.draft == "reply to Anna that I'll be 10 minutes late", "nothing the user typed is lost")
+    }
+
+    /// The card shows what to say until something is said: words typed before aren't.
+    @Test func whatWasTypedDoesNotHideWhatToSayToACard() {
+        session.reviewRequest = 1
+        let send = Step(kind: .key, keys: "return", risky: true)
+        for event in [PilotEvent.state(.routing), .state(.acting), .confirm(send), .state(.confirming)] { hud.apply(event) }
+        session.micLive = true
+        let hint = hud.reviewVoiceLine
+        #expect(hint?.contains("Say") == true)
+        session.carried = "and then tell Anna"
+        session.partialTranscript = "and then tell Anna"
+        #expect(hud.reviewVoiceLine == hint)
+        session.partialTranscript = "and then tell Anna send"
+        #expect(hud.reviewVoiceLine == "“and then tell Anna send”")
     }
 
     @Test func commandDDoesNothingWhenNeitherTypingNorListening() {
@@ -672,14 +692,38 @@ private func until(_ condition: () -> Bool) async {
         #expect(VoiceRouting.planAhead("open Safari and go", mode: .pushToTalk) == .plan("open Safari and go"))
     }
 
-    @Test func aSentenceJevCouldntAnswerForRunsOnlyWithoutAKey() {
+    @Test func aSentenceJevCouldntAnswerForNeverRuns() {
         let context = AddressContext(utterance: "Press command W")
-        #expect(!VoiceRouting.runsChecked(probability: nil, hasJev: true, context: context),
-                "a Jev blip doesn't let a video act")
-        #expect(VoiceRouting.runsChecked(probability: nil, hasJev: false, context: context),
-                "with no key the task says what is missing")
-        #expect(VoiceRouting.runsChecked(probability: 0.9, hasJev: true, context: context))
-        #expect(!VoiceRouting.runsChecked(probability: 0.4, hasJev: true, context: context))
+        #expect(!VoiceRouting.runsChecked(probability: nil, context: context), "a Jev blip doesn't let a video act")
+        #expect(VoiceRouting.runsChecked(probability: 0.9, context: context))
+        #expect(!VoiceRouting.runsChecked(probability: 0.4, context: context))
+    }
+
+    /// Without a Jev key only what directly follows an answer or a question runs without the name.
+    @Test func withNobodyToAskOnlyAFollowUpToWhatWasJustShownRuns() {
+        let context = AddressContext(utterance: "and in Fahrenheit")
+        func runs(_ answer: String?, after seconds: Double, _ context: AddressContext) -> Bool {
+            VoiceRouting.runsUnjudged(lastAnswer: answer.map { ($0, start) }, at: start + .seconds(seconds), context: context)
+        }
+        #expect(!runs(nil, after: 0, context), "nothing was shown")
+        #expect(runs("It is 21 degrees.", after: 0, context))
+        #expect(runs("It is 21 degrees.", after: 10, context))
+        #expect(!runs("It is 21 degrees.", after: 10.5, context))
+        #expect(runs("Which Anna do you mean?", after: 20, context), "a question waits longer for its reply")
+        #expect(!runs("Which Anna do you mean?", after: 20.5, context))
+
+        var onACall = context
+        onACall.inCall = true
+        #expect(!runs("Which Anna do you mean?", after: 1, onACall), "on a call the reply may be for the others")
+        let zoom = AddressContext(utterance: "and in Fahrenheit", frontmostApp: "zoom.us", frontmostBundleID: "us.zoom.xos")
+        #expect(!runs("Which Anna do you mean?", after: 1, zoom))
+
+        for question in ["Which Anna?", "Kas saadan ära? ", "Did you mean \"Anna Tamm?\"", "Send it now?)", "**Which one?**"] {
+            #expect(VoiceRouting.asksBack(question), "\(question)")
+        }
+        for answer in ["Done.", "Is it done? Yes.", "", "?!", "It asked: which one"] {
+            #expect(!VoiceRouting.asksBack(answer), "\(answer)")
+        }
     }
 
     @Test func aCancelledCheckRunsNothing() {
@@ -810,12 +854,7 @@ private actor KeytermSocketRecorder {
 
 @Suite struct EarsDynamicKeytermsTests {
     private func waitUntil(_ condition: () async -> Bool) async -> Bool {
-        let deadline = ContinuousClock.now + Starved.patience
-        while ContinuousClock.now < deadline {
-            if await condition() { return true }
-            try? await Task.sleep(for: .milliseconds(10))
-        }
-        return await condition()
+        await Starved.eventually(condition)
     }
 
     @Test func updateKeytermsReplacesUnusedSpareAndAppliesToReconnect() async throws {
@@ -893,17 +932,12 @@ private struct SpeechStartNoApps: AppCatalog {
 @MainActor
 @Suite struct Wave2BOpenMicRegressionTests {
     private func waitUntil(_ condition: () async -> Bool) async -> Bool {
-        let deadline = ContinuousClock.now + Starved.patience
-        while ContinuousClock.now < deadline {
-            if await condition() { return true }
-            try? await Task.sleep(for: .milliseconds(5))
-        }
-        return await condition()
+        await Starved.eventually(condition)
     }
 
     @Test func listenerOnSpeechStartFiresOnArmedToStreamingTransition() async throws {
         let suite = "superdive.tests.wave2b.speechstart.\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suite))
+        let defaults = try #require(MemoryDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
 
         let settings = SettingsStore(defaults: defaults)
@@ -913,7 +947,7 @@ private struct SpeechStartNoApps: AppCatalog {
         let ears = Ears(microphone: mic, computer: SpeechStartTestMic()) { config in
             KeytermTestSocket(config: config)
         }
-        let listener = Listener(ears: ears, keys: keys, settings: settings, apps: SpeechStartNoApps())
+        let listener = Listener(ears: ears, keys: keys, settings: settings, apps: SpeechStartNoApps(), signals: .quiet)
         var speechStarts = 0
         listener.onSpeechStart = { speechStarts += 1 }
 

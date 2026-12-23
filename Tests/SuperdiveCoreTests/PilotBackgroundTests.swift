@@ -109,6 +109,18 @@ private final class DefaultForegroundGuard: ActionGuard, @unchecked Sendable {
     }
 }
 
+/// What Accessibility says of the command `path` names, in the third menu of the bar.
+private func menuCommand(_ path: String, in app: AppInfo, keys: String? = nil, bar: Int = 3, enabled: Bool = true, key: Bool = true,
+                         checked: Bool = false) -> FoundMenuCommand {
+    FoundMenuCommand(
+        element: UIElement(id: 3, role: "AXMenuItem", label: path, frame: .zero, actions: ["AXPress"], isEnabled: enabled,
+                           ownerBundleID: app.bundleID),
+        command: MenuCommand(path: MenuPath.parse(path) ?? [], enabled: enabled, barIndex: bar,
+                             keyEquivalent: keys.flatMap(KeyChord.init(parsing:))),
+        inKeyWindow: key, isChecked: checked
+    )
+}
+
 /// Fake `Stage` backed by separate foreground and background port sets.
 private final class FakeStage: Stage, @unchecked Sendable {
     let targets = Locked<[String: TargetWindow]>([
@@ -129,6 +141,8 @@ private final class FakeStage: Stage, @unchecked Sendable {
         "com.apple.mail": .appKit,
         "com.google.Chrome": .chromium,
     ])
+    /// What a window's own content makes of its app, by window ID.
+    let windowClasses = Locked<[UInt32: AppClass]>([:])
     let userPIDList = Locked<Set<Int32>>([testApp.pid])
     let bringForwardResult = Locked(true)
     let broughtForward = Locked<[TargetWindow]>([])
@@ -154,6 +168,11 @@ private final class FakeStage: Stage, @unchecked Sendable {
     func appClass(of app: AppInfo) async -> AppClass {
         if let bundleID = app.bundleID, let known = classes.get()[bundleID] { return known }
         return .appKit
+    }
+
+    func appClass(in target: TargetWindow) async -> AppClass {
+        if let known = windowClasses.get()[target.windowID] { return known }
+        return await appClass(of: target.app)
     }
 
     func ports(for venue: Venue) -> VenuePorts {
@@ -186,6 +205,7 @@ private struct BackgroundRig {
     let bgEyes = BackgroundEyes()
     let bgAx = FakeAccessibility()
     let bgHands = BackgroundScriptedHands()
+    let mac = FakeMac()
 
     let reflexes: ScriptedReflexes
     let brain: ScriptedBrain
@@ -194,7 +214,7 @@ private struct BackgroundRig {
     let pilot: Pilot
     let events = Locked<[PilotEvent]>([])
 
-    init(reflexes: ScriptedReflexes = ScriptedReflexes(), plans: [Plan] = [],
+    init(reflexes: ScriptedReflexes = ScriptedReflexes(), plans: [Plan] = [], brain customBrain: (any Brain)? = nil,
          backgroundMode: Bool = true, useStage: Bool = true, guardian customGuard: (any ActionGuard)? = nil,
          configure: (inout PilotSettings) -> Void = { _ in }) {
         self.reflexes = reflexes
@@ -222,8 +242,8 @@ private struct BackgroundRig {
         settings.backgroundMode = backgroundMode
         configure(&settings)
         let ports = PilotPorts(
-            eyes: fgEyes, accessibility: fgAx, reflexes: reflexes, brain: brain, hands: fgHands,
-            guardian: customGuard ?? guardian, apps: BackgroundApps(), stage: useStage ? stage : nil
+            eyes: fgEyes, accessibility: fgAx, reflexes: reflexes, brain: customBrain ?? brain, hands: fgHands,
+            guardian: customGuard ?? guardian, apps: BackgroundApps(), stage: useStage ? stage : nil, mac: mac
         )
         pilot = Pilot(ports: ports, settings: settings)
         let events = self.events
@@ -231,10 +251,15 @@ private struct BackgroundRig {
         Task { for await event in stream { events.mutate { $0.append(event) } } }
     }
 
-    func run(_ request: String) async -> Outcome {
-        let outcome = await pilot.run(request)
-        try? await Task.sleep(for: .milliseconds(15))
+    func run(_ request: String, origin: RequestOrigin = .openMic, agent: AgentScope? = nil) async -> Outcome {
+        let before = events.get().count
+        let outcome = await pilot.run(request, origin: origin, agent: agent)
+        await events.ended(after: before)
         return outcome
+    }
+
+    var drawings: [OverlayDrawing] {
+        events.get().compactMap { if case .drawing(let drawing) = $0 { drawing } else { nil } }
     }
 
     var venues: [Venue] {
@@ -340,8 +365,7 @@ private func clickAndDoneReflexes(risk: Double = 0.05) -> ScriptedReflexes {
     }
 
     @Test func backgroundMenuCommandEmitsMenuCursorAndNeverRefires() async {
-        let menuItem = UIElement(id: 3, role: "AXMenuItem", label: "View > RPN Mode", frame: .zero,
-                                 actions: ["AXPress"], isEnabled: true, ownerBundleID: calcApp.bundleID)
+        let menuItem = menuCommand("View > RPN Mode", in: calcApp)
         let rig = BackgroundRig(
             reflexes: ScriptedReflexes { _, obs, _ in .done(obs, 0.1) },
             plans: [
@@ -350,10 +374,10 @@ private func clickAndDoneReflexes(risk: Double = 0.05) -> ScriptedReflexes {
             ],
             configure: { $0.maxReplans = 1 }
         )
-        rig.bgAx.labelledAnswer.set { target, _ in target == "View > RPN Mode" ? [menuItem] : [] }
+        rig.bgAx.menuAnswer.set { $0 == ["View", "RPN Mode"] ? menuItem : nil }
 
         _ = await rig.run("in Calculator switch to RPN mode")
-        #expect(rig.bgHands.actions.get() == [.press(menuItem, clickIfFails: false)],
+        #expect(rig.bgHands.actions.get() == [.press(menuItem.element, clickIfFails: false)],
                 "menu command fires once and never re-fires")
         #expect(rig.cursors.count == 1)
         #expect(rig.cursors[0].gesture == .menu)
@@ -393,6 +417,18 @@ private func clickAndDoneReflexes(risk: Double = 0.05) -> ScriptedReflexes {
         }
     }
 
+    /// A page would open over the user's windows, so a task behind them asks first.
+    @Test func aPageTheBrainOpensAsksBeforeItComesInFront() async {
+        for allowed in [true, false] {
+            let rig = BackgroundRig(reflexes: ScriptedReflexes { _, observation, _ in .done(observation) },
+                                    plans: [Plan(steps: [Step(kind: .mac, text: "open https://example.com")])])
+            rig.guardian.foregroundAnswers.set([allowed])
+            _ = await rig.run("in Calculator compute the total and open example.com")
+            #expect(rig.guardian.foregroundAsks.get().map(\.reason) == [BackgroundPolicy.Reason.openApp])
+            #expect(rig.mac.specs == (allowed ? ["open https://example.com"] : []))
+        }
+    }
+
     @Test func handsThrowingNeedsForegroundAsksAllowForegroundAndSwitchesOnApprove() async {
         let key7 = UIElement(id: 7, role: "AXButton", label: "7",
                              frame: CGRect(x: 340, y: 310, width: 40, height: 40),
@@ -416,6 +452,34 @@ private func clickAndDoneReflexes(risk: Double = 0.05) -> ScriptedReflexes {
         #expect(rig.stage.broughtForward.get() == [calcWindow])
         #expect(rig.venues == [.background(calcWindow), .foreground])
         #expect(rig.fgHands.actions.get().count == 1)
+    }
+
+    /// The app took the keyboard during a step (`FocusStolen`): the step may have landed, so it is neither tried again nor
+    /// asked about, and the user reads what happened as it is.
+    @Test func anErrorThatEndsTheTaskShowsItsOwnMessageAndNothingIsTriedAgain() async {
+        struct KeyboardTaken: TaskEnding {
+            var endingMessage: String { "Calculator took your keyboard. The task stopped there." }
+        }
+        let key7 = UIElement(id: 7, role: "AXButton", label: "7", frame: CGRect(x: 340, y: 310, width: 40, height: 40),
+                             actions: ["AXPress"], ownerBundleID: calcApp.bundleID)
+        let rig = BackgroundRig(reflexes: clickAndDoneReflexes(), plans: [
+            Plan(steps: [Step(kind: .click, target: "the 7 key", doneWhen: "7 is shown")]),
+            Plan(steps: [Step(kind: .click, target: "the 7 key", doneWhen: "7 is shown")]),
+        ])
+        rig.bgAx.elements.set([key7])
+        rig.bgHands.errors.set([KeyboardTaken()])
+        #expect(await rig.run("in Calculator press 7") == .failed("Calculator took your keyboard. The task stopped there."))
+        #expect(rig.bgHands.actions.get().count == 1)
+        #expect(rig.guardian.foregroundAsks.get().isEmpty)
+        #expect(rig.brain.requests.get().count == 1)
+    }
+
+    /// The class is asked for with the window: one that shows nothing readable stays in front.
+    @Test func anAppWhoseWindowShowsNothingReadableStaysInFront() async {
+        let rig = BackgroundRig(reflexes: clickAndDoneReflexes(), plans: [Plan(reply: "Done.", steps: [])])
+        rig.stage.windowClasses.set([calcWindow.windowID: .opaque])
+        _ = await rig.run("in Calculator press 7")
+        #expect(rig.venues == [.foreground])
     }
 
     @Test func declineAllowForegroundReplansOnceWithAlternativeAndSucceedsInBackground() async {
@@ -590,6 +654,7 @@ private func clickAndDoneReflexes(risk: Double = 0.05) -> ScriptedReflexes {
         #expect(prompt.contains("drags"))
         #expect(prompt.contains("right-clicks"))
         #expect(prompt.contains("opening menus"))
+        #expect(prompt.contains("drawings"))
         #expect(prompt.contains("document menu commands"))
         #expect(prompt.contains("Prefer Accessibility-friendly clicks"))
 
@@ -685,11 +750,13 @@ private func clickAndDoneReflexes(risk: Double = 0.05) -> ScriptedReflexes {
         }
     }
 
-    @Test func alwaysInFrontAppsStayForeground() async {
+    /// However the user wrote it in Settings: macOS ignores the case of a bundle ID too.
+    @Test(arguments: ["com.apple.calculator", "com.apple.Calculator", " Calculator ", "CALCULATOR", "com.Apple"])
+    func alwaysInFrontAppsStayForeground(entry: String) async {
         let rig = BackgroundRig(
             reflexes: clickAndDoneReflexes(),
             plans: [Plan(reply: "Done.", steps: [Step(kind: .click, target: "the 7 key", doneWhen: "7 shows")])],
-            configure: { $0.alwaysInFrontApps = ["com.apple.calculator"] }
+            configure: { $0.alwaysInFrontApps = [entry] }
         )
         rig.fgAx.elements.set([button(1, "7", CGRect(x: 480, y: 480, width: 40, height: 40))])
 
@@ -870,6 +937,49 @@ private func clickAndDoneReflexes(risk: Double = 0.05) -> ScriptedReflexes {
         #expect(rig.stage.broughtForward.get().isEmpty)
     }
 
+    /// Behind the windows only one of the two can be seen, whichever of them the Router names. What the words name twice, or
+    /// one app alone, still goes there.
+    @Test(arguments: [
+        ("copy the total from Calculator to Notes", "Calculator", false), ("copy the total from Calculator to Notes", "Notes", false),
+        ("copy the total from calculator to notes", "Calculator", false),
+        ("kopeeri summa Kalkulaatorist Notesisse", "Calculator", false), ("kopeeri summa Kalkulaatorist Notesisse", "Notes", false),
+        ("tõsta kalkulaatorist summa märkmetesse", "Calculator", false), ("send the total from Calculator", "Notes", false),
+        // Whatever the verb, the order and the capital letters.
+        ("write the total from Calculator to Notes", "Calculator", false), ("in Notes write the total from Calculator", "Calculator", false),
+        ("copy to notes the total from calculator", "Calculator", false), ("copy the email from mail to notes", "Mail", false),
+        ("use Calculator to add up the list in Notes", "Notes", false), ("open Calculator to copy the total to Notes", "Notes", false),
+        ("kirjuta summa kalkulaatorist märkmetesse", "Calculator", false), ("too Notesist tekst Maili", "Notes", false), ("vii Safarist link Notesisse", "Safari", false),
+        // A folder with an app's name is in the app.
+        ("move the email to the Notes folder", "Mail", true), ("vii kiri kausta Notes", "Mail", true), ("lisa Maili aadress Annale", "Notes", true), ("kirjuta märkmetesse nimekiri", "Notes", true),
+        ("add the total to Notes", "Notes", true), ("lisa Notesisse summa", "Notes", true), ("copy the total from Calculator", "Calculator", true),
+        ("find the email from Safari", "Mail", true),
+    ])
+    func aRequestThatTakesFromOneAppToAnotherStaysInFront(request: String, routed: String, behind: Bool) async {
+        let reflexes = clickAndDoneReflexes()
+        reflexes.routeResult.set(Route(intent: .task, probability: 0.95, confidence: 0.95, app: routed, appProbability: 0.95, single: 0.1))
+        let rig = BackgroundRig(reflexes: reflexes, plans: [Plan(reply: "Done.", steps: [])])
+        #expect(await rig.run(request) == .done("Done."))
+        #expect(rig.venues.contains { $0 != .foreground } == behind)
+        #expect(rig.brain.requests.get().map { $0.observation?.frame.displayFrame == testDisplay } == [!behind])
+    }
+
+    /// It runs in front whatever the Router says, so the Brain needn't wait for it.
+    @Test(arguments: ["copy the total from Calculator to Notes", "kopeeri summa Kalkulaatorist Notesisse"])
+    func aRequestThatNamesTwoAppsStartsPlanningAtOnce(request: String) async {
+        let routerRelease = Gate(), brainStarted = Gate()
+        let reflexes = clickAndDoneReflexes()
+        reflexes.routeHandler.set { _, _ in
+            await routerRelease.wait()
+            return Route(intent: .task, probability: 0.95, confidence: 0.95, app: "Calculator", appProbability: 0.95, single: 0.1)
+        }
+        let rig = BackgroundRig(reflexes: reflexes, brain: StreamingBrain([[.mark(brainStarted), .end(reply: "Done.")]]))
+        let running = Task { await rig.run(request) }
+        #expect(await Starved.eventually { brainStarted.isOpen })
+        routerRelease.open()
+        #expect(await running.value == .done("Done."))
+        #expect(rig.venues == [.foreground])
+    }
+
     // MARK: 11. Additional edge cases (Pilot.init override, Policy-blocked keys/controls, bringForward false, risky key preview)
 
     @Test func pilotInitBackgroundModeOverrideEnablesBackgroundVenue() async {
@@ -1020,5 +1130,370 @@ private func clickAndDoneReflexes(risk: Double = 0.05) -> ScriptedReflexes {
         let outcome = await rig.run("in Mail send message")
         #expect(rig.bgHands.actions.get().count == 1, "Send was fired once and never repeated")
         #expect(outcome == .stopped("Stopped."), "after risky OutcomeUnknown, stopped must NOT say 'Nothing sent.'")
+    }
+
+    // MARK: 12. Drawing
+
+    /// A drawing goes on the screen, where the user's own windows lie over the covered one.
+    @Test func aDrawingAsksForTheAppInFrontAndIsNeverPutOverTheUsersWindows() async {
+        let circle = Step(kind: .draw, target: "the 7 key", shape: .circle, label: "Here")
+        let front = button(1, "7", CGRect(x: 480, y: 480, width: 40, height: 40))
+        for allowed in [true, false] {
+            let rig = BackgroundRig(reflexes: clickAndDoneReflexes(), plans: [Plan(steps: [circle])])
+            rig.fgAx.elements.set([front])
+            rig.bgAx.elements.set([button(1, "7", CGRect(x: 340, y: 310, width: 40, height: 40))])
+            rig.guardian.foregroundAnswers.set([allowed])
+            _ = await rig.run("in Calculator circle the 7 key")
+            #expect(rig.guardian.foregroundAsks.get().map(\.reason) == [BackgroundPolicy.Reason.draw])
+            #expect(rig.stage.broughtForward.get() == (allowed ? [calcWindow] : []))
+            #expect(rig.drawings.map(\.geometry) == (allowed ? [.rect(front.frame)] : []))
+        }
+    }
+
+    // MARK: 13. Never ask (fully automatic)
+
+    /// The user's own task comes forward and goes on with no card. One nobody may be watching asks all the same.
+    @Test func withNeverAskOnlyTheUsersOwnTaskComesForwardWithoutACard() async {
+        let plan = Plan(steps: [Step(kind: .rightClick, target: "the display", doneWhen: "the menu shows")])
+        for origin in [RequestOrigin.typed, .pushToTalk, .openMic, .cli] {
+            let rig = BackgroundRig(reflexes: clickAndDoneReflexes(), plans: [plan]) { $0.approval = .automatic }
+            rig.fgAx.elements.set([button(1, "Display", CGRect(x: 480, y: 480, width: 40, height: 40))])
+            _ = await rig.run("in Calculator copy the display", origin: origin)
+            #expect(rig.guardian.foregroundAsks.get().isEmpty, "\(origin)")
+            #expect(rig.stage.broughtForward.get() == [calcWindow], "\(origin)")
+            #expect(rig.fgHands.actions.get().count == 1 && rig.bgHands.actions.get().isEmpty, "\(origin)")
+        }
+        for origin in [RequestOrigin.later, .agent] {
+            let rig = BackgroundRig(reflexes: clickAndDoneReflexes(), plans: [plan]) { $0.approval = .automatic }
+            _ = await rig.run("in Calculator copy the display", origin: origin,
+                              agent: origin == .agent ? AgentScope(app: calcApp) : nil)
+            #expect(rig.guardian.foregroundAsks.get().map(\.reason) == [BackgroundPolicy.Reason.rightClick], "\(origin)")
+            #expect(rig.stage.broughtForward.get().isEmpty, "\(origin)")
+            #expect(rig.fgHands.actions.get().isEmpty && rig.bgHands.actions.get().isEmpty, "\(origin)")
+        }
+    }
+
+    @Test func withNeverAskOnlyTheUsersOwnRiskyStepRunsBehindWithoutACard() async {
+        let delete = UIElement(id: 9, role: "AXButton", label: "Delete", frame: CGRect(x: 340, y: 310, width: 40, height: 40),
+                               actions: ["AXPress"], ownerBundleID: notesApp.bundleID)
+        for origin in [RequestOrigin.typed, .pushToTalk, .openMic, .cli, .later, .agent] {
+            let rig = BackgroundRig(reflexes: clickAndDoneReflexes(risk: 0.9), plans: [
+                Plan(steps: [Step(kind: .click, target: "the Delete button", doneWhen: "deleted", risky: true)]),
+            ]) { $0.approval = .automatic }
+            rig.bgAx.front.set(notesApp)
+            rig.bgEyes.app.set(notesApp)
+            rig.bgAx.elements.set([delete])
+            rig.guardian.confirmAnswer.set(false)
+            _ = await rig.run("in Notes delete the draft", origin: origin, agent: origin == .agent ? AgentScope(app: notesApp) : nil)
+            #expect(rig.venues == [.background(notesWindow)], "\(origin)")
+            #expect(rig.guardian.confirmModes.get() == (origin.alwaysAsks ? [.explicit] : []), "\(origin)")
+            #expect(rig.bgHands.actions.get().count == (origin.alwaysAsks ? 0 : 1), "\(origin)")
+        }
+    }
+
+    // MARK: 14. A press is never made twice
+
+    /// Accessibility said the press went through, so it may have worked although nothing shows.
+    @Test func aPressWhoseEffectDoesNotShowIsNotMadeAgain() async {
+        let key7 = UIElement(id: 7, role: "AXButton", label: "7", frame: CGRect(x: 340, y: 310, width: 40, height: 40),
+                             actions: ["AXPress"], ownerBundleID: calcApp.bundleID)
+        for privateClicks in [false, true] {
+            let rig = BackgroundRig(reflexes: ScriptedReflexes { ask, obs, _ in
+                ask.target != nil ? .found(obs, x: 0.5, y: 0.5, done: 0.1) : .done(obs, 0.05)
+            }, plans: [Plan(steps: [Step(kind: .click, target: "the 7 key", doneWhen: "7 shows")])]) {
+                $0.privateBackgroundClicksEnabled = privateClicks
+                $0.verifyTimeout = .milliseconds(700)
+                $0.maxReplans = 1
+            }
+            rig.bgAx.elements.set([key7])
+            _ = await rig.run("in Calculator press 7")
+            #expect(rig.bgHands.actions.get() == [.press(key7, clickIfFails: false)], "private clicks \(privateClicks)")
+            #expect(rig.guardian.foregroundAsks.get().isEmpty)
+            let reason = rig.brain.requests.get().dropFirst().first?.replanReason
+            #expect(reason?.contains("outcome unknown") == true, "the Brain decides on a fresh look: \(reason ?? "-")")
+        }
+    }
+
+    // MARK: 15. No picture of the user's screen for a task behind it
+
+    /// The Router places a task the words don't: until then nobody gets a picture.
+    @Test func noPictureOfTheUsersScreenIsSentBeforeTheRouterPlacesTheTask() async {
+        let key7 = UIElement(id: 7, role: "AXButton", label: "7", frame: CGRect(x: 340, y: 310, width: 40, height: 40),
+                             actions: ["AXPress"], ownerBundleID: calcApp.bundleID)
+        let seenByReflexes = Locked<[CGRect]>([])
+        let reflexes = ScriptedReflexes { ask, obs, _ in
+            seenByReflexes.mutate { $0.append(obs.frame.displayFrame) }
+            return ask.target != nil ? .found(obs, x: 0.5, y: 0.5, done: 0.1) : .done(obs)
+        }
+        let brain = StreamingBrain([[.step(Step(kind: .click, target: "the 7 key", doneWhen: "84 shows")), .end(reply: "84.")]])
+        reflexes.routeHandler.set { _, _ in
+            // Time enough for a Brain that raced it to have been asked.
+            try? await Task.sleep(for: .milliseconds(120))
+            return Route(intent: .task, probability: 0.95, confidence: 0.95, app: "Calculator", appProbability: 0.95, single: 0.1)
+        }
+        let rig = BackgroundRig(reflexes: reflexes, brain: brain)
+        rig.bgAx.elements.set([key7])
+
+        // Planned ahead while the words were still coming, and at once when they were all there.
+        await rig.pilot.prepare("multiply twelve by")
+        await rig.pilot.prepare("multiply twelve by seven")
+        #expect(await rig.run("multiply twelve by seven") == .done("84."))
+        #expect(rig.venues == [.foreground, .background(calcWindow)])
+        #expect(brain.requests.get().map { $0.observation?.frame.displayFrame } == [bgWindowFrame])
+        #expect(Set(seenByReflexes.get()) == [bgWindowFrame])
+        #expect(rig.fgEyes.observeCount.get() == 0)
+    }
+
+    @Test func noPictureOfTheUsersScreenIsSentForATaskItsWordsPlaceBehind() async {
+        let brain = StreamingBrain([[.end(reply: "84.")], [.end(reply: "84.")]])
+        let rig = BackgroundRig(reflexes: clickAndDoneReflexes(), brain: brain)
+        await rig.pilot.prepare("open Calculator and compute")
+        await rig.pilot.prepare("open Calculator and compute 12 times 7")
+        #expect(brain.requests.get().isEmpty, "nothing is planned on half a sentence")
+        #expect(await rig.run("open Calculator and compute 12 times 7") == .done("84."))
+        #expect(brain.requests.get().map { $0.observation?.frame.displayFrame } == [bgWindowFrame])
+        #expect(rig.fgEyes.observeCount.get() == 0)
+    }
+
+    /// The promise to who lets agents in: work in one app, and only that app is seen.
+    @Test func aCodingAgentsTaskBehindTheWindowsNeverTakesAPictureOfTheUsersScreen() async {
+        for backgroundMode in [false, true] {
+            let key7 = UIElement(id: 7, role: "AXButton", label: "7", frame: CGRect(x: 340, y: 310, width: 40, height: 40),
+                                 actions: ["AXPress"], ownerBundleID: calcApp.bundleID)
+            let seenByReflexes = Locked<[CGRect]>([])
+            let reflexes = ScriptedReflexes { ask, obs, _ in
+                seenByReflexes.mutate { $0.append(obs.frame.displayFrame) }
+                return ask.target != nil ? .found(obs, x: 0.5, y: 0.5, done: 0.1) : .done(obs)
+            }
+            let brain = StreamingBrain([[.step(Step(kind: .click, target: "the 7 key", doneWhen: "7 shows")), .end(reply: "Done.")]])
+            let rig = BackgroundRig(reflexes: reflexes, brain: brain, backgroundMode: backgroundMode)
+            rig.bgAx.elements.set([key7])
+            #expect(await rig.run("press seven and tell me what shows", origin: .agent, agent: AgentScope(app: calcApp)) == .done("Done."))
+            #expect(brain.requests.get().map { $0.observation?.frame.displayFrame } == [bgWindowFrame])
+            #expect(Set(seenByReflexes.get()) == [bgWindowFrame])
+            #expect(rig.fgEyes.observeCount.get() == 0)
+        }
+    }
+
+    /// What is about the screen in front stays there whatever the Router says, so the Brain needn't wait for it.
+    @Test func aRequestAboutTheScreenStillStartsPlanningAtOnce() async {
+        for request in ["reply to this email with thanks", "vasta sellele kirjale tänuga"] {
+            let routerRelease = Gate(), brainStarted = Gate()
+            let reflexes = clickAndDoneReflexes()
+            reflexes.routeHandler.set { _, _ in
+                await routerRelease.wait()
+                return Route(intent: .task, probability: 0.95, confidence: 0.95, app: "Mail", appProbability: 0.95, single: 0.1)
+            }
+            let rig = BackgroundRig(reflexes: reflexes, brain: StreamingBrain([[.mark(brainStarted), .end(reply: "Done.")]]))
+            let running = Task { await rig.run(request) }
+            #expect(await Starved.eventually { brainStarted.isOpen }, "\(request)")
+            routerRelease.open()
+            #expect(await running.value == .done("Done."), "\(request)")
+            #expect(rig.venues == [.foreground], "\(request)")
+        }
+    }
+
+    // MARK: 16. The checks before a send read the window it works in, never the user's own
+
+    @Test func aSendBehindTheWindowsIsJudgedByItsOwnWindowNotTheUsers() async {
+        let send = UIElement(id: 5, role: "AXButton", label: "Send", frame: CGRect(x: 340, y: 310, width: 40, height: 40),
+                             actions: ["AXPress"], ownerBundleID: mailApp.bundleID)
+        func rig(users: String?, tasks: String?) -> BackgroundRig {
+            let rig = BackgroundRig(reflexes: clickAndDoneReflexes(risk: 0.9), plans: [
+                Plan(reply: "Sent.", steps: [Step(kind: .click, target: "the Send button", doneWhen: "the message left", risky: true)]),
+            ])
+            rig.bgAx.front.set(mailApp)
+            rig.bgEyes.app.set(mailApp)
+            rig.bgAx.elements.set([send])
+            // The user writes a mail of their own meanwhile.
+            rig.fgAx.recipient.set("boss@example.com")
+            rig.fgAx.value.set(users)
+            rig.bgAx.recipient.set("anna@example.com")
+            rig.bgAx.value.set(tasks)
+            return rig
+        }
+        let own = rig(users: "my card is 4111 1111 1111 1111", tasks: "See you at five")
+        #expect(await own.run("in Mail send the reply") == .done("Sent."))
+        #expect(own.bgHands.actions.get().count == 1, "the user's own recipient never makes it look changed")
+        #expect(own.guardian.confirmSteps.get().map(\.sensitiveFindings) == [[]])
+
+        let secret = rig(users: "See you at five", tasks: "my card is 4111 1111 1111 1111")
+        _ = await secret.run("in Mail send the reply")
+        #expect(secret.guardian.confirmSteps.get().first?.sensitiveFindings.map(\.label) == ["Card number (•••• 1111)"])
+    }
+
+    // MARK: 17. Menu commands named by their path
+
+    private func menuRig(_ request: Step, in app: AppInfo, _ found: FoundMenuCommand?, done: Double = 0.95,
+                         configure: (inout PilotSettings) -> Void = { _ in }) -> BackgroundRig {
+        let rig = BackgroundRig(reflexes: ScriptedReflexes { _, obs, _ in .done(obs, done) },
+                                plans: [Plan(reply: "Done.", steps: [request])], configure: configure)
+        rig.bgAx.front.set(app)
+        rig.bgEyes.app.set(app)
+        rig.bgAx.menuAnswer.set { path in found?.command.path == path ? found : nil }
+        return rig
+    }
+
+    /// What the policy keeps in front is asked about once, as needing the front: never a review card for a command that
+    /// then isn't run.
+    @Test func aMenuCommandThatOnlyWorksInFrontAsksForTheFrontAndForNothingElse() async {
+        let cases: [(FoundMenuCommand, String)] = [
+            (menuCommand("File > Delete Draft…", in: notesApp), BackgroundPolicy.Reason.newWindow),
+            (menuCommand("File > Share > Send", in: notesApp), BackgroundPolicy.Reason.submenuItem),
+            (menuCommand("Notes > Delete Account", in: notesApp, bar: 1), BackgroundPolicy.Reason.systemMenu),
+            (menuCommand("Datei > Entwurf löschen", in: notesApp, keys: "cmd+w"), BackgroundPolicy.Reason.documentCommand),
+            (menuCommand("View > Delete View", in: notesApp, keys: "cmd+,"), BackgroundPolicy.Reason.settings),
+            (menuCommand("Edit > Delete", in: notesApp, enabled: false), BackgroundPolicy.Reason.disabled(["Edit", "Delete"])),
+            (menuCommand("Edit > Delete", in: notesApp, key: false), BackgroundPolicy.Reason.otherWindowCommand),
+        ]
+        for (found, reason) in cases {
+            let target = MenuPath.text(found.command.path)
+            let rig = menuRig(Step(kind: .click, target: target, doneWhen: "it is gone", risky: true), in: notesApp, found)
+            _ = await rig.run("in Notes delete the draft")
+            #expect(rig.guardian.foregroundAsks.get().first?.reason == reason, "\(target)")
+            #expect(rig.guardian.confirmSteps.get().isEmpty, "\(target)")
+            #expect(rig.bgHands.actions.get().isEmpty, "\(target)")
+        }
+    }
+
+    @Test func aRiskyMenuCommandAsksOnceNamedInFullAndRunsOnce() async {
+        // Risky by its name, by the plan, and by its shortcut in a language the words don't cover.
+        let cases: [(FoundMenuCommand, Bool)] = [
+            (menuCommand("Edit > Delete Note", in: mailApp), false),
+            (menuCommand("View > Sort Again", in: mailApp), true),
+            (menuCommand("Viesti > Matkaan", in: mailApp, keys: "shift+cmd+d"), false),
+        ]
+        for (found, risky) in cases {
+            for approve in [true, false] {
+                let target = MenuPath.text(found.command.path)
+                let rig = menuRig(Step(kind: .click, target: target, doneWhen: "it went", risky: risky), in: mailApp, found)
+                rig.guardian.confirmAnswer.set(approve)
+                _ = await rig.run("in Mail delete the note and send the reply")
+                #expect(rig.guardian.confirmSteps.get().map(\.target) == [target], "\(target)")
+                #expect(rig.guardian.confirmModes.get() == [.explicit], "\(target)")
+                #expect(rig.bgHands.actions.get() == (approve ? [.press(found.element, clickIfFails: false)] : []), "\(target)")
+                #expect(rig.guardian.foregroundAsks.get().isEmpty)
+            }
+        }
+    }
+
+    @Test func aHarmlessMenuCommandRunsWithoutACard() async {
+        let found = menuCommand("View > RPN Mode", in: calcApp)
+        let rig = menuRig(Step(kind: .click, target: "View › RPN Mode", doneWhen: "RPN mode is on"), in: calcApp, found)
+        #expect(await rig.run("in Calculator switch to RPN mode") == .done("Done."))
+        #expect(rig.guardian.confirmSteps.get().isEmpty && rig.guardian.foregroundAsks.get().isEmpty)
+        #expect(rig.bgHands.actions.get() == [.press(found.element, clickIfFails: false)])
+    }
+
+    /// The menu's own name says nothing of its commands. In front the same items never asked.
+    @Test(arguments: [("Format > Checklist", "in Notes turn the selected lines into a checklist"), ("Format > Make Plain Text", "in Mail make the text plain"),
+                      ("Share > Refresh", "in Notes refresh the list"), ("Message > Mark as Read", "in Mail mark it as read")])
+    func aMenuCalledFormatOrShareMakesNothingRisky(path: String, request: String) async {
+        let app = request.contains("Mail") ? mailApp : notesApp
+        let found = menuCommand(path, in: app)
+        let rig = menuRig(Step(kind: .click, target: path, doneWhen: "it is done"), in: app, found)
+        #expect(await rig.run(request) == .done("Done."))
+        #expect(rig.guardian.confirmSteps.get().isEmpty)
+        #expect(rig.bgHands.actions.get() == [.press(found.element, clickIfFails: false)])
+    }
+
+    /// What the command itself does still asks, whichever menu it is in.
+    @Test(arguments: ["Format > Delete Table", "Share > Send Copy", "Edit > Delete Note", "Format > Format Disk", "View > Publish", "Share > Share Note"])
+    func aRiskyCommandInSuchAMenuStillAsks(path: String) async {
+        let found = menuCommand(path, in: notesApp)
+        let rig = menuRig(Step(kind: .click, target: path, doneWhen: "it is done"), in: notesApp, found)
+        rig.guardian.confirmAnswer.set(false)
+        _ = await rig.run("in Notes tidy up the note")
+        #expect(rig.guardian.confirmSteps.get().count == 1, "\(path)")
+        #expect(rig.guardian.confirmModes.get() == [.explicit])
+        #expect(rig.bgHands.actions.get().isEmpty)
+    }
+
+    /// Nobody asked for a delete: what a page or a note says isn't a reason to.
+    @Test func aMenuCommandNobodyAskedForAsksEvenWithoutTheBrainCallingItRisky() async {
+        for origin in [RequestOrigin.typed, .later, .agent] {
+            let found = menuCommand("Message > Send", in: mailApp)
+            let rig = menuRig(Step(kind: .click, target: "Message > Send", doneWhen: "it is shown"), in: mailApp, found)
+            rig.guardian.confirmAnswer.set(false)
+            _ = await rig.run("in Mail read me the newest message", origin: origin,
+                              agent: origin == .agent ? AgentScope(app: mailApp) : nil)
+            #expect(rig.guardian.confirmSteps.get().count == 1, "\(origin)")
+            #expect(rig.bgHands.actions.get().isEmpty, "\(origin)")
+        }
+    }
+
+    @Test func aMenuCommandThatDeletesSaysHowManyAndAsksAgainOnlyWhenThatChanged() async {
+        let found = menuCommand("Edit > Delete", in: mailApp)
+        for changes in [false, true] {
+            let rig = menuRig(Step(kind: .click, target: "Edit > Delete", doneWhen: "they are gone"), in: mailApp, found)
+            rig.bgAx.selectedCount.set(3)
+            rig.guardian.onConfirm.set { [ax = rig.bgAx] _, _ in if changes { ax.selectedCount.set(12) } }
+            #expect(await rig.run("in Mail delete the selected messages") == .done("Done."))
+            #expect(rig.guardian.confirmSteps.get().map(\.target)
+                    == (changes ? ["Edit > Delete (delete 3 items)", "Edit > Delete (delete 12 items)"] : ["Edit > Delete (delete 3 items)"]))
+            #expect(rig.bgHands.actions.get().count == 1)
+        }
+    }
+
+    /// Another conversation came up while the card was open: the OK was for the one before.
+    @Test func aMenuCommandAsksAgainWhenAnotherConversationCameUpMeanwhile() async {
+        let found = menuCommand("Message > Send", in: mailApp)
+        let rig = menuRig(Step(kind: .click, target: "Message > Send", doneWhen: "it went"), in: mailApp, found)
+        rig.bgAx.windowTitle.set("Lunch with Anna")
+        rig.guardian.onConfirm.set { [ax = rig.bgAx] _, _ in ax.windowTitle.set("Offer for the client") }
+        #expect(await rig.run("in Mail send the reply") == .done("Done."))
+        #expect(rig.guardian.confirmSteps.get().count == 2)
+        #expect(rig.bgHands.actions.get().count == 1)
+    }
+
+    /// Choosing a mode that is on already would turn it off.
+    @Test func aModeThatIsOnAlreadyIsLeftOn() async {
+        for (doneNow, presses) in [(0.95, 0), (0.05, 1)] {
+            let found = menuCommand("View > RPN Mode", in: calcApp, checked: true)
+            let rig = menuRig(Step(kind: .click, target: "View > RPN Mode", doneWhen: "RPN mode is on"), in: calcApp, found, done: doneNow) {
+                $0.verifyTimeout = .milliseconds(100)
+                $0.maxReplans = 0
+            }
+            _ = await rig.run("in Calculator switch to RPN mode")
+            #expect(rig.bgHands.actions.get().count == presses)
+        }
+    }
+
+    @Test func aPathTheAppHasNoCommandForIsLookedForOnTheScreen() async {
+        let crumb = UIElement(id: 4, role: "AXButton", label: "Home > Bills", frame: CGRect(x: 340, y: 310, width: 40, height: 40),
+                              actions: ["AXPress"], ownerBundleID: notesApp.bundleID)
+        let rig = menuRig(Step(kind: .click, target: "Home > Bills", doneWhen: "bills show"), in: notesApp, nil)
+        rig.reflexes.verdictHandler.set { ask, obs, _ in
+            ask.target != nil ? .found(obs, x: 0.5, y: 0.5, done: 0.1) : .done(obs)
+        }
+        rig.bgAx.elements.set([crumb])
+        #expect(await rig.run("in Notes go to the bills") == .done("Done."))
+        #expect(rig.bgHands.actions.get() == [.press(crumb, clickIfFails: false)])
+    }
+
+    /// Whether it went isn't known, so it isn't sent again, and Stop never says nothing was sent.
+    @Test func aSendingMenuCommandWithAnUnknownOutcomeCountsAsSent() async {
+        let found = menuCommand("Message > Send", in: mailApp)
+        let rig = menuRig(Step(kind: .click, target: "Message > Send", doneWhen: "it went"), in: mailApp, found) { $0.maxReplans = 1 }
+        rig.bgHands.errors.set([OutcomeUnknown(technique: .axMenuItem)])
+        _ = await rig.run("in Mail send the reply")
+        #expect(rig.bgHands.actions.get().count == 1)
+        #expect(await rig.pilot.latestFollowUpRecord()?.sentSteps.map(\.status) == [.fired])
+    }
+
+    // MARK: 18. Estonian
+
+    @Test func anEstonianRequestThatNamesAnAppRunsBehindTheWindows() async {
+        for request in ["Ava Kalkulaator ja arvuta 12 korda 7", "ava Calculator ning arvuta 12 korda 7",
+                        "arvuta Kalkulaatoris 12 korda 7"] {
+            let key7 = UIElement(id: 7, role: "AXButton", label: "7", frame: CGRect(x: 340, y: 310, width: 40, height: 40),
+                                 actions: ["AXPress"], ownerBundleID: calcApp.bundleID)
+            let rig = BackgroundRig(reflexes: clickAndDoneReflexes(),
+                                    plans: [Plan(reply: "84.", steps: [Step(kind: .click, target: "the 7 key", doneWhen: "84 shows")])])
+            rig.bgAx.elements.set([key7])
+            #expect(await rig.run(request) == .done("84."), "\(request)")
+            #expect(rig.venues == [.background(calcWindow)], "\(request)")
+            #expect(rig.stage.broughtForward.get().isEmpty && rig.fgHands.actions.get().isEmpty, "\(request)")
+        }
     }
 }

@@ -37,6 +37,8 @@ final class FakeAXTree: AXReader, AXWriter, @unchecked Sendable {
     private var writeHook: ((AXUIElement, String, AnyObject) -> AXError?)?
     private var ownElements: Set<AXUIElement> = []
     var focusedApplication: pid_t?
+    /// Told each answer of `focusedApplicationPID`, right after it was read.
+    var onFocusedApplicationRead: ((pid_t?) -> Void)?
     /// Whether `windowID(of:)` answers (the private function exists) or returns nil (frame matching must do).
     var privateWindowIDs = true
     /// Windows whose ID answers this many more reads, then fails (a transient error); the rest always answer.
@@ -212,7 +214,9 @@ final class FakeAXTree: AXReader, AXWriter, @unchecked Sendable {
 
     func focusedApplicationPID() -> pid_t? {
         log("systemWide:AXFocusedApplication")
-        return lock.withLock { focusedApplication }
+        let (answer, hook) = lock.withLock { (focusedApplication, onFocusedApplicationRead) }
+        hook?(answer)
+        return answer
     }
 
     func element(in app: AXUIElement, at point: CGPoint) -> AXUIElement? {

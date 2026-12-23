@@ -7,7 +7,8 @@ import ScreenCaptureKit
 import SuperdiveCore
 
 /// Resolves the frontmost application, selects the display under the frontmost window,
-/// and constructs ScreenCaptureKit content filters (excluding Superdive's own windows) and 420f stream configs.
+/// and constructs ScreenCaptureKit content filters (without Superdive's own windows and the hidden apps') and 420f
+/// stream configs.
 internal enum DisplayRouter {
     /// Returns the frontmost application according to `NSWorkspace`, or `nil` if unavailable.
     static func frontmostApp() -> AppInfo? {
@@ -208,26 +209,53 @@ internal enum DisplayRouter {
         return display.frame
     }
 
-    /// Builds an `SCContentFilter` for `display`, optionally excluding all windows belonging to Superdive (`ownPID`).
+    /// What can be captured now. With an app hidden, also the apps with no window on screen: their later windows are
+    /// left out from the start, since a filter leaves out whole apps.
+    static func shareableContent(hidden: HiddenApps = .shared) async throws -> SCShareableContent {
+        try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: !hidden.isActive)
+    }
+
+    /// Builds an `SCContentFilter` for `display` without the windows, now and later, of the hidden apps running and,
+    /// unless told otherwise, of Superdive (`ownPID`). Its sound leaves the same apps out.
     static func makeContentFilter(
         for display: SCDisplay,
         in content: SCShareableContent,
         ownPID: Int32 = ProcessInfo.processInfo.processIdentifier,
-        excludeOwnWindows: Bool = true
+        excludeOwnWindows: Bool = true,
+        hidden: HiddenApps = .shared
     ) -> SCContentFilter {
-        guard excludeOwnWindows else {
-            return SCContentFilter(display: display, excludingWindows: [])
+        let left = content.applications.filter {
+            (excludeOwnWindows && $0.processID == ownPID)
+                || isHidden(pid: $0.processID, bundleID: $0.bundleIdentifier, by: hidden)
         }
-        let ownApps = content.applications.filter { $0.processID == ownPID }
-        if !ownApps.isEmpty {
-            return SCContentFilter(display: display, excludingApplications: ownApps, exceptingWindows: [])
+        if !left.isEmpty {
+            return SCContentFilter(display: display, excludingApplications: left, exceptingWindows: [])
         }
-        let ownWindows = content.windows.filter { $0.owningApplication?.processID == ownPID }
+        let ownWindows = excludeOwnWindows ? content.windows.filter { $0.owningApplication?.processID == ownPID } : []
         return SCContentFilter(display: display, excludingWindows: ownWindows)
     }
 
+    /// The hidden apps' processes a filter made from `content` leaves out.
+    static func hiddenPIDs(in content: SCShareableContent, hidden: HiddenApps = .shared) -> Set<Int32> {
+        guard hidden.isActive else { return [] }
+        return Set(content.applications.filter { isHidden(pid: $0.processID, bundleID: $0.bundleIdentifier, by: hidden) }
+            .map(\.processID))
+    }
+
+    /// The hidden apps' processes running now, whether they have a window or not. Without their helpers, which never have
+    /// one (`.prohibited`).
+    static func runningHiddenPIDs(_ hidden: HiddenApps) -> Set<Int32> {
+        guard hidden.isActive else { return [] }
+        return Set(NSWorkspace.shared.runningApplications.lazy
+            .filter { hidden.hides($0.bundleIdentifier) && $0.activationPolicy != .prohibited }.map(\.processIdentifier))
+    }
+
+    static func isHidden(pid: Int32, bundleID: String, by hidden: HiddenApps) -> Bool {
+        hidden.hides(bundleID) || hidden.hides(pid: pid)
+    }
+
     /// Builds an `SCStreamConfiguration` using 420f pixel format, even sizes ≤ 1568 px,
-    /// 24 fps (from `ServiceSettings`), `queueDepth = 4`, and `showsCursor = false`.
+    /// the frame rate in `ServiceSettings`, `queueDepth = 4`, and `showsCursor = false`.
     static func makeStreamConfiguration(
         for display: SCDisplay,
         settings: ServiceSettings

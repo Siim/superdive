@@ -45,6 +45,11 @@ public enum LocalFastPlannerPolicy: Sendable {
         "multi-file",
     ]
 
+    /// Whether `effort` asks for careful thinking, which a small local model can't give.
+    public static func isHighEffort(_ effort: String) -> Bool {
+        highEfforts.contains(effort.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+    }
+
     /// Returns `true` when `request` may be attempted on the local VLM fast planner before consulting the Cloud Brain.
     public static func isEligible(
         request: BrainRequest,
@@ -63,8 +68,7 @@ public enum LocalFastPlannerPolicy: Sendable {
         if request.routeContext?.complexity == .complex {
             return false
         }
-        if let effort = request.effort?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-           highEfforts.contains(effort) {
+        if let effort = request.effort, isHighEffort(effort) {
             return false
         }
         let trimmedTask = request.task.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -78,35 +82,13 @@ public enum LocalFastPlannerPolicy: Sendable {
         if complexKeywords.contains(where: { loweredTask.contains($0) }) {
             return false
         }
-        if isSensitiveApp(observation.app, sensitiveApps: sensitiveApps) {
+        // "Click publish next Friday at nine": a small model clicks it now.
+        if Grammar.clicksLater(trimmedTask) {
             return false
         }
-        return true
-    }
-
-    /// Whether `app` (by `bundleID` or `ownerBundleID`) matches any entry in `sensitiveApps` by exact ID or dot-prefix.
-    public static func isSensitiveApp(
-        _ app: AppInfo?,
-        sensitiveApps: [String] = PilotSettings.builtInSensitiveApps
-    ) -> Bool {
-        guard let app else { return false }
-        let candidates = [app.bundleID, app.ownerBundleID]
-            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-        guard !candidates.isEmpty else { return false }
-        for rawEntry in sensitiveApps {
-            let entry = rawEntry.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            guard !entry.isEmpty else { continue }
-            for candidate in candidates {
-                let lowered = candidate.lowercased()
-                if entry.hasSuffix(".") {
-                    if lowered.hasPrefix(entry) { return true }
-                } else if lowered == entry || lowered.hasPrefix(entry + ".") {
-                    return true
-                }
-            }
-        }
-        return false
+        // The saved list may be from before an app was built in.
+        let sensitive = sensitiveApps + PilotSettings.builtInSensitiveApps
+        return ![observation.app?.bundleID, observation.app?.ownerBundleID].contains { AppClass.isSensitive($0, in: sensitive) }
     }
 
     private static func startsWithDeepPrefix(_ loweredTask: String) -> Bool {
@@ -144,7 +126,8 @@ enum LocalFastPlannerPrompt {
     - the task needs more than 3 steps,
     - you are unsure which control or app to act on,
     - the target is not clearly visible on screen,
-    - the task needs complex reasoning, coding, research, long writing, or multi-step navigation.
+    - the task needs complex reasoning, coding, research, long writing, or multi-step navigation,
+    - the task says to do something at another time than now, or when something has happened.
 
     ALLOWED STEP KINDS (include only the fields needed by that kind):
     - open_app: {"kind": "open_app", "app": "<exact app name>", "doneWhen": "<visible condition or null>"}

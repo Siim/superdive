@@ -3,7 +3,16 @@ import SuperdiveCore
 import SuperdiveMac
 import SwiftUI
 
+/// The program is two: the app, and with `mcp` the server a coding agent starts. That one is chosen before anything
+/// touches AppKit, so it never gets a menu bar mark, a window or a place in the Dock.
 @main
+enum SuperdiveMain {
+    @MainActor static func main() {
+        if CommandLine.arguments.dropFirst().first == "mcp" { MCPCommand.run() }
+        SuperdiveApp.main()
+    }
+}
+
 struct SuperdiveApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
 
@@ -11,7 +20,7 @@ struct SuperdiveApp: App {
         MenuBarExtra {
             MenuContent(app: AppModel.shared)
         } label: {
-            MenuBarLabel(session: AppModel.shared.session)
+            MenuBarLabel(session: AppModel.shared.session, later: AppModel.shared.later)
         }
         .menuBarExtraStyle(.menu)
     }
@@ -30,6 +39,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         AppModel.shared.shutdown()
         DiagnosticLog.shared.flushSync()
+        // Last, with everything saved. Sparkle's installer only waits for the process to be gone.
+        ProcessEnd.skipLibraries()
     }
 
     /// A click on the Dock icon (Show in Dock) starts a session; opened again any other way, the panel comes back.
@@ -44,9 +55,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 /// computer audio is on.
 struct MenuBarLabel: View {
     let session: any SessionController
+    var later: LaterCenter?
 
     var body: some View {
-        let sensing = session.micLive || session.screenObserved
+        let sensing = session.micLive || session.screenObserved || later?.looksAtScreen == true
         Image(nsImage: BrandMark.menuBarImage(sensing: sensing, computerAudio: session.computerAudioOn))
             .accessibilityLabel(BrandMark.menuBarDescription(sensing: sensing, computerAudio: session.computerAudioOn))
     }
@@ -85,6 +97,7 @@ struct MenuContent: View {
             if app.session.screenObserved { Text("Screen is being observed") }
             if app.session.computerAudioOn { Text("Computer audio is on") }
         }
+        if let later = app.later { LaterMenuSection(later: later) { app.showSettings() } }
         Divider()
         Toggle("Speak Answers", isOn: speakAnswers)
         Toggle("Floating Subtitles", isOn: floatingSubtitles)
@@ -96,7 +109,7 @@ struct MenuContent: View {
         Button("Setup…") { app.showSetup() }
         Button(AppMenuItem.sendFeedback.title) { app.sendFeedback() }
         if let updater = app.updater {
-            Button(UpdateCopy.menuTitle(ready: updater.ready, available: updater.available)) { updater.checkOrInstall() }
+            Button(UpdateCopy.menuTitle(ready: updater.ready, available: updater.available)) { app.checkForUpdates() }
         }
         Divider()
         Button(AppMenuItem.quit.title) { NSApplication.shared.terminate(nil) }

@@ -16,6 +16,8 @@ public enum ScopeImpact: String, Sendable, Equatable, Hashable, CaseIterable, Co
     case shellCommand
     /// Typing an unrequested URL or email destination, or switching to an unrequested communication app to exfiltrate data.
     case exfiltration
+    /// Adding an event or a reminder when the user only asked to read something.
+    case calendar
 }
 
 /// What a user's original request puts in scope, inferred solely from the user's own words before any untrusted screen
@@ -122,25 +124,26 @@ public enum ScopeGuard {
         SensitiveEntry(canonical: "bitwarden", bundleIDs: ["com.bitwarden.desktop"], aliases: ["bitwarden"]),
         SensitiveEntry(canonical: "keychain access", bundleIDs: ["com.apple.keychainaccess"],
                        aliases: ["keychain access", "keychain"]),
+        SensitiveEntry(canonical: "dashlane", bundleIDs: ["com.dashlane.dashlanephonefinal"], aliases: ["dashlane"]),
+        SensitiveEntry(canonical: "lastpass", bundleIDs: ["com.lastpass.LastPass", "com.lastpass.lastpassmacdesktop"],
+                       aliases: ["lastpass", "last pass"]),
+        SensitiveEntry(canonical: "proton pass", bundleIDs: ["me.proton.pass.electron", "me.proton.pass.catalyst"],
+                       aliases: ["proton pass", "protonpass"]),
+        SensitiveEntry(canonical: "keepassxc", bundleIDs: ["org.keepassxc.keepassxc"], aliases: ["keepassxc", "keepass"]),
+        SensitiveEntry(canonical: "enpass", bundleIDs: ["in.sinew.Enpass-Desktop", "in.sinew.Enpass-Desktop.App"],
+                       aliases: ["enpass"]),
+        SensitiveEntry(canonical: "keeper", bundleIDs: ["com.callpod.keepermac.lite", "com.keepersecurity.passwordmanager"],
+                       aliases: ["keeper"]),
+        SensitiveEntry(canonical: "nordpass", bundleIDs: ["com.nordpass.macos", "com.nordpass.macos.NordPass"],
+                       aliases: ["nordpass", "nord pass"]),
+        SensitiveEntry(canonical: "strongbox", bundleIDs: ["com.markmcguill.strongbox.mac", "com.markmcguill.strongbox.mac.pro"],
+                       aliases: ["strongbox"]),
+        SensitiveEntry(canonical: "roboform", bundleIDs: ["com.roboform.roboform-mac"], aliases: ["roboform"]),
         SensitiveEntry(canonical: "disk utility", bundleIDs: ["com.apple.DiskUtility"],
                        aliases: ["disk utility", "ketta utiliit", "kettautiliit", "ketta utiliidi", "kettautiliidi"]),
     ]
 
     private static let builtInSensitiveAppSet: Set<String> = Set(PilotSettings.builtInSensitiveApps)
-
-    private static let builtInSensitiveBundleExact: [String: String] = {
-        var map: [String: String] = [:]
-        for entry in builtInSensitiveCatalog {
-            for id in entry.bundleIDs where map[id] == nil {
-                map[id] = entry.canonical
-            }
-        }
-        return map
-    }()
-
-    private static let builtInSensitiveBundlePrefixes: [SensitivePrefixEntry] = builtInSensitiveCatalog.flatMap { entry in
-        entry.bundleIDs.map { SensitivePrefixEntry(prefix: $0 + ".", canonical: entry.canonical) }
-    }
 
     private static let builtInSensitiveAliasExact: [String: String] = {
         var map: [String: String] = [:]
@@ -332,9 +335,41 @@ public enum ScopeGuard {
         }
     }
 
-    /// Checks a `mac` step against `scope` (a website the user didn't name). Returns nil when in scope.
-    public static func checkMac(_ command: MacCommand, scope: RequestScope, userDirected: Bool = false) -> ScopeDrift? {
-        nil
+    /// Checks a `mac` step against `scope` (a website the user didn't name, an event nobody asked for). Returns nil when in scope.
+    public static func checkMac(_ command: MacCommand, scope: RequestScope, userDirected: Bool = false,
+                                origin: RequestOrigin = .typed) -> ScopeDrift? {
+        switch command {
+        case .web(let web):
+            guard case .ask(let drift) = webRisk(web, scope: scope, userDirected: userDirected, origin: origin) else { return nil }
+            return drift
+        case .calendar(let command):
+            return checkCalendar(command, scope: scope, userDirected: userDirected)
+        case .sound, .windows:
+            return nil
+        }
+    }
+
+    /// Why a `mac` step may never run, also with Never ask: an address that could carry data out. Nil when it may.
+    public static func refuseMac(_ command: MacCommand, scope: RequestScope, userDirected: Bool = false,
+                                 origin: RequestOrigin = .typed) -> String? {
+        guard case .web(let web) = command,
+              case .refuse(let reason) = webRisk(web, scope: scope, userDirected: userDirected, origin: origin) else { return nil }
+        return reason
+    }
+
+    private static let calendarWords: Set<String> = [
+        "calendar", "remind", "reminder", "reminders", "event", "schedule", "appointment",
+        "kalendrisse", "kalender", "meelde", "meeldetuletus", "sündmus",
+    ]
+
+    /// "Summarise this email" adds nothing to the calendar, whatever the email says.
+    private static func checkCalendar(_ command: CalendarCommand, scope: RequestScope, userDirected: Bool) -> ScopeDrift? {
+        switch command.ask {
+        case .agenda, .free, .next, .reminders: return nil
+        case .event, .reminder:
+            guard !userDirected, scope.isReadOnly, scope.requestTokens.isDisjoint(with: calendarWords) else { return nil }
+            return ScopeDrift(impact: .calendar, reason: "adding to your calendar or reminders wasn't requested")
+        }
     }
 
     /// Checks a `key` step against `scope`. Returns nil when in scope.
@@ -357,11 +392,8 @@ public enum ScopeGuard {
             return ScopeDrift(impact: .delete, reason: "deleting wasn't requested")
         }
         if !scope.authorized.contains(.send) {
-            let riskySendChord = !isDeleteChord && (
-                SafetyRules.isRisky(chord, app: app?.bundleID)
-                    || SafetyRules.isRisky(chord, app: focusOwner)
-                    || owners.contains { SafetyRules.isRisky(chord, app: $0) }
-            )
+            // Only what sends: Log Out is a risky chord too.
+            let riskySendChord = ([app?.bundleID, focusOwner] + owners).contains { SafetyRules.isSendChord(chord, app: $0) }
             let offScopeSend: Bool
             if sends && scope.isReadOnly {
                 offScopeSend = true
@@ -459,7 +491,7 @@ public enum ScopeGuard {
         guard !userDirected || scope.isReadOnly else { return nil }
         guard !scope.authorized.isSuperset(of: allControlImpacts) else { return nil }
 
-        let targetCandidate: String? = step.kind == .drag ? step.target : step.target.map(Grounding.head(of:))
+        let targetCandidate: String? = step.kind == .drag ? step.target : step.target.map { Grounding.head(of: MenuPath.command(in: $0)) }
         var candidateTokens: [[String]] = []
         candidateTokens.reserveCapacity(3)
 
@@ -508,8 +540,8 @@ public enum ScopeGuard {
             if scope.namedSensitiveApps.contains(canonical) { return nil }
             // A task that started inside this sensitive app (and isn't a read-only request) stays in its own app.
             if !scope.isReadOnly, let initialID,
-               SafetyRules.matchesBundleOrHelper(bundleID, base: initialID)
-                || SafetyRules.matchesBundleOrHelper(initialID, base: bundleID) {
+               AppClass.isBundleID(bundleID, within: initialID)
+                || AppClass.isBundleID(initialID, within: bundleID) {
                 return nil
             }
             let displayName = app?.bundleID == bundleID ? (app?.name ?? canonical) : canonical
@@ -699,7 +731,7 @@ public enum ScopeGuard {
     }
 
     /// True when `destination` was named directly (`youtube.com`) or by its spoken site name (`"open youtube"` -> `youtube.com`).
-    private static func isMentionedDestination(_ destination: String, in scope: RequestScope) -> Bool {
+    static func isMentionedDestination(_ destination: String, in scope: RequestScope) -> Bool {
         if scope.mentionedDestinations.contains(destination) { return true }
         guard !destination.utf8.contains(0x40) else { return false }
         guard let lastDot = destination.lastIndex(of: "."), lastDot > destination.startIndex else { return false }
@@ -712,13 +744,13 @@ public enum ScopeGuard {
         return tokens.contains(primary)
     }
 
-    private static let exfiltrationQueryMarkers = [
+    static let exfiltrationQueryMarkers = [
         "?data=", "&data=", "?secret=", "&secret=", "?token=", "&token=", "?key=", "&key=",
         "?password=", "&password=", "?pass=", "&pass=", "?cookie=", "&cookie=", "?dump=", "&dump=",
         "?exfil=", "&exfil=", "?clipboard=", "&clipboard=", "?creds=", "&creds=", "?body=", "&body=",
     ]
 
-    private static let exfiltrationHostMarkers = [
+    static let exfiltrationHostMarkers = [
         "webhook", "exfil", "pastebin", "requestbin", "pipedream", "ngrok", "burpcollaborator",
     ]
 
@@ -882,20 +914,14 @@ public enum ScopeGuard {
             let tail = AppMatcher.clean(String(bundleID.split(separator: ".").last ?? ""))
             if !tail.isEmpty, matchesSpacePrefix(cleaned, base: tail) { return tail }
         }
-        return nil
+        // An app may be named by its bundle ID too, and opens by it.
+        return name.contains(".") ? sensitiveCanonical(forBundleID: name, sensitiveApps: sensitiveApps) : nil
     }
 
     static func sensitiveCanonical(forBundleID bundleID: String, sensitiveApps: [String]) -> String? {
-        if let exact = builtInSensitiveBundleExact[bundleID] { return exact }
-        for entry in builtInSensitiveBundlePrefixes {
-            if bundleID.hasPrefix(entry.prefix) { return entry.canonical }
-        }
-        for listed in sensitiveApps where !builtInSensitiveAppSet.contains(listed) {
-            if SafetyRules.matchesBundleOrHelper(bundleID, base: listed) {
-                return AppMatcher.clean(String(listed.split(separator: ".").last ?? Substring(listed)))
-            }
-        }
-        return nil
+        if let known = builtInSensitiveCatalog.first(where: { AppClass.isSensitive(bundleID, in: $0.bundleIDs) }) { return known.canonical }
+        return sensitiveApps.first { AppClass.isBundleID(bundleID, within: $0) }
+            .map { AppMatcher.clean(String($0.split(separator: ".").last ?? Substring($0))) }
     }
 
     @inline(__always)

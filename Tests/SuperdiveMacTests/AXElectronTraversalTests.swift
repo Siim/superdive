@@ -130,9 +130,9 @@ import Testing
         #expect(AXAccessibility.preparationAttributes(bundleID: "com.example.native", bundleURL: native).isEmpty)
     }
 
-    @Test func t3CodeBundleIsRecognizedAsElectronWhenInstalled() {
+    @Test(.enabled(if: FileManager.default.fileExists(atPath: "/Applications/T3 Code (Nightly).app"), "T3 Code isn't installed"))
+    func t3CodeBundleIsRecognizedAsElectronWhenInstalled() {
         let t3Code = URL(fileURLWithPath: "/Applications/T3 Code (Nightly).app", isDirectory: true)
-        guard FileManager.default.fileExists(atPath: t3Code.path) else { return }
         #expect(AXAccessibility.isElectron(bundleURL: t3Code))
         #expect(AXAccessibility.preparationAttributes(bundleID: "com.t3tools.t3code", bundleURL: t3Code)
                 == ["AXManualAccessibility", "AXEnhancedUserInterface"])

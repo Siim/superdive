@@ -23,6 +23,22 @@ struct ReviewSummary: Equatable, Sendable {
     /// Sensitive data findings detected in the step or earlier typed text for a send/pay step. Never holds raw secrets.
     var sensitiveFindings: [SensitiveDataScanner.Finding] = []
 
+    /// The card for a question about an app.
+    static func question(_ request: ForegroundRequest) -> ReviewSummary {
+        switch request.kind {
+        case .bringForward:
+            return bringForward(step: request.step, app: request.app, reason: request.reason)
+        case .allowHidden(let inTheWay):
+            return ReviewSummary(
+                title: HUDCopy.allowHiddenTitle(app: request.app, inTheWay: inTheWay), approve: "Allow for this task",
+                cancel: "Keep hidden", countdownVerb: "", rows: [Row(label: "Action", value: request.step.summary)])
+        case .showAgain:
+            return ReviewSummary(
+                title: HUDCopy.showAgainTitle(app: request.app), approve: "Show again", cancel: "Keep hidden",
+                countdownVerb: "", rows: [Row(label: "Then", value: HUDCopy.showAgainDetail(app: request.app))])
+        }
+    }
+
     /// The explicit bring-forward card shown when a background step cannot run behind the user's windows.
     /// Never counts down; an unanswered card declines.
     static func bringForward(step: Step, app: String, reason: String) -> ReviewSummary {
@@ -128,6 +144,10 @@ struct ReviewSummary: Equatable, Sendable {
         if let warning, !warning.isEmpty {
             rows.insert(Row(label: "Warning", value: warning), at: 0)
         }
+        if step.sessionEnd != nil {
+            // Not "Warning": that is for what nobody asked for, and takes a click (`SpokenReview`).
+            rows.insert(Row(label: "Careful", value: SessionEnd.warning, emphasized: true), at: 0)
+        }
 
         let conciseGenericTitle = Self.preview(displayStep.summary, limit: Self.genericTitleLimit)
         let title: String
@@ -198,11 +218,16 @@ struct ReviewSummary: Equatable, Sendable {
         static func classify(step: Step, app: String?, isPaymentPage: Bool = false) -> Verb {
             // Only the control's description and the keys say what the action does. Typed text doesn't
             // ("send me the report" in a message body is not a Send button).
-            let words = [step.target, step.keys].compactMap { $0 }.joined(separator: " ").lowercased()
+            if let end = step.sessionEnd {
+                return Verb(approve: end.button, progressive: end.progressive, takesRecipient: false, isGeneric: false)
+            }
+            // A menu's own name says nothing of its commands: "Share > Refresh" posts nothing.
+            let words = [step.target.map(MenuPath.command(in:)), step.keys].compactMap { $0 }.joined(separator: " ").lowercased()
                 .split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init)
             let phrase = " " + words.joined(separator: " ") + " "
             // Whole words and phrases only, so "unsubscribe" is not "subscribe" and "postcode" is not "post".
             func has(_ candidates: String...) -> Bool { candidates.contains { phrase.contains(" \($0) ") } }
+            let estonian = step.target.map(MenuPath.command(in:)).flatMap(EstonianControls.act(of:))
             let appName = (app ?? "").lowercased()
             let noun: String? = mailApps.contains(where: appName.contains) ? "email"
                 : messagingApps.contains(where: appName.contains) ? "message" : nil
@@ -211,7 +236,7 @@ struct ReviewSummary: Equatable, Sendable {
             if step.kind == .key, let chord = step.keys.flatMap(KeyChord.init(parsing:)), SafetyRules.deletes(chord) {
                 return Verb(approve: "Delete", progressive: "Deleting", takesRecipient: false, isGeneric: false)
             }
-            if has("delete", "trash", "remove", "erase") {
+            if has("delete", "trash", "remove", "erase") || estonian == .delete {
                 return Verb(approve: "Delete", progressive: "Deleting", takesRecipient: false, isGeneric: false)
             }
             // Payment controls (Pay, Buy, Place order, Checkout, currency button) or confirming actions on a payment page.
@@ -228,14 +253,23 @@ struct ReviewSummary: Equatable, Sendable {
                 }
                 return Verb(approve: "Send \(noun)", progressive: "Sending", takesRecipient: true, isGeneric: false)
             }
-            if has("send") {
+            if has("send") || estonian == .send {
                 return Verb(approve: noun.map { "Send \($0)" } ?? "Send", progressive: "Sending", takesRecipient: true, isGeneric: false)
             }
-            if has("post", "publish", "tweet", "share") {
+            if has("post", "publish", "tweet", "share") || estonian == .post || estonian == .share {
                 return Verb(approve: "Post", progressive: "Posting", takesRecipient: true, isGeneric: false)
             }
-            if has("submit") {
+            if has("submit") || estonian == .submit {
                 return Verb(approve: "Submit", progressive: "Submitting", takesRecipient: true, isGeneric: false)
+            }
+            if has("shut down") {
+                return Verb(approve: "Shut Down", progressive: "Shutting down", takesRecipient: false, isGeneric: false)
+            }
+            if has("restart", "reboot") || estonian == .restart {
+                return Verb(approve: "Restart", progressive: "Restarting", takesRecipient: false, isGeneric: false)
+            }
+            if has("log out") || estonian == .logOut {
+                return Verb(approve: "Log Out", progressive: "Logging out", takesRecipient: false, isGeneric: false)
             }
             let verb: String = switch step.kind {
             case .openApp: "Open \(step.app ?? "app")"

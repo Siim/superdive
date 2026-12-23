@@ -30,6 +30,7 @@ import Testing
         }
 
         let ownPID: Int32
+        let hidden = HiddenApps()
         let state: Mutex<State>
         /// Bound after `ScreenCaptureEyes` is constructed so `streamDidActivate` pushes real 420f buffers into its store.
         let storeRef = Mutex<FrameStore?>(nil)

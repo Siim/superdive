@@ -69,7 +69,7 @@ private func parseJSONObject(_ data: Data?) throws -> [String: Any] {
         #expect(defaults.port == 3842)
         #expect(defaults.serverURL == "")
         #expect(defaults.label == "")
-        #expect(defaults.allowRemoteApproval)
+        #expect(!defaults.allowRemoteApproval)
         #expect(defaults.normalizedServerURL == nil)
 
         // Empty JSON from an older config preserves every default.
@@ -84,7 +84,7 @@ private func parseJSONObject(_ data: Data?) throws -> [String: Any] {
         #expect(decodedPartial.serverURL == "http://100.64.0.9:3842/pair")
         #expect(decodedPartial.normalizedServerURL?.absoluteString == "http://100.64.0.9:3842")
         #expect(decodedPartial.label == "")
-        #expect(decodedPartial.allowRemoteApproval)
+        #expect(!decodedPartial.allowRemoteApproval)
 
         let configured = RemoteRelaySettings(
             enabled: true,
@@ -102,6 +102,21 @@ private func parseJSONObject(_ data: Data?) throws -> [String: Any] {
 
         let roundTripped = try JSONDecoder().decode(RemoteRelaySettings.self, from: encoded)
         #expect(roundTripped == configured)
+    }
+
+    /// Approving used to be on by default, and every save wrote that default. So an old `true` says nothing about what the
+    /// user wants and counts as untouched; an old `false`, and anything chosen since, is theirs.
+    @Test func approvingFromThePhoneIsOnOnlyWhenTheUserTurnedItOn() throws {
+        func decode(_ json: String) throws -> RemoteRelaySettings {
+            try JSONDecoder().decode(RemoteRelaySettings.self, from: Data(json.utf8))
+        }
+        #expect(try !decode(#"{"enabled":true,"port":3842,"allowRemoteApproval":true}"#).allowRemoteApproval)
+        #expect(try !decode(#"{"enabled":true,"port":3842,"allowRemoteApproval":false}"#).allowRemoteApproval)
+        #expect(try decode(#"{"enabled":true,"port":3842,"allowRemoteApproval":true}"#).enabled, "the rest is kept")
+        for choice in [true, false] {
+            let saved = try JSONEncoder().encode(RemoteRelaySettings(enabled: true, allowRemoteApproval: choice))
+            #expect(try JSONDecoder().decode(RemoteRelaySettings.self, from: saved).allowRemoteApproval == choice)
+        }
     }
 
     @Test func parsesDeepLinkPairingFormats() throws {
@@ -435,6 +450,35 @@ private func parseJSONObject(_ data: Data?) throws -> [String: Any] {
         let status = try await client.sendControl(action, serverURL: baseURL, bearerToken: "bearer_ctrl")
         #expect(status.machineName == "Studio Mac")
         #expect(status.state == "idle")
+    }
+
+    @Test func anAnswerNamesTheCardAndTheMacsNoIsShownAsItSaidIt() async throws {
+        let taken = MockRemoteHTTPTransport { request in
+            let body = try parseJSONObject(request.httpBody)
+            #expect(body["review"] as? String == "a1-7")
+            return (200, #"{"machineName":"Mac","state":"acting","updatedAt":"2026-12-16T14:32:00Z","t3CodeConnected":false}"#)
+        }
+        _ = try await RemoteRelayClient(transport: taken)
+            .sendControl(.approve, review: "a1-7", serverURL: baseURL, bearerToken: "bearer_ctrl")
+
+        let refused = MockRemoteHTTPTransport { _ in (409, #"{"error":"Your Mac shows another card now."}"#) }
+        await #expect(throws: SuperdiveError.refused("Your Mac shows another card now.")) {
+            try await RemoteRelayClient(transport: refused)
+                .sendControl(.approve, review: "a1-7", serverURL: baseURL, bearerToken: "bearer_ctrl")
+        }
+    }
+
+    /// The Mac and the phone are updated at different times: neither side's older messages stop working.
+    @Test func cardsAndAnswersWithoutANumberStillDecode() throws {
+        let review = try JSONDecoder().decode(RemotePendingReview.self, from: Data(#"{"summary":"Send email"}"#.utf8))
+        #expect(review == RemotePendingReview(summary: "Send email") && review.id == nil)
+        let answer = try JSONDecoder().decode(RemoteControlRequest.self, from: Data(#"{"action":"decline"}"#.utf8))
+        #expect(answer == RemoteControlRequest(action: .decline))
+        #expect(try parseJSONObject(try JSONEncoder().encode(RemoteControlRequest(action: .pause))).count == 1)
+        // An older phone app doesn't say how the answer was given, and an older Mac doesn't mind that this one does.
+        #expect(answer.spoken == nil)
+        let said = RemoteControlRequest(action: .approve, review: "a-1", spoken: true)
+        #expect(try JSONDecoder().decode(RemoteControlRequest.self, from: JSONEncoder().encode(said)) == said)
     }
 
     @Test func healthChecksEndpointWithoutAuthAndHandlesHealthyAndUnhealthyResponses() async throws {

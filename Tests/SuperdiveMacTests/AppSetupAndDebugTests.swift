@@ -45,10 +45,7 @@ private final class Endpoint: KeyTestTransport {
 
     /// Waits for the key test Setup starts after a save.
     func tested(_ keys: KeyCenter, _ kind: KeyKind) async -> KeyCenter.Entry {
-        for _ in 0..<400 {
-            guard keys.entry(kind).isTesting else { break }
-            try? await Task.sleep(for: .milliseconds(5))
-        }
+        _ = await Starved.eventually { !keys.entry(kind).isTesting }
         return keys.entry(kind)
     }
 
@@ -160,6 +157,10 @@ private final class Endpoint: KeyTestTransport {
         #expect(AppReturn.inFront(target: nil, front: slack, own: own))
         #expect(!AppReturn.inFront(target: nil, front: own, own: own))
     }
+}
+
+extension TaskStats {
+    mutating func receive(_ event: PilotEvent, at now: ContinuousClock.Instant) { receive(event, now: { now }) }
 }
 
 @Suite struct TaskStatsTests {

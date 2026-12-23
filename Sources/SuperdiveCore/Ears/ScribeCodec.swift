@@ -10,8 +10,6 @@ public enum ScribeCodec {
     /// them, but they keep one long name from using up the shared budget.
     public static let maxKeytermLength = 50
     public static let maxKeytermWords = 5
-    /// Characters Scribe refuses inside a keyterm.
-    static let forbiddenKeytermCharacters = Set("<>{}[]\\")
     /// Trailing parenthetical release-channel tags stripped from app names for speech recognition keyterms.
     private static let channelSuffixWords: Set<String> = [
         "nightly", "beta", "canary", "preview", "dev", "alpha", "insiders", "insider", "staging",
@@ -151,6 +149,17 @@ public enum ScribeCodec {
     /// case-insensitively, and enforces every `keyterms(_:)` limit.
     public static func speechKeyterms(apps: [String], extra: [String] = ["Superdive"]) -> [String] {
         keyterms(extra + apps.map(stripChannelSuffix))
+    }
+
+    /// The same with the user's own `words` (Settings › Words) before the app names, but at most half of the budget, so
+    /// a long list doesn't push out the names of the apps that are asked for all day.
+    public static func speechKeyterms(apps: [String], words: [String]) -> [String] {
+        var characters = 0
+        let kept = keyterms(words).prefix(maxKeyterms / 2).prefix { word in
+            characters += word.count
+            return characters <= maxKeytermCharactersTotal / 2
+        }
+        return speechKeyterms(apps: apps, extra: ["Superdive"] + kept)
     }
 
     /// Strips trailing parenthetical release-channel suffixes (e.g. `(Nightly)`, `(Beta)`, `(Canary)`, `(Preview)`,
@@ -429,10 +438,6 @@ public enum ScribeCodec {
     /// malformed text, so a protocol addition never breaks a session.
     public static func decode(_ text: String) -> TranscriptEvent? {
         decodePayload(text)?.event
-    }
-
-    public static func decode(_ data: Data) -> TranscriptEvent? {
-        decodePayload(data)?.event
     }
 
     /// Every event in one server message: a partial transcript with a `turn_probability` is `.partial` then `.turn`.

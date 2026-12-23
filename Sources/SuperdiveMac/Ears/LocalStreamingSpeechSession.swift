@@ -11,6 +11,10 @@ import Synchronization
 /// (Stop), or the end of the last sentence, then came out at the start of the next one, maybe in another app.
 /// `startFresh()` replaces the stream, so nothing said before it can be heard after it.
 final class LocalStreamingRecognizer {
+    /// Set as the process ends. The library takes its own state apart then, and any call after that throws a C++ exception
+    /// nobody can catch: quitting during on-device speech showed "Superdive quit unexpectedly".
+    static let processEnds = Atomic(false)
+
     private let recognizer: OpaquePointer
     private var stream: OpaquePointer
 
@@ -26,6 +30,7 @@ final class LocalStreamingRecognizer {
     }
 
     deinit {
+        guard !Self.processEnds.load(ordering: .acquiring) else { return }
         SherpaOnnxDestroyOnlineStream(stream)
         SherpaOnnxDestroyOnlineRecognizer(recognizer)
     }
@@ -68,6 +73,24 @@ final class LocalStreamingRecognizer {
     }
 }
 
+/// When the on-device engine ends a sentence by itself.
+public struct LocalSpeechEndpoint: Sendable, Equatable {
+    /// After this much silence, in seconds.
+    public var silence: Float = 1.2
+    /// And after this many seconds without a pause.
+    public var longest: Float = 30
+
+    public init() {}
+
+    /// As Scribe would with `config`. Push to talk's first sentence is the whole request, so it isn't cut at a shorter pause
+    /// than Scribe's, nor in the middle of a word for being long.
+    public init(_ config: ScribeConfig) {
+        guard config.vadSilenceThresholdSecs >= ScribeConfig.pushToTalkSilence else { return }
+        silence = Float(config.vadSilenceThresholdSecs)
+        longest = 600
+    }
+}
+
 /// Process-wide cache of loaded recognizers so loading a 70–155 MB Zipformer model (~0.8 s) happens once and
 /// subsequent utterances start in 0 ms.
 ///
@@ -82,7 +105,7 @@ final class LocalStreamingRecognizerCache: @unchecked Sendable {
         let decoderPath: String
         let joinerPath: String
         let tokensPath: String
-        let endpointSilenceSeconds: Float
+        let endpoint: LocalSpeechEndpoint
     }
 
     /// Exclusively leased recognizer handle. Must only be accessed on `LocalStreamingRecognizerCache.queue`.
@@ -100,18 +123,55 @@ final class LocalStreamingRecognizerCache: @unchecked Sendable {
     // Confined strictly to `queue`.
     private var idleKey: Key?
     private var idleRecognizer: LocalStreamingRecognizer?
+    private var closed = false
 
-    func checkout(model: InstalledLocalSpeechModel, endpointSilenceSeconds: Float) async throws -> Lease {
+    /// Waits for the call in progress and lets no other reach the library, for a process that ends with a plain `exit()`, as
+    /// the tests' does: the app and the command line end before the library takes itself apart (`ProcessEnd`). Asked for
+    /// after a model has loaded, as macOS runs these in reverse order and the library must still be whole.
+    private static let closesAtExit: Void = {
+        atexit { LocalStreamingRecognizerCache.endCalls(within: 3) }
+    }()
+
+    static func endCalls(within limit: Double) {
+        LocalStreamingRecognizer.processEnds.store(true, ordering: .releasing)
+        shared.close(within: limit)
+    }
+
+    /// No call into the library starts after this returns. `limit`, in seconds: a call that hangs doesn't keep the app from
+    /// quitting.
+    func close(within limit: Double) {
+        let done = DispatchSemaphore(value: 0)
+        queue.async(qos: .userInteractive, flags: .enforceQoS) { [self] in
+            closed = true
+            idleKey = nil
+            idleRecognizer = nil
+            done.signal()
+        }
+        _ = done.wait(timeout: .now() + limit)
+    }
+
+    /// `body` with the recognizer, or nil once the process ends.
+    func use<T: Sendable>(_ lease: Lease, _ body: @escaping @Sendable (LocalStreamingRecognizer) -> T) async -> T? {
+        await withCheckedContinuation { done in
+            queue.async { [self] in done.resume(returning: closed ? nil : body(lease.recognizer)) }
+        }
+    }
+
+    func checkout(model: InstalledLocalSpeechModel, endpoint: LocalSpeechEndpoint) async throws -> Lease {
         let key = Key(
             modelID: model.id,
             encoderPath: model.encoder.path,
             decoderPath: model.decoder.path,
             joinerPath: model.joiner.path,
             tokensPath: model.tokens.path,
-            endpointSilenceSeconds: endpointSilenceSeconds
+            endpoint: endpoint
         )
         return try await withCheckedThrowingContinuation { continuation in
             queue.async { [self] in
+                guard !closed else {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
                 if idleKey == key, let existing = idleRecognizer {
                     idleKey = nil
                     idleRecognizer = nil
@@ -129,10 +189,11 @@ final class LocalStreamingRecognizerCache: @unchecked Sendable {
                     return
                 }
 
-                guard let recognizer = Self.makeRecognizer(model: model, endpointSilenceSeconds: endpointSilenceSeconds) else {
+                guard let recognizer = Self.makeRecognizer(model: model, endpoint: endpoint) else {
                     continuation.resume(throwing: SuperdiveError.scribe("Could not load local speech model \(model.id)."))
                     return
                 }
+                if self === Self.shared { Self.closesAtExit }
                 continuation.resume(returning: Lease(key: key, recognizer: recognizer))
             }
         }
@@ -140,6 +201,7 @@ final class LocalStreamingRecognizerCache: @unchecked Sendable {
 
     func release(_ lease: Lease) {
         queue.async { [self] in
+            guard !closed else { return }
             // At once, not only at the next checkout: the audio of the last utterance isn't kept in memory.
             lease.recognizer.startFresh()
             idleKey = lease.key
@@ -159,7 +221,7 @@ final class LocalStreamingRecognizerCache: @unchecked Sendable {
 
     private static func makeRecognizer(
         model: InstalledLocalSpeechModel,
-        endpointSilenceSeconds: Float
+        endpoint: LocalSpeechEndpoint
     ) -> LocalStreamingRecognizer? {
         autoreleasepool {
             let transducer = sherpaOnnxOnlineTransducerModelConfig(
@@ -177,9 +239,9 @@ final class LocalStreamingRecognizerCache: @unchecked Sendable {
                 featConfig: sherpaOnnxFeatureConfig(sampleRate: ScribeConfig.sampleRate, featureDim: 80),
                 modelConfig: modelConfig,
                 enableEndpoint: true,
-                rule1MinTrailingSilence: max(endpointSilenceSeconds * 2, 2.4),
-                rule2MinTrailingSilence: endpointSilenceSeconds,
-                rule3MinUtteranceLength: 30,
+                rule1MinTrailingSilence: max(endpoint.silence * 2, 2.4),
+                rule2MinTrailingSilence: endpoint.silence,
+                rule3MinUtteranceLength: endpoint.longest,
                 decodingMethod: "greedy_search"
             )
             return LocalStreamingRecognizer(config: &config)
@@ -203,15 +265,15 @@ public actor LocalStreamingSpeechSession: SpeechSession {
     public nonisolated let events: AsyncStream<TranscriptEvent>
     private let continuation: AsyncStream<TranscriptEvent>.Continuation
     private let model: InstalledLocalSpeechModel
-    private let endpointSilenceSeconds: Float
+    private let endpoint: LocalSpeechEndpoint
     private let cache: LocalStreamingRecognizerCache
     private var phase = Phase.idle
     private var lease: LocalStreamingRecognizerCache.Lease?
     private var lastPartial = ""
 
-    public init(model: InstalledLocalSpeechModel, endpointSilenceSeconds: Float = 1.2) {
+    public init(model: InstalledLocalSpeechModel, endpoint: LocalSpeechEndpoint = LocalSpeechEndpoint()) {
         self.model = model
-        self.endpointSilenceSeconds = endpointSilenceSeconds
+        self.endpoint = endpoint
         self.cache = .shared
         (events, continuation) = AsyncStream.makeStream(of: TranscriptEvent.self, bufferingPolicy: .unbounded)
     }
@@ -223,7 +285,7 @@ public actor LocalStreamingSpeechSession: SpeechSession {
         do {
             checkedOut = try await cache.checkout(
                 model: model,
-                endpointSilenceSeconds: endpointSilenceSeconds
+                endpoint: endpoint
             )
         } catch {
             phase = .closed
@@ -245,20 +307,16 @@ public actor LocalStreamingSpeechSession: SpeechSession {
         let samples = Self.int16PCMToFloat(pcm)
         guard !samples.isEmpty else { return }
 
-        let decoded: (text: String, isEndpoint: Bool) = await withCheckedContinuation { done in
-            cache.queue.async {
-                lease.recognizer.accept(samples)
-                lease.recognizer.decodeReady()
-                let text = lease.recognizer.text
-                let endpoint = lease.recognizer.isEndpoint
-                if endpoint {
-                    lease.recognizer.nextSentence()
-                }
-                done.resume(returning: (text, endpoint))
-            }
+        let decoded = await cache.use(lease) { recognizer in
+            recognizer.accept(samples)
+            recognizer.decodeReady()
+            let text = recognizer.text
+            let endpoint = recognizer.isEndpoint
+            if endpoint { recognizer.nextSentence() }
+            return (text: text, isEndpoint: endpoint)
         }
 
-        guard phase == .open else { return }
+        guard phase == .open, let decoded else { return }
         if decoded.isEndpoint {
             if !decoded.text.isEmpty {
                 lastPartial = ""
@@ -282,18 +340,16 @@ public actor LocalStreamingSpeechSession: SpeechSession {
 
     public func commit() async {
         guard phase == .open, let lease else { return }
-        let finalText: String = await withCheckedContinuation { done in
-            cache.queue.async {
-                lease.recognizer.accept([Float](repeating: 0, count: Self.commitTailPaddingSamples))
-                lease.recognizer.finishInput()
-                lease.recognizer.decodeReady()
-                let text = lease.recognizer.text
-                lease.recognizer.startFresh()
-                done.resume(returning: text)
-            }
+        let finalText = await cache.use(lease) { recognizer in
+            recognizer.accept([Float](repeating: 0, count: Self.commitTailPaddingSamples))
+            recognizer.finishInput()
+            recognizer.decodeReady()
+            let text = recognizer.text
+            recognizer.startFresh()
+            return text
         }
 
-        guard phase == .open else { return }
+        guard phase == .open, let finalText else { return }
         let hadPartial = !lastPartial.isEmpty
         lastPartial = ""
         if finalText.isEmpty, hadPartial {

@@ -4,14 +4,16 @@ import SuperdiveCore
 import Testing
 @testable import SuperdiveMac
 
-/// Real speech through the real on-device recognizer. `say -o` writes the audio to a file, so nothing is ever played.
-/// Skipped where no English model is installed (CI runners).
-@Suite("On-device speech with real audio", .serialized)
-struct LocalSpeechRealAudioTests {
-    private static var model: InstalledLocalSpeechModel? {
-        LocalSpeechModelManager.shared.installedModel(forLanguage: "en")
-    }
+private var englishModel: InstalledLocalSpeechModel? {
+    LocalSpeechModelManager.shared.installedModel(forLanguage: "en")
+}
 
+/// Real speech through the real on-device recognizer. `say -o` writes the audio to a file, so nothing is ever played.
+/// Skipped where no English model is installed (CI runners): by the suite's condition, as `skipLive` fails the check with a
+/// compiler that can't cancel one.
+@Suite("On-device speech with real audio", .serialized,
+       .enabled(if: englishModel != nil, "no English on-device speech model is installed"))
+struct LocalSpeechRealAudioTests {
     /// 16 kHz mono Int16 PCM of `text`, spoken by the system voice into a temporary file.
     private static func speech(_ text: String) throws -> Data {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("superdive-say-\(UUID().uuidString).wav")
@@ -49,7 +51,7 @@ struct LocalSpeechRealAudioTests {
 
     /// The open mic: several sentences in one session, each ended by an explicit commit.
     @Test func everySentenceOfOneSessionIsHeardAfterACommit() async throws {
-        guard let model = Self.model else { return }
+        let model = try #require(englishModel)
         let session = LocalStreamingSpeechSession(model: model)
         let collector = Task { var all: [TranscriptEvent] = []; for await event in session.events { all.append(event) }; return all }
         try await session.connect()
@@ -67,7 +69,7 @@ struct LocalSpeechRealAudioTests {
 
     /// Push to talk and Dictate: one session per utterance, all on the cached recognizer.
     @Test func everySessionOnTheCachedRecognizerIsHeard() async throws {
-        guard let model = Self.model else { return }
+        let model = try #require(englishModel)
         var heard: [String] = []
         for sentence in ["Open the calculator please", "Now close the window", "Scroll down to the bottom"] {
             let session = LocalStreamingSpeechSession(model: model)
@@ -85,7 +87,7 @@ struct LocalSpeechRealAudioTests {
 
     /// Stop drops what was being said: none of it may turn up in what is said next, which may go to another app.
     @Test func droppedSpeechNeverReachesTheNextSession() async throws {
-        guard let model = Self.model else { return }
+        let model = try #require(englishModel)
         let dropped = Self.trimmed(try Self.speech("My secret password is elephant"))
         let next = Self.trimmed(try Self.speech("Close the window"))
         for step in 0..<4 {
@@ -116,7 +118,7 @@ struct LocalSpeechRealAudioTests {
     @Test(arguments: ["kroko-en-2025-08-06", "taltech-et-en-large-int8-2026-08-10"])
     func theLastWordIsNeverCutOff(modelID: String) async throws {
         guard let model = LocalSpeechModelManager.shared.installedModel(forLanguage: "en", preferredModelID: modelID),
-              model.id == modelID else { return }
+              model.id == modelID else { try skipLive("\(modelID) isn't installed") }
         let pcm = Self.trimmed(try Self.speech("Send it to my manager"))
         for step in 0..<8 {
             let session = LocalStreamingSpeechSession(model: model)

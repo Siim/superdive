@@ -56,6 +56,11 @@ struct SessionPanel: View {
                 ReminderBanner(message: reminder) { model.dismissReminder() }
                     .transition(.opacity)
             }
+            if let later = model.later, let banner = later.banner {
+                Rectangle().fill(HUDColor.rule).frame(height: 1).padding(.horizontal, HUDMetrics.padding)
+                LaterBannerView(later: later, banner: banner)
+                    .transition(.opacity)
+            }
             if let card = model.card {
                 Rectangle().fill(HUDColor.rule).frame(height: 1).padding(.horizontal, HUDMetrics.padding)
                 HUDCardView(model: model, card: card)
@@ -334,7 +339,12 @@ struct HUDStrip: View {
                         model.planExpanded.toggle()
                     }
                 }
-                if model.phase != .planning, !model.openMic {
+                if model.cardWaitsBehindField {
+                    HUDPillButton(title: HUDCopy.showReview, tone: .primary,
+                                  help: "Close the text field, keeping what you typed, and show the waiting review") {
+                        model.showWaitingReview()
+                    }
+                } else if model.phase != .planning, !model.openMic {
                     HUDIconButton(systemName: "mic", label: "Correct by voice. Pauses the task.") { model.correctByVoice() }
                 }
             case .paused:
@@ -469,7 +479,7 @@ struct MuteButton: View {
         let live = model.session.micLive
         HUDIconButton(systemName: live ? "mic.fill" : "mic.slash", label: live ? "Mute the microphone" : "Unmute the microphone",
                       active: live) {
-            model.session.setMicMuted(live)
+            model.toggleMute()
         }
     }
 }
@@ -516,6 +526,11 @@ struct StripLine: View {
                             Text(HUDCopy.planUpdated)
                                 .font(.system(size: 11, weight: .semibold))
                                 .foregroundStyle(HUDColor.accent)
+                                .fixedSize()
+                        } else if model.saysReusedSteps {
+                            Text(HUDCopy.reusingSteps)
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(HUDColor.muted)
                                 .fixedSize()
                         } else if let progress = model.progressText {
                             Text(progress).font(.system(size: 13, weight: .semibold)).foregroundStyle(HUDColor.foreground)
@@ -591,11 +606,12 @@ struct StripLine: View {
             case .needsYou:
                 Text("Needs you").font(.system(size: 13, weight: .semibold)).foregroundStyle(HUDColor.warn)
             case .paused:
-                // U3: "Paused · You're in control"
-                HStack(spacing: 5) {
-                    Text(HUDCopy.pill(.paused)).font(.system(size: 13, weight: .semibold)).foregroundStyle(HUDColor.foreground)
+                // U3: "Paused · You're in control", or "Paused: you clicked in Mail"
+                HStack(spacing: model.showsPauseReason ? 4 : 5) {
+                    Text(HUDCopy.pill(.paused) + (model.showsPauseReason ? ":" : ""))
+                        .font(.system(size: 13, weight: .semibold)).foregroundStyle(HUDColor.foreground)
                         .fixedSize()
-                    Text("·").foregroundStyle(HUDColor.faint)
+                    if !model.showsPauseReason { Text("·").foregroundStyle(HUDColor.faint) }
                     // A notice or held review stands out from the usual line.
                     Text(model.stripText)
                         .foregroundStyle((model.session.notice != nil || model.hasHeldReview) ? HUDColor.warn : HUDColor.secondary)
@@ -623,6 +639,22 @@ struct ComposeStrip: View {
     let model: HUDModel
 
     var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            strip
+            if model.showsDictationUnderField {
+                DictationLine(model: model)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 8)
+            }
+            if let notice = model.noticeUnderField {
+                FieldNotice(text: notice)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 8)
+            }
+        }
+    }
+
+    private var strip: some View {
         HStack(alignment: .center, spacing: 9) {
             Image(systemName: "text.cursor")
                 .font(.system(size: 12, weight: .semibold))
@@ -647,6 +679,45 @@ struct ComposeStrip: View {
         .padding(.trailing, 8)
         .padding(.vertical, 8)
         .frame(minHeight: HUDMetrics.stripHeight)
+    }
+}
+
+/// Under the text field: what the user has to know while they look there, such as that dictated words went on the clipboard.
+struct FieldNotice: View {
+    let text: String
+
+    var body: some View {
+        Text(text)
+            .font(.system(size: 12))
+            .foregroundStyle(HUDColor.warn)
+            .lineLimit(4)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// Under the text field while the user dictates: the words being said, before they go in. A click finishes, as Dictate does.
+struct DictationLine: View {
+    let model: HUDModel
+
+    var body: some View {
+        let line = model.listeningLine
+        Button { model.stopListeningAndSend() } label: {
+            HStack(spacing: 8) {
+                MicMeter(level: model.session.micLevel, streaming: true)
+                Text(line.words.isEmpty ? line.lead : line.words)
+                    .font(.system(size: 12))
+                    .foregroundStyle(line.isNotice ? HUDColor.warn : HUDColor.muted)
+                    .lineLimit(1)
+                    .truncationMode(.head)
+                Spacer(minLength: 0)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("Finish dictation")
+        .accessibilityLabel("Finish dictation")
+        .accessibilityValue(line.words.isEmpty ? line.lead : line.words)
     }
 }
 
@@ -691,6 +762,12 @@ struct PlanCard: View {
                     }
                 }
             }
+            if model.reusesSteps {
+                Text(HUDCopy.reusingSteps)
+                    .font(.system(size: 12))
+                    .foregroundStyle(HUDColor.muted)
+                    .lineLimit(1)
+            }
             if model.planExpanded, let plan = model.plan, !plan.steps.isEmpty {
                 PlanList(plan: plan, current: model.currentIndex, finished: model.finished)
             }
@@ -700,6 +777,8 @@ struct PlanCard: View {
                     .foregroundStyle(model.hasHeldReview ? HUDColor.warn : HUDColor.muted)
             }
             CorrectionBar(model: model)
+            if model.showsDictationUnderField { DictationLine(model: model) }
+            if let notice = model.noticeUnderField { FieldNotice(text: notice) }
         }
     }
 }
@@ -929,7 +1008,28 @@ struct ReviewCard: View {
                     )
                 )
                 if let countdown = model.countdown {
-                    CountdownBar(verb: review.countdownVerb, deadline: countdown.deadline, total: countdown.total)
+                    if model.countdownLeft != nil {
+                        Text(HUDCopy.countdownHeld)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(HUDColor.warn)
+                            .frame(minHeight: CountdownBar.height, alignment: .topLeading)
+                    } else {
+                        CountdownBar(verb: review.countdownVerb, deadline: countdown.deadline, total: countdown.total)
+                    }
+                } else if model.countdownStopped {
+                    // As tall as the bar it takes the place of, so the buttons under the pointer don't move.
+                    Text(HUDCopy.countdownStopped)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(HUDColor.warn)
+                        .frame(minHeight: CountdownBar.height, alignment: .topLeading)
+                }
+                if let line = model.reviewVoiceLine {
+                    Text(line)
+                        .font(.system(size: 12))
+                        .foregroundStyle(HUDColor.secondary)
+                        .lineLimit(2)
+                        .truncationMode(.head)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 if let notice = model.session.notice, !notice.isEmpty {
                     Text(notice)
@@ -952,6 +1052,9 @@ struct ReviewCard: View {
 
 /// The countdown bar: "Sending in 5s" over a draining bar.
 struct CountdownBar: View {
+    /// The line (12 pt), the gap and the bar.
+    static let height: CGFloat = 24.5
+
     let verb: String
     let deadline: Date
     let total: Double

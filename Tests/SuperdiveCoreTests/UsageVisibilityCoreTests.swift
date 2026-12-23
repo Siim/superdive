@@ -16,7 +16,7 @@ import Testing
     @Test func claudeParsesUsageAndDurationFromCapturedResult() async throws {
         let runner = FakeRunner(makeProcess: { _ in FakeProcess(reply: brainFixtureLines(BrainFixtures.claudeStream)) })
         let brain = ClaudeCodeBrain(model: "claude-sonnet-5-5", effort: "low", runner: runner, executable: Self.claude,
-                                    timeout: .seconds(5), keepsWarmSpare: false)
+                                    timeout: Starved.never, keepsWarmSpare: false)
         let (plan, usage) = try await brain.planDetailed(BrainRequest(task: "open Calculator and compute 12 times 7",
                                                                       observation: Observation(frame: brainTestFrame())))
         #expect(plan.steps.count == 3)
@@ -46,7 +46,7 @@ import Testing
         let process = SessionProcess()
         let runner = SessionRunner(runner: FakeRunner(), process: process)
         let brain = ClaudeCodeBrain(model: "claude-sonnet-5-5", effort: "low", runner: runner, executable: Self.claude,
-                                    timeout: .seconds(5), keepsWarmSpare: false)
+                                    timeout: Starved.never, keepsWarmSpare: false)
         let session = try await brain.openSession()
 
         let collected = Task<[BrainTelemetry], Never> {
@@ -163,9 +163,9 @@ import Testing
             CodexWire.completed(),
         ]])
         let server = CodexAppServer(executable: Self.codex, runner: CodexServerRunner(process))
-        let active = try await CodexSession.open(on: server, model: "gpt-6-sol", effort: "low", timeout: .seconds(5),
+        let active = try await CodexSession.open(on: server, model: "gpt-6-sol", effort: "low", timeout: Starved.never,
                                                  maxSteps: PlanSchema.maxSteps)
-        let spare = try await CodexSession.open(on: server, model: "gpt-6-sol", effort: "low", timeout: .seconds(5),
+        let spare = try await CodexSession.open(on: server, model: "gpt-6-sol", effort: "low", timeout: Starved.never,
                                                 maxSteps: PlanSchema.maxSteps)
 
         let activeTelemetry = Task<[BrainTelemetry], Never> {

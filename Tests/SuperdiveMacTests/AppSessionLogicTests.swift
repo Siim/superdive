@@ -7,12 +7,9 @@ import Testing
 
 // The live session's pure pieces, compiled in through the AppUIShared*.swift symlinks (Sources/Superdive/Logic).
 
-/// Polls `condition` for up to a second.
+/// Polls `condition` until it holds, or `Starved.patience` has passed.
 private func until(_ condition: () -> Bool) async {
-    for _ in 0..<200 {
-        if condition() { return }
-        try? await Task.sleep(for: .milliseconds(5))
-    }
+    _ = await Starved.eventually(condition)
 }
 
 @Suite struct ReviewGateTests {
@@ -26,6 +23,23 @@ private func until(_ condition: () -> Bool) async {
         gate.answer(true)
         #expect(await review.value)
         #expect(!gate.isPending)
+    }
+
+    @Test func aRequestKeepsWhyItNeedsAClick() async {
+        let gate = ReviewGate()
+        let pay = Task { await gate.confirm(send, mode: .explicit, hand: .payment) }
+        await until { gate.isPending(request: 1) }
+        #expect(gate.hand(ofRequest: 1) == .payment)
+        gate.answer(false, request: 1)
+        _ = await pay.value
+        let plain = Task { await gate.confirm(send, mode: .explicit) }
+        await until { gate.isPending(request: 2) }
+        #expect(gate.hand(ofRequest: 2) == nil, "the last one's reason isn't this one's")
+        // An answer for a card that is gone answers nothing.
+        gate.answer(true, request: 1)
+        #expect(gate.isPending(request: 2))
+        gate.answer(false, request: 2)
+        #expect(await plain.value == false)
     }
 
     @Test func cancelDeclines() async {
@@ -769,14 +783,11 @@ private struct LifecycleNoOpKeyTransport: KeyTestTransport {
 @MainActor
 @Suite struct RecentTasksLifecycleTests {
     private func makeStore() -> SettingsStore {
-        SettingsStore(defaults: UserDefaults(suiteName: "superdive.tests.recent-lifecycle.\(UUID().uuidString)")!)
+        SettingsStore(defaults: MemoryDefaults(suiteName: "superdive.tests.recent-lifecycle.\(UUID().uuidString)")!)
     }
 
     private func untilOnMain(_ condition: () -> Bool) async {
-        for _ in 0..<200 {
-            if condition() { return }
-            try? await Task.sleep(for: .milliseconds(5))
-        }
+        _ = await Starved.eventually(condition)
     }
 
     @Test func screenLockSleepMuteBrainModelKeyAndForgetAllClearRecentTasks() async {
@@ -882,7 +893,7 @@ private struct LifecycleNoOpKeyTransport: KeyTestTransport {
 
     @Test func settingsStoreMigratesLegacyV1TaskCapsOnceWithoutOverwritingCustomValues() throws {
         let suiteName = "superdive.test.capsMigration.\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        let defaults = try #require(MemoryDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         var legacy = PilotSettings()
@@ -1021,16 +1032,12 @@ private final class AtomicScanCounter: Sendable {
 @MainActor
 @Suite struct Wave2BSessionRegressionTests {
     private func waitOnMain(_ condition: () async -> Bool) async -> Bool {
-        for _ in 0..<250 {
-            if await condition() { return true }
-            try? await Task.sleep(for: .milliseconds(5))
-        }
-        return await condition()
+        await Starved.eventually(condition)
     }
 
     @Test func stopSpeakingClearsSelfSpeakingRecordsEchoTailAndStaleFalseNeverClobbersNewerReply() async throws {
         let suite = "superdive.tests.wave2b.tts.\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suite))
+        let defaults = try #require(MemoryDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
 
         let settings = SettingsStore(defaults: defaults)
@@ -1050,8 +1057,7 @@ private final class AtomicScanCounter: Sendable {
             settings: settings,
             keys: keys,
             speaker: speaker,
-            ears: ears
-        )
+            ears: ears, signals: .quiet)
         controller.overlay = overlay
 
         // 1. Start speaking reply 1 and wait until active playback starts.
@@ -1160,7 +1166,7 @@ private final class AtomicScanCounter: Sendable {
             if count == 1 {
                 return (["Safari", "Notes"], [:])
             }
-            _ = releaseSecondScan.wait(timeout: .now() + 5.0)
+            _ = releaseSecondScan.wait(timeout: .now() + 90)
             _ = scan2Completed.increment()
             return (["Safari", "Notes", "Mail"], [:])
         }
@@ -1312,7 +1318,7 @@ private final class DictateTestSession: SessionController {
 
     @Test func dictatePressedAndReleasedSupportHoldToDictateAndTapToToggle() throws {
         let suite = "superdive.tests.dictate.hud.\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suite))
+        let defaults = try #require(MemoryDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
 
         let settings = SettingsStore(defaults: defaults)

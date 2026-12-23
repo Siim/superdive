@@ -9,9 +9,12 @@ public enum ScreenLock {
     /// The paused HUD once the Mac is unlocked again: the task waits for Resume.
     public static let unlockedMessage = "Paused while your Mac was locked. Resume when you're ready."
 
+    /// What a test says of the lock, for itself and the tasks it starts: the Mac it runs on may be locked. Nil in the app.
+    @TaskLocal static var assumed: Bool?
+
     /// From the login session's dictionary (`CGSessionCopyCurrentDictionary`), about a millisecond.
     public static func isLocked() -> Bool {
-        isLocked(session: CGSessionCopyCurrentDictionary() as? [String: Any])
+        assumed ?? isLocked(session: CGSessionCopyCurrentDictionary() as? [String: Any])
     }
 
     /// `session` is the current login session's dictionary: `CGSSessionScreenIsLocked` is set while the screen is
@@ -31,13 +34,14 @@ public final class ScreenLockMonitor {
     public var onLock: () -> Void = {}
     public var onUnlock: () -> Void = {}
     private var observers: [NSObjectProtocol] = []
+    private let signals: MacSignals
 
-    public init() {}
+    public init(signals: MacSignals = .real) { self.signals = signals }
 
     /// Starts listening. Does nothing when already started.
     public func start() {
         guard observers.isEmpty else { return }
-        let center = DistributedNotificationCenter.default()
+        let center = signals.distributed
         for (name, locked) in [("com.apple.screenIsLocked", true), ("com.apple.screenIsUnlocked", false)] {
             observers.append(center.addObserver(forName: Notification.Name(name), object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {

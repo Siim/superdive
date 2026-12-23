@@ -170,6 +170,8 @@ import Testing
     @Test func endlessLoadingReplansWithAReason() async {
         let rig = PilotRig(reflexes: ScriptedReflexes { _, obs, _ in .screen(obs, .loading) },
                            plans: [Plan(steps: [Step(kind: .click, target: "the Pay button")]), Plan(reply: "Gave up", steps: [])])
+        // Something moves all the while: a still screen isn't loading, whatever Jev calls it.
+        rig.eyes.changedAnswers.set(Array(repeating: true, count: 200))
         let outcome = await rig.run("pay my invoice now please and thanks")
         #expect(outcome == .done("Gave up"))
         #expect(rig.hands.actions.get().isEmpty)
@@ -422,9 +424,7 @@ import Testing
                 }
             }
             let opening = Task { await notes.run("open Notes and then start a new note") }
-            for _ in 0..<400 where !notes.events.get().contains(.stepFinished(index: 0)) {
-                try? await Task.sleep(for: .milliseconds(5))
-            }
+            await notes.finished(step: 0)
             notes.ax.focused.set(UIElement(id: 2, role: "AXTextArea", label: "Note body",
                                            frame: CGRect(x: 300, y: 100, width: 600, height: 700)))
             opened.open()
@@ -646,7 +646,7 @@ import Testing
     }
 
     /// Return in a browser's own address bar loads the URL typed there: no card (live: "Needs you: Press return" after
-    /// typing x.com, explicit from the second plan on). Return in a field of the page still asks.
+    /// typing x.com). Return in a field of the page still asks.
     @Test func brainPlannedReturnInTheAddressBarDoesNotAsk() async {
         let chrome = AppInfo(name: "Google Chrome", bundleID: "com.google.Chrome", pid: 7)
         let addressBar = UIElement(id: 1, role: "AXTextField", label: "Address and search bar",
@@ -692,6 +692,23 @@ import Testing
         rig.ax.front.set(terminal)
         _ = await rig.run("click the new tab button")
         #expect(rig.guardian.modes.get() == [.explicit])
+    }
+
+    /// Settings › Hidden apps shows "Always ask" on for an app whatever the case of its bundle ID in the list, and macOS
+    /// opens it so too: the gate goes by the same rule.
+    @Test(arguments: [("com.example.vault", true), ("COM.Example.Vault", true), (" com.example.Vault ", true), ("com.example.vaults", false), ("", false)])
+    func anAppOnTheUsersListAsksHoweverItsBundleIDIsWritten(entry: String, asks: Bool) async {
+        for bundleID in ["com.example.Vault", "com.example.vault.Helper"] {
+            let rig = PilotRig(reflexes: readyReflexes()) { $0.sensitiveApps = [entry] }
+            let vault = AppInfo(name: "Vault", bundleID: bundleID, pid: 5)
+            rig.eyes.app.set(vault)
+            rig.ax.front.set(vault)
+            _ = await rig.run("click the new tab button")
+            #expect(rig.guardian.modes.get() == (asks ? [.explicit] : []), "\(bundleID)")
+            #expect((ScopeGuard.sensitiveCanonical(forBundleID: bundleID, sensitiveApps: [entry]) != nil) == asks)
+            #expect((AgentAccess.refusal(for: vault, sensitiveApps: [entry]) != nil) == asks)
+            #expect(TypingPace.isSlow(bundleID, list: [entry]) == asks)
+        }
     }
 
     @Test(arguments: [("press return", "Messages", nil), ("press cmd+return", "Mail", nil),
@@ -1115,6 +1132,7 @@ import Testing
                 // 120 s active, then 400 s paused (wall = 520 s > 300 s, active still 120 s).
                 advance(.seconds(120))
                 Task {
+                    await rig.finished(step: 0)
                     await pilot.pause()
                     advance(.seconds(400))
                     await pilot.resume()
@@ -1208,6 +1226,7 @@ import Testing
         rig.hands.onPerform.set { action in
             guard action == pressed("cmd+a") else { return }
             Task {
+                await rig.finished(step: 0)
                 await pilot.pause()
                 advance(.milliseconds(250))
                 try? await Task.sleep(for: .milliseconds(150))

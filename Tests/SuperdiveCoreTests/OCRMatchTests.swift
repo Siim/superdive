@@ -161,36 +161,6 @@ import Testing
         #expect(OCRMatch.match(target: "Ära salvesta", in: [araSalvesta]) == .matched(araSalvesta))
     }
 
-    @Test func compactSummaryFormatsTopNonEmptyLinesWithNormalizedCoordinates() {
-        let lines = [
-            Self.line("   ", x: 0, y: 0, width: 10, height: 10),
-            Self.line("Archive", x: 700, y: 360, width: 100, height: 40),
-            Self.line("Compose", x: 0, y: 0, width: 100, height: 40),
-            Self.line("Inbox", x: 350, y: 180, width: 100, height: 40),
-        ]
-
-        let summary = OCRMatch.compactSummary(of: lines, maxLines: 2)
-        let rows = summary.split(separator: "\n").map(String.init)
-        #expect(rows.count == 2)
-        #expect(rows[0] == "[0.06,0.05] Compose")
-        #expect(rows[1] == "[0.50,0.50] Inbox")
-
-        let fullSummary = OCRMatch.compactSummary(
-            of: lines,
-            in: CGRect(x: 0, y: 0, width: 800, height: 400),
-            maxLines: 10
-        )
-        let allRows = fullSummary.split(separator: "\n").map(String.init)
-        #expect(allRows == [
-            "[0.06,0.05] Compose",
-            "[0.50,0.50] Inbox",
-            "[0.94,0.95] Archive",
-        ])
-
-        #expect(OCRMatch.compactSummary(of: [], maxLines: 40).isEmpty)
-        #expect(OCRMatch.compactSummary(of: lines, maxLines: 0).isEmpty)
-    }
-
     @Test func stripsSpatialLandmarksViaHeadSliceAndIgnoresQuotedLandmarks() {
         let save = Self.line("Save", x: 120, y: 60)
         let archive = Self.line("Archive", x: 820, y: 640)

@@ -7,6 +7,10 @@ import Synchronization
 /// posts: the rest of the action in flight is dropped at the next event boundary (`ActionInterrupted`). It stays
 /// engaged, failing every action at once, until released by Resume or the next task's start.
 ///
+/// A nudge of the mouse only holds it (`handMoved`): from the same event boundary Hands post nothing until the hand has
+/// rested for `handRest`, then go on, or have the Pilot look again when the pointer was on its way (`ActionHeld`). So
+/// whether a move turns out a bump or a takeover, Superdive lets go at the same moment.
+///
 /// Stop doesn't engage it: stopping cancels the task, which Hands check at the same boundaries.
 public final class ActionBrake: Sendable {
     private struct State {
@@ -19,6 +23,9 @@ public final class ActionBrake: Sendable {
         var overruns: [Duration] = []
         /// When Stop was first asked for (`stopped`).
         var stoppedAt: ContinuousClock.Instant?
+        /// The last move of a nudge (`handMoved`), and how many nudges there have been.
+        var handMovedAt: ContinuousClock.Instant?
+        var nudges = 0
     }
 
     private let state = Mutex(State())
@@ -29,6 +36,33 @@ public final class ActionBrake: Sendable {
 
     /// When it was last engaged.
     public var engagedAt: ContinuousClock.Instant? { state.withLock { $0.engagedAt } }
+
+    /// The hand has left the mouse alone once it has been still for this long.
+    public static let handRest: Duration = .milliseconds(150)
+
+    /// The user's hand nudged the mouse (`TakeoverFilter.Decision.hold`), or keeps on in the same nudge. Returns whether
+    /// this begins one.
+    @discardableResult
+    public func handMoved(at now: ContinuousClock.Instant = .now) -> Bool {
+        state.withLock { state in
+            let begins = !Self.isMoving(state, at: now)
+            if begins { state.nudges += 1 }
+            state.handMovedAt = now
+            return begins
+        }
+    }
+
+    /// The hand is still on its nudge: nothing is posted.
+    public func isHandMoving(at now: ContinuousClock.Instant = .now) -> Bool {
+        state.withLock { Self.isMoving($0, at: now) }
+    }
+
+    /// How many nudges so far: an action during which it goes up was aimed before the hand moved the pointer.
+    public var nudges: Int { state.withLock { $0.nudges } }
+
+    private static func isMoving(_ state: State, at now: ContinuousClock.Instant) -> Bool {
+        state.handMovedAt.map { $0.duration(to: now) < handRest } ?? false
+    }
 
     public func engage() {
         state.withLock { state in
@@ -54,6 +88,7 @@ public final class ActionBrake: Sendable {
             state.engagedAt = nil
             state.overruns = []
             state.stoppedAt = nil
+            state.handMovedAt = nil
         }
     }
 

@@ -5,91 +5,60 @@ public struct PCMChunker: Sendable {
     public static let samplesPerChunk = ScribeConfig.sampleRate / 25
     public static let bytesPerChunk = samplesPerChunk * MemoryLayout<Int16>.size
 
-    /// Reusable leftover buffer (< `bytesPerChunk` bytes). Allocated at most once per chunker lifetime and always
-    /// anchored at index 0, eliminating per-append reallocations and O(N) front-shifting.
-    private var pending: [UInt8] = []
-    private var pendingCount = 0
+    /// The bytes that wait for the next chunk, at the front of storage made once: a resampler hands over odd-sized
+    /// buffers, so some are nearly always left.
+    private var staging: [UInt8] = []
+    private var stagingCount = 0
 
     public init() {}
 
     /// Appends little-endian Int16 bytes and returns every full chunk now available, oldest first.
     public mutating func append(_ pcm: Data) -> [Data] {
-        let incomingCount = pcm.count
-        guard incomingCount > 0 else { return [] }
-
-        let total = pendingCount + incomingCount
-        if total < Self.bytesPerChunk {
-            ensurePendingStorage()
-            let currentPending = pendingCount
-            pcm.withUnsafeBytes { raw in
-                guard let src = raw.baseAddress else { return }
-                pending.withUnsafeMutableBytes { dst in
-                    dst.baseAddress!.advanced(by: currentPending).copyMemory(from: src, byteCount: incomingCount)
-                }
-                pendingCount = total
-            }
-            return []
-        }
-
-        let chunkCount = total / Self.bytesPerChunk
         var chunks: [Data] = []
-        chunks.reserveCapacity(chunkCount)
-
-        pcm.withUnsafeBytes { raw in
-            guard let src = raw.baseAddress else { return }
-            var offset = 0
-
-            if pendingCount > 0 {
-                let currentPending = pendingCount
-                let needed = Self.bytesPerChunk - currentPending
-                pending.withUnsafeMutableBytes { dst in
-                    dst.baseAddress!.advanced(by: currentPending).copyMemory(from: src, byteCount: needed)
-                }
-                pending.withUnsafeBytes { buf in
-                    chunks.append(Data(bytes: buf.baseAddress!, count: Self.bytesPerChunk))
-                }
-                pendingCount = 0
-                offset = needed
-            }
-
-            while incomingCount - offset >= Self.bytesPerChunk {
-                chunks.append(Data(bytes: src.advanced(by: offset), count: Self.bytesPerChunk))
-                offset += Self.bytesPerChunk
-            }
-
-            let remaining = incomingCount - offset
-            if remaining > 0 {
-                ensurePendingStorage()
-                pending.withUnsafeMutableBytes { dst in
-                    dst.baseAddress!.copyMemory(from: src.advanced(by: offset), byteCount: remaining)
-                }
-                pendingCount = remaining
-            }
-        }
-
+        pcm.withUnsafeBytes { append($0, into: &chunks) }
         return chunks
     }
 
-    /// Bytes held back for the next chunk, and where they start in their storage (0 once compacted). For tests.
-    var pendingLayout: (count: Int, startIndex: Int) { (pendingCount, 0) }
-
-    /// Returns and drops the partial chunk left over, if any.
-    public mutating func flush() -> Data? {
-        defer {
-            pendingCount = 0
-            pending.removeAll(keepingCapacity: false)
+    /// Appends little-endian Int16 bytes and adds every full chunk now available to `out`, oldest first.
+    public mutating func append(_ raw: UnsafeRawBufferPointer, into out: inout [Data]) {
+        guard !raw.isEmpty else { return }
+        let size = Self.bytesPerChunk, total = stagingCount + raw.count
+        out.reserveCapacity(out.count + total / size)
+        var offset = 0
+        if stagingCount > 0, total >= size {
+            offset = size - stagingCount
+            stage(raw[..<offset])
+            out.append(staging.withUnsafeBytes { Data($0) })
+            stagingCount = 0
         }
-        guard pendingCount > 0 else { return nil }
-        let count = pendingCount
-        return pending.withUnsafeBytes { buf in
-            Data(bytes: buf.baseAddress!, count: count)
+        while raw.count - offset >= size {
+            out.append(Data(UnsafeRawBufferPointer(rebasing: raw[offset..<offset + size])))
+            offset += size
         }
+        stage(raw[offset...])
     }
 
-    private mutating func ensurePendingStorage() {
-        if pending.count < Self.bytesPerChunk {
-            pending = [UInt8](repeating: 0, count: Self.bytesPerChunk)
-        }
+    /// The end of the audio that didn't fill a chunk, if any. The phone app sends it as the last of a sentence.
+    public mutating func flush() -> Data? {
+        defer { reset(releaseStorage: true) }
+        return stagingCount > 0 ? Data(staging[..<stagingCount]) : nil
+    }
+
+    /// Drops what waits for the next chunk.
+    public mutating func reset(releaseStorage: Bool = false) {
+        stagingCount = 0
+        if releaseStorage { staging = [] }
+    }
+
+    /// Bytes that wait for the next chunk, and what is kept for them. For tests.
+    var held: (bytes: Int, storage: Int) { (stagingCount, staging.count) }
+
+    private mutating func stage(_ raw: Slice<UnsafeRawBufferPointer>) {
+        guard !raw.isEmpty else { return }
+        if staging.isEmpty { staging = [UInt8](repeating: 0, count: Self.bytesPerChunk) }
+        let start = stagingCount
+        staging.withUnsafeMutableBytes { UnsafeMutableRawBufferPointer(rebasing: $0[start...]).copyMemory(from: UnsafeRawBufferPointer(rebasing: raw)) }
+        stagingCount += raw.count
     }
 }
 
