@@ -4,7 +4,7 @@ Native iOS and CarPlay companion app for [Superdive](../README.md). Talk in Engl
 
 ## Prerequisites
 
-- macOS with Xcode 27.2+ and an iOS 18.4+ Simulator runtime
+- macOS with Xcode 26.6 or later and an iOS 18.4+ Simulator runtime
 - [XcodeGen](https://github.com/yonaskolb/XcodeGen) (`brew install xcodegen`)
 - Optional: [Tailscale](https://tailscale.com) on both your Mac and iPhone so you can control your Mac and T3 Code from the road over cellular
 

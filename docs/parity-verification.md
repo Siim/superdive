@@ -28,7 +28,14 @@ scripts/with-load.sh swift test
 scripts/with-load.sh superdive bench --click off
 ```
 
-The numbers come with the release of 0.3.0. The older results on this page don't say how busy the Mac was.
+All tests, three times each way, on 23 December 2026, commit `3edb046`, Apple M3 Max with 36 GB, macOS 27.0.1:
+
+| Tests | Quiet Mac | Loaded Mac |
+|---|---|---|
+| 2,159 of the core | passed 3 of 3 times, in about 13 s | passed 3 of 3 times, in 98 to 333 s |
+| 1,938 of the Mac app | passed 2 of 3 times, in 37 to 39 s | passed 2 of 3 times, in 43 to 105 s |
+
+One test failed in each of the two runs that didn't pass, each time another one. Both waited too short a time or let go too late, the app did the right thing, and both were fixed after this. What Jev gets right is measured both ways too, see [What Jev gets right](#what-jev-gets-right). The older results on this page don't say how busy the Mac was.
 
 ## Proven by a test
 
@@ -39,7 +46,8 @@ The numbers come with the release of 0.3.0. The older results on this page don't
 | The open mic stays shut for a quiet room, a hum and keyboard clicks. It opens when you speak, sends the 0.4 seconds before your first word too, and closes 2 seconds after you stop | `SpeechGateTests`: `noiseNeverOpensTheGate`, `speechOpensWithinTheOnsetAndSendsThePreRollFirst`, `theGateHangsTwoSecondsAfterTheLastSpeechThenCloses` |
 | A sentence Jev judges to be for someone else isn't run | `SpokenRouterTests`: `speechToSomeoneElseNeverRuns` |
 | Without a Jev key, what people in the room say isn't run ([what still is](user-guide.md#what-the-open-mic-takes-as-yours)) | `SpokenRouterTests`: `withoutAJevKeyNothingSaidInTheRoomRuns` |
-| While a call app is in front, Jev must be surer that you meant Superdive. During a task it may be less sure | `AddressingTests`: `callAppsRaiseTheBar`, `followUpsWhileATaskRunsClearALowerBar` |
+| Jev is told when you are on a call, also when the call app is behind another. During a task it may be less sure that you meant Superdive, but not on a call | `AddressingTests`: `callAppsHaveTheirOwnBar`, `aCallBehindTheFrontAppCountsToo`, `followUpsWhileATaskRunsClearALowerBar` |
+| A bare "resume" or "go ahead" to a paused task needs more on a call or right after talk in the room | `AddressingTests`: `aBareResumeHasBarsOfItsOwnAndNeedsMoreAmidSideTalk` |
 | With the open mic, Talk mutes and unmutes. It never stops a task | `VoiceRoutingTests`: `talkMutesTheOpenMicAndNeverStopsATask` |
 | In push to talk, holding Talk for more than 0.4 seconds sends when you let go. A short tap doesn't | `VoiceRoutingTests`: `aPressHeldPastTheThresholdSendsOnReleaseAndATapDoesnt` |
 | A request said with Talk doesn't run when a part of it is missing, as after a lost connection. What was heard comes back | `OpenMicListenerTests`: `aHeldRequestWithAHoleInItComesBackInsteadOfRunning`, `aPartThatNeverShowedIsMissingToo` |
@@ -164,7 +172,32 @@ Three runs each on 16 December 2026, commit `421535e`, Apple M3 Max with 36 GB, 
 
 The tests are `G6LiveTypingAndGrammarTests` and `G6LiveReviewTeachVoiceOverTests`. The second also has checks of the Mail card, a lesson, VoiceOver and two copies of an app. Those use made-up screens and apps, so they don't count as live here.
 
-On 22 December 2026, commit `83ee296`, `OpenMicLiveTests` asked the real Jev about sentences in English and Estonian. It ignored 4 of 96 commands and took 1 of 64 side remarks for a command. The Mac wasn't written down, and the code for this changed later that day.
+### Updates
+
+23 December 2026, on the notarized 0.3.0 that was released, the same Mac: `scripts/test-update.sh` made an old copy of it, which found the new version, replaced itself and opened again with its panel. A list of versions changed after signing, a download changed after signing, and an app from another developer were each refused, also when the app quit.
+
+### What Jev gets right
+
+23 December 2026, commit `d86dfb4`, the same Mac, the real Jev. Jev runs on a server, so a busy Mac should change little here, and the small differences are Jev's own. Every sentence is in English or Estonian.
+
+| What was asked | Quiet Mac | Loaded Mac |
+|---|---|---|
+| Commands ignored, on the sentences the limits were set with | 3 of 96 | 2 of 96 |
+| Side remarks taken for a command, on the same | 0 of 64 | 0 of 64 |
+| Commands ignored, on fresh sentences | 1 of 108 | 3 of 108 |
+| Side remarks taken for a command, on fresh sentences | 7 of 108 | 8 of 108 |
+| Requests understood | 23 of 24 | 23 of 24 |
+| Real controls found in drawn windows | 41 of 52 | 40 of 52 |
+| Controls put in the wrong place | 9 of 52 | 10 of 52 |
+| Controls that aren't there, and said so | 18 of 18 | 18 of 18 |
+| Middle time to find a control | 164 ms | 167 ms |
+
+- Jev 1.16 judges the sentences, and Jev 1.14 does the rest. 1.16 is better at the first and worse at finding controls: it put twice as many in the wrong place.
+- The windows were drawn for the test, with small and similar controls. Before a click, Superdive also asks macOS what is at that place, and that isn't part of these numbers.
+- Side remarks that sound like an order, such as "can you open it for me, my hands are full", are the ones it takes for a command.
+- The sentences were written for the test. Nobody has counted yet how it does with a real person in a real room.
+
+The tests are `OpenMicLiveTests`, `JevRequestsLiveTests` and `JevSightLiveTests`.
 
 ## Not proven yet
 
@@ -181,6 +214,7 @@ Each line needs one run on a real Mac. When you do one, write the date, the comm
 
 ### Work
 
+- The 26 tasks of `superdive eval` on a real screen, on a quiet Mac and with `scripts/with-load.sh`. 0.3.0 was released without this run.
 - "open Notes" when Notes isn't running.
 - The Calculator task started with ⌥⇧Space, planned by a real Brain.
 - A typed task with the microphone turned off in System Settings.
