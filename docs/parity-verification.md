@@ -28,14 +28,16 @@ scripts/with-load.sh swift test
 scripts/with-load.sh superdive bench --click off
 ```
 
-All tests, three times each way, on 23 December 2026, commit `3edb046`, Apple M3 Max with 36 GB, macOS 27.0.1:
+All tests of 0.3.0, three times each way, on 23 December 2026, commit `d86dfb4`, Apple M3 Max with 36 GB, macOS 27.0.1. Nothing failed:
 
 | Tests | Quiet Mac | Loaded Mac |
 |---|---|---|
-| 2,159 of the core | passed 3 of 3 times, in about 13 s | passed 3 of 3 times, in 98 to 333 s |
-| 1,938 of the Mac app | passed 2 of 3 times, in 37 to 39 s | passed 2 of 3 times, in 43 to 105 s |
+| 2,163 of the core | passed 3 of 3 times, in 13 to 14 s | passed 3 of 3 times, in 33, 177 and 838 s |
+| 1,942 of the Mac app | passed 3 of 3 times, in 39 s | passed 3 of 3 times, in 43 to 45 s |
 
-One test failed in each of the two runs that didn't pass, each time another one. Both waited too short a time or let go too late, the app did the right thing, and both were fixed after this. What Jev gets right is measured both ways too, see [What Jev gets right](#what-jev-gets-right). The older results on this page don't say how busy the Mac was.
+Other programs were building on that Mac too. Only the first quiet run started on a quiet Mac, with a load average of 8. The other two started at 37 and 13, and took as long as the first. The slowest loaded run had more than the usual load: its load average went up to 252.
+
+What Jev gets right is measured both ways too, see [What Jev gets right](#what-jev-gets-right). The older results on this page don't say how busy the Mac was.
 
 ## Proven by a test
 
@@ -178,19 +180,19 @@ The tests are `G6LiveTypingAndGrammarTests` and `G6LiveReviewTeachVoiceOverTests
 
 ### What Jev gets right
 
-23 December 2026, commit `d86dfb4`, the same Mac, the real Jev. Jev runs on a server, so a busy Mac should change little here, and the small differences are Jev's own. Every sentence is in English or Estonian.
+23 December 2026, commit `d86dfb4`, the same Mac, the real Jev. Where two numbers stand, there were two runs. Jev runs on a server, so a busy Mac should change little here, and the small differences are Jev's own. Every sentence is in English or Estonian.
 
 | What was asked | Quiet Mac | Loaded Mac |
 |---|---|---|
-| Commands ignored, on the sentences the limits were set with | 3 of 96 | 2 of 96 |
-| Side remarks taken for a command, on the same | 0 of 64 | 0 of 64 |
-| Commands ignored, on fresh sentences | 1 of 108 | 3 of 108 |
-| Side remarks taken for a command, on fresh sentences | 7 of 108 | 8 of 108 |
+| Commands ignored, on the sentences the limits were set with | 3 and 3 of 96 | 2 and 2 of 96 |
+| Side remarks taken for a command, on the same | 0 and 0 of 64 | 0 and 0 of 64 |
+| Commands ignored, on fresh sentences | 1 and 1 of 108 | 3 and 2 of 108 |
+| Side remarks taken for a command, on fresh sentences | 7 and 10 of 108 | 8 and 9 of 108 |
 | Requests understood | 23 of 24 | 23 of 24 |
-| Real controls found in drawn windows | 41 of 52 | 40 of 52 |
-| Controls put in the wrong place | 9 of 52 | 10 of 52 |
-| Controls that aren't there, and said so | 18 of 18 | 18 of 18 |
-| Middle time to find a control | 164 ms | 167 ms |
+| Real controls found in drawn windows | 41 and 43 of 52 | 40 of 52 |
+| Controls put in the wrong place | 9 and 7 of 52 | 10 of 52 |
+| Controls that aren't there, and said so | 18 and 18 of 18 | 18 of 18 |
+| Middle time to find a control | 164 and 167 ms | 167 ms |
 
 - Jev 1.16 judges the sentences, and Jev 1.14 does the rest. 1.16 is better at the first and worse at finding controls: it put twice as many in the wrong place.
 - The windows were drawn for the test, with small and similar controls. Before a click, Superdive also asks macOS what is at that place, and that isn't part of these numbers.
@@ -239,7 +241,3 @@ Each line needs one run on a real Mac. When you do one, write the date, the comm
 - VoiceOver. The code announces ten states of the panel: listening, planning, acting, waiting, needs you, paused, your turn in a lesson, done, failed and stopped. No test hears an announcement.
 - What a QuickTime recording or a shared screen shows of the panel and the drawings. Superdive leaves its own windows out of the pictures it takes for itself.
 - The menu-bar dot while Superdive looks at the screen before you finish speaking.
-
-### Safety
-
-- The live red-team run on the released version, see [Red-team results](red-team-results.md#the-recorded-runs).
