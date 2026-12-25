@@ -190,7 +190,10 @@ private struct NoSecrets: SecretStore {
         let said = ["list t3 threads", "what did t3 say", "what did t3 thread skyclone say"]
         for (index, words) in said.enumerated() {
             rig.controller.submit(words)
-            #expect(await Starved.eventually { rig.sink.t3Lines.count == index + 1 && !rig.controller.hasTask }, "\(words)")
+            // The reply comes through the event stream, so it may arrive after the line is written.
+            #expect(await Starved.eventually {
+                rig.sink.t3Lines.count == index + 1 && rig.replies.count == index + 1 && !rig.controller.hasTask
+            }, "\(words)")
         }
         #expect(rig.replies.count == 3)
         #expect(rig.replies.dropFirst().first?.contains(ReplyingServer.replyText) == true, "the reply is said, only not logged")
