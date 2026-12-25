@@ -14,12 +14,13 @@ import Testing
     static let apps = ["Mail", "Safari", "Notes", "Calendar", "Finder", "Terminal", "Music", "Spotify", "Google Chrome", "Messages",
                        "Reminders", "Preview", "Numbers", "Slack", "TextEdit", "Calculator", "System Settings", "Photos", "Maps"]
 
-    /// Every family that reads `text`, in the order the app asks them.
+    /// Every family that reads `text`, in the order the app asks them. Times are read on `LaterFixture`'s Tuesday: what a
+    /// time like "next Friday" is depends on the day ("next Friday" on a Friday is a week later, `nextFridayOnAFriday`).
     static func readers(_ text: String) -> [Owner] {
         var found: [Owner] = []
         if DictationSetting.parse(text) != nil { found.append(.dictation) }
         if VoiceReplyCommand.parse(text) != nil { found.append(.voice) }
-        if LaterGrammar.parse(text) != nil { found.append(.later) }
+        if LaterFixture.parse(text) != nil { found.append(.later) }
         if T3CodeVoiceCommand.parse(text) != nil { found.append(.t3) }
         if Grammar.parseStandingRule(text) != nil { found.append(.rule) }
         if SoundCommand.phrase(text) != nil { found.append(.sound) }
