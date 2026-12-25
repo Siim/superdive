@@ -18,6 +18,8 @@ public enum DiagnosticEventKind: String, Codable, Sendable, Equatable, CaseItera
     case hold
     /// What paused the task (`DiagnosticPauseCause`): one for each pause.
     case pause
+    /// A T3 Code voice command and what it came to (`DiagnosticT3Command`, `DiagnosticT3Result`).
+    case t3Command = "t3_command"
 }
 
 /// What paused a task. The HUD says it in words ("Paused: you clicked in Mail"); the log keeps only this.
@@ -57,6 +59,43 @@ public enum DiagnosticHoldKind: String, Codable, Sendable, Equatable, CaseIterab
     /// The user's hand nudged the mouse: the action waited for it to rest and was decided again. One for each, however
     /// short, so nudges ridden out can be counted against pauses.
     case handMoving = "hand_moving"
+}
+
+/// Which T3 Code voice command ran. Never the thread, the project or the words.
+public enum DiagnosticT3Command: String, Codable, Sendable, Equatable, CaseIterable {
+    case listThreads = "list_threads"
+    case send
+    case newThread = "new_thread"
+    case interrupt
+    case openThread = "open_thread"
+    case status
+
+    public init(_ command: T3CodeVoiceCommand) {
+        switch command {
+        case .listThreads: self = .listThreads
+        case .sendToThread: self = .send
+        case .createThread: self = .newThread
+        case .interruptThread: self = .interrupt
+        case .openThread: self = .openThread
+        case .threadStatus: self = .status
+        }
+    }
+}
+
+/// What a T3 Code voice command came to.
+public enum DiagnosticT3Result: String, Codable, Sendable, Equatable, CaseIterable {
+    /// The server did it: listed, sent, started, stopped, read back, or found the thread to show.
+    case done
+    /// No thread or project matched what was said, so nothing was sent.
+    case notFound = "not_found"
+    /// T3 Code isn't paired or its switch is off, so nothing was sent.
+    case notConnected = "not_connected"
+    /// The Mac was locked.
+    case locked
+    /// The server couldn't be reached or answered with an error.
+    case failed
+    /// Stopped, or replaced by a newer command, before it was done.
+    case stopped
 }
 
 /// Outcome of the open-mic addressee / echo gate before a task starts (privacy-safe enum only).
@@ -352,6 +391,15 @@ public struct DiagnosticRecord: Codable, Sendable, Equatable {
     /// The hold hit its cap and the Pilot went on without it.
     public var timedOut: Bool?
 
+    public var t3Command: DiagnosticT3Command?
+    public var t3Result: DiagnosticT3Result?
+    /// Getting T3 Code's thread list (near 0 when the list of the last few seconds was used again).
+    public var t3ListMs: Int?
+    /// The command's own call after the list: sending, starting, stopping or reading a thread. Nil without one.
+    public var t3CallMs: Int?
+    /// It ran beside a task that had the screen, which went on.
+    public var alongside: Bool?
+
     enum CodingKeys: String, CodingKey {
         case v
         case tsMs = "ts_ms"
@@ -432,6 +480,11 @@ public struct DiagnosticRecord: Codable, Sendable, Equatable {
         case pauseCause = "pause_cause"
         case holdKind = "hold_kind"
         case timedOut = "timed_out"
+        case t3Command = "t3_command"
+        case t3Result = "t3_result"
+        case t3ListMs = "t3_list_ms"
+        case t3CallMs = "t3_call_ms"
+        case alongside
     }
 
     public init(tsMs: Int64, runID: UInt64, elapsedMs: Int, kind: DiagnosticEventKind) {
@@ -465,6 +518,8 @@ public struct DiagnosticRecord: Codable, Sendable, Equatable {
         allowed.formUnion(DiagnosticVoiceGateResult.allCases.map(\.rawValue))
         allowed.formUnion(DiagnosticHoldKind.allCases.map(\.rawValue))
         allowed.formUnion(DiagnosticPauseCause.allCases.map(\.rawValue))
+        allowed.formUnion(DiagnosticT3Command.allCases.map(\.rawValue))
+        allowed.formUnion(DiagnosticT3Result.allCases.map(\.rawValue))
         return allowed
     }
 }

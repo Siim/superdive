@@ -145,6 +145,37 @@ import Testing
         try assertOnlyNumbersBoolsAndClosedEnums(logURL)
     }
 
+    @Test func t3CommandRecordsRoundTripWithOnlyAllowedEnumValues() throws {
+        let root = try tempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let logURL = root.appendingPathComponent("superdive.log")
+        let log = DiagnosticLog(url: logURL, flushInterval: .seconds(60))
+
+        #expect(DiagnosticT3Command(.sendToThread(target: "secret thread", message: "secret words")) == .send)
+        #expect(DiagnosticT3Command(.threadStatus(target: nil)) == .status)
+        for (command, result) in zip(DiagnosticT3Command.allCases, DiagnosticT3Result.allCases) {
+            var rec = DiagnosticRecord(tsMs: 1_700_000_002_000, runID: 0, elapsedMs: 0, kind: .t3Command)
+            rec.t3Command = command
+            rec.t3Result = result
+            rec.durationMs = 412
+            rec.t3ListMs = 190
+            rec.t3CallMs = 210
+            rec.alongside = true
+            rec.sessionKind = .appVoice
+            log.record(rec)
+        }
+        log.flushSync()
+
+        let decoded = try decodeRecords(logURL)
+        #expect(decoded.map(\.t3Command) == DiagnosticT3Command.allCases)
+        #expect(decoded.map(\.t3Result) == DiagnosticT3Result.allCases)
+        #expect(decoded.allSatisfy { $0.kind == .t3Command && $0.durationMs == 412 && $0.t3ListMs == 190 && $0.t3CallMs == 210 })
+        #expect(decoded.allSatisfy { $0.alongside == true })
+        let raw = try String(contentsOf: logURL, encoding: .utf8)
+        #expect(raw.contains(#""kind":"t3_command""#) && raw.contains(#""t3_list_ms":190"#) && raw.contains(#""t3_call_ms":210"#))
+        try assertOnlyNumbersBoolsAndClosedEnums(logURL)
+    }
+
     @Test func aPauseSaysItsCauseAsAnEnum() throws {
         let root = try tempDir()
         defer { try? FileManager.default.removeItem(at: root) }

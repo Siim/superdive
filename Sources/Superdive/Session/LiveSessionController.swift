@@ -38,6 +38,8 @@ import enum SuperdiveCore.DiagnosticSessionKind
 import protocol SuperdiveCore.DiagnosticSink
 import enum SuperdiveCore.DiagnosticPauseCause
 import enum SuperdiveCore.DiagnosticVoiceGateResult
+import enum SuperdiveCore.DiagnosticT3Command
+import enum SuperdiveCore.DiagnosticT3Result
 import class SuperdiveCore.Dictation
 import enum SuperdiveCore.DictationCommand
 import struct SuperdiveCore.DictationLanguage
@@ -81,6 +83,7 @@ import struct SuperdiveCore.Step
 import class SuperdiveCore.T3CodeClient
 import struct SuperdiveCore.T3CodeProject
 import enum SuperdiveCore.T3CodeReplyText
+import struct SuperdiveCore.T3CodeThreadReply
 import enum SuperdiveCore.ReviewHand
 import struct SuperdiveCore.T3CodeSettings
 import struct SuperdiveCore.T3CodeSnapshot
@@ -887,7 +890,7 @@ final class LiveSessionController: SessionController {
                 handleT3CodeCommand(t3Command, requested: text, origin: origin)
                 return
             }
-            if runT3CodeAlongside(t3Command) { return carryOn() }
+            if runT3CodeAlongside(t3Command, origin: origin) { return carryOn() }
         }
         if runner != nil, !stopping, runMacAlongside(text) { return carryOn() }
         // Beside a coding agent's task too: a rule for sounds is no task to stop it for.
@@ -1098,7 +1101,7 @@ final class LiveSessionController: SessionController {
                 handleT3CodeCommand(t3Command, requested: command, origin: .openMic)
                 return
             }
-            if runT3CodeAlongside(t3Command) { return }
+            if runT3CodeAlongside(t3Command, origin: .openMic) { return }
         }
         if takeLater(command, origin: .openMic) { return }
         if runner != nil, !stopping, !reviewWaiting, runMacAlongside(command) { return }
@@ -4163,13 +4166,53 @@ final class LiveSessionController: SessionController {
 
     // MARK: Direct T3 Code Voice Control
 
-    /// What a T3 Code server command comes to: a reply to show and say, or a thread to show in T3 Code itself.
+    /// What a T3 Code server command comes to: a reply to show and say, the same for a thread or project that nothing
+    /// matched, or a thread to show in T3 Code itself.
     private enum T3CodeResult {
         case reply(String)
+        case notFound(String)
         case show(T3CodeThread)
+
+        var logged: DiagnosticT3Result {
+            if case .notFound = self { return .notFound }
+            return .done
+        }
+    }
+
+    /// How long a T3 Code command waited on the server, for its `t3_command` log line.
+    private struct T3CodeTiming {
+        var listMs: Int?
+        var callMs: Int?
+    }
+
+    /// One `t3_command` line per command: which kind, what it came to and its times. Never the thread, project or words.
+    private func recordT3Command(_ command: T3CodeVoiceCommand, result: DiagnosticT3Result, since started: ContinuousClock.Instant,
+                                 timing: T3CodeTiming = T3CodeTiming(), alongside: Bool, origin: RequestOrigin) {
+        guard let diagnostics else { return }
+        var record = DiagnosticRecord(
+            tsMs: Int64((Date().timeIntervalSince1970 * 1000).rounded()),
+            runID: 0,
+            elapsedMs: 0,
+            kind: .t3Command
+        )
+        record.t3Command = DiagnosticT3Command(command)
+        record.t3Result = result
+        record.durationMs = Self.milliseconds(since: started)
+        record.t3ListMs = timing.listMs
+        record.t3CallMs = timing.callMs
+        record.alongside = alongside
+        record.sessionKind = origin == .typed ? .appTyped : .appVoice
+        diagnostics.record(record)
+    }
+
+    private static func milliseconds(since start: ContinuousClock.Instant) -> Int {
+        let elapsed = ContinuousClock.now - start
+        let value = Double(elapsed.components.seconds) * 1000 + Double(elapsed.components.attoseconds) / 1e15
+        return max(0, Int(value.rounded()))
     }
 
     private func handleT3CodeCommand(_ command: T3CodeVoiceCommand, requested: String, origin: RequestOrigin) {
+        let started = ContinuousClock.now
         dropUnusedPlanAhead()
         stopSpeaking()
         clearListeningSubtitle()
@@ -4190,7 +4233,7 @@ final class LiveSessionController: SessionController {
             guard let self else { return }
             if let previous { await self.halt(previous) }
             guard id == self.runnerID else { return }
-            await self.executeT3CodeCommand(command, id: id, origin: origin)
+            await self.executeT3CodeCommand(command, id: id, origin: origin, started: started)
         }
         syncStopWatch()
     }
@@ -4226,28 +4269,38 @@ final class LiveSessionController: SessionController {
 
     /// Runs a T3 Code server command while a task uses the screen, leaving the task alone: its reply shows as a notice
     /// and is said. False for one that needs the screen (`leavesScreenAlone`), which goes to the task as before.
-    private func runT3CodeAlongside(_ command: T3CodeVoiceCommand) -> Bool {
+    private func runT3CodeAlongside(_ command: T3CodeVoiceCommand, origin: RequestOrigin) -> Bool {
         guard command.leavesScreenAlone else { return false }
+        let started = ContinuousClock.now
         clearListeningSubtitle()
         guard let connection = t3CodeConnection() else {
+            recordT3Command(command, result: .notConnected, since: started, alongside: true, origin: origin)
             show(t3CodeUnavailable)
             return true
         }
         show("Asking T3 Code…")
         Task { [weak self] in
             guard let self else { return }
+            var timing = T3CodeTiming()
+            var logged = DiagnosticT3Result.stopped
+            defer { self.recordT3Command(command, result: logged, since: started, timing: timing, alongside: true, origin: origin) }
             let message: String
             do {
-                switch try await self.runT3CodeRPC(command, serverURL: connection.serverURL,
-                                                   bearerToken: connection.token, settings: connection.settings) {
-                case .reply(let reply): message = reply
+                let result = try await self.runT3CodeRPC(command, serverURL: connection.serverURL,
+                                                         bearerToken: connection.token, settings: connection.settings,
+                                                         timing: &timing)
+                logged = result.logged
+                switch result {
+                case .reply(let reply), .notFound(let reply): message = reply
                 case .show(let thread): message = "Opened \(thread.title)."
                 }
             } catch is CancellationError {
                 return
             } catch let error as SuperdiveError {
+                logged = .failed
                 message = error.description
             } catch {
+                logged = .failed
                 message = "T3 Code request failed: \(error.localizedDescription)"
             }
             self.show(message)
@@ -4336,7 +4389,11 @@ final class LiveSessionController: SessionController {
         return "T3 Code"
     }
 
-    private func executeT3CodeCommand(_ command: T3CodeVoiceCommand, id: Int, origin: RequestOrigin) async {
+    private func executeT3CodeCommand(_ command: T3CodeVoiceCommand, id: Int, origin: RequestOrigin,
+                                      started: ContinuousClock.Instant) async {
+        var timing = T3CodeTiming()
+        var logged = DiagnosticT3Result.stopped
+        defer { recordT3Command(command, result: logged, since: started, timing: timing, alongside: false, origin: origin) }
         if !command.leavesScreenAlone {
             await dropPlanAhead?.value
             await pendingForget?.value
@@ -4348,12 +4405,14 @@ final class LiveSessionController: SessionController {
             return
         }
         if ScreenLock.isLocked() {
+            logged = .locked
             fail(ScreenLock.lockedMessage, setup: false, fresh: true)
             finishT3CodeRunner(id: id)
             return
         }
 
         guard let connection = t3CodeConnection() else {
+            logged = .notConnected
             deliverT3CodeReply(t3CodeUnavailable, id: id)
             return
         }
@@ -4365,8 +4424,10 @@ final class LiveSessionController: SessionController {
                 command,
                 serverURL: connection.serverURL,
                 bearerToken: connection.token,
-                settings: connection.settings
+                settings: connection.settings,
+                timing: &timing
             )
+            logged = result.logged
             guard id == runnerID else { return }
             if Task.isCancelled {
                 report(.stopped("Stopped."), fresh: false)
@@ -4374,7 +4435,7 @@ final class LiveSessionController: SessionController {
                 return
             }
             switch result {
-            case .reply(let reply):
+            case .reply(let reply), .notFound(let reply):
                 deliverT3CodeReply(reply, id: id, alreadyRouted: true)
             case .show(let thread):
                 finishT3CodeRunner(id: id)
@@ -4385,9 +4446,11 @@ final class LiveSessionController: SessionController {
             report(.stopped("Stopped."), fresh: false)
             finishT3CodeRunner(id: id)
         } catch let error as SuperdiveError {
+            logged = .failed
             guard id == runnerID else { return }
             deliverT3CodeFailure(error.description, id: id)
         } catch {
+            logged = .failed
             guard id == runnerID else { return }
             deliverT3CodeFailure("T3 Code request failed: \(error.localizedDescription)", id: id)
         }
@@ -4422,9 +4485,15 @@ final class LiveSessionController: SessionController {
         _ command: T3CodeVoiceCommand,
         serverURL: URL,
         bearerToken: String,
-        settings: T3CodeSettings
+        settings: T3CodeSettings,
+        timing: inout T3CodeTiming
     ) async throws -> T3CodeResult {
-        let snapshot = try await t3CodeClient.snapshot(serverURL: serverURL, bearerToken: bearerToken, forceRefresh: false)
+        let snapshot: T3CodeSnapshot
+        do {
+            let asked = ContinuousClock.now
+            defer { timing.listMs = Self.milliseconds(since: asked) }
+            snapshot = try await t3CodeClient.snapshot(serverURL: serverURL, bearerToken: bearerToken, forceRefresh: false)
+        }
         switch command {
         case .listThreads:
             return .reply(Self.formatT3CodeThreadList(snapshot))
@@ -4437,16 +4506,20 @@ final class LiveSessionController: SessionController {
                 preferActive: false
             ) else {
                 if let target, !target.isEmpty {
-                    return .reply("Couldn't find a T3 Code thread matching \"\(target)\".")
+                    return .notFound("Couldn't find a T3 Code thread matching \"\(target)\".")
                 }
-                return .reply("No T3 Code threads found. Say \"new T3 thread\" to start one.")
+                return .notFound("No T3 Code threads found. Say \"new T3 thread\" to start one.")
             }
-            try await t3CodeClient.sendMessage(
-                message,
-                threadID: thread.id,
-                serverURL: serverURL,
-                bearerToken: bearerToken
-            )
+            do {
+                let asked = ContinuousClock.now
+                defer { timing.callMs = Self.milliseconds(since: asked) }
+                try await t3CodeClient.sendMessage(
+                    message,
+                    threadID: thread.id,
+                    serverURL: serverURL,
+                    bearerToken: bearerToken
+                )
+            }
             return .reply("Sent to \(thread.title).")
 
         case .createThread(let projectName, let prompt):
@@ -4456,17 +4529,21 @@ final class LiveSessionController: SessionController {
                 settings: settings
             ) else {
                 if let projectName, !projectName.isEmpty {
-                    return .reply("Couldn't find a T3 Code project matching \"\(projectName)\".")
+                    return .notFound("Couldn't find a T3 Code project matching \"\(projectName)\".")
                 }
-                return .reply("No T3 Code projects found. Open a project in T3 Code first.")
+                return .notFound("No T3 Code projects found. Open a project in T3 Code first.")
             }
-            _ = try await t3CodeClient.createThread(
-                prompt: prompt,
-                projectID: project.id,
-                title: nil,
-                serverURL: serverURL,
-                bearerToken: bearerToken
-            )
+            do {
+                let asked = ContinuousClock.now
+                defer { timing.callMs = Self.milliseconds(since: asked) }
+                _ = try await t3CodeClient.createThread(
+                    prompt: prompt,
+                    projectID: project.id,
+                    title: nil,
+                    serverURL: serverURL,
+                    bearerToken: bearerToken
+                )
+            }
             return .reply("Started a new T3 Code thread in \(project.name).")
 
         case .interruptThread(let target):
@@ -4477,20 +4554,24 @@ final class LiveSessionController: SessionController {
                 preferActive: true
             ) else {
                 if let target, !target.isEmpty {
-                    return .reply("Couldn't find a T3 Code thread matching \"\(target)\".")
+                    return .notFound("Couldn't find a T3 Code thread matching \"\(target)\".")
                 }
-                return .reply("No T3 Code threads found.")
+                return .notFound("No T3 Code threads found.")
             }
-            try await t3CodeClient.interruptThread(
-                threadID: thread.id,
-                serverURL: serverURL,
-                bearerToken: bearerToken
-            )
+            do {
+                let asked = ContinuousClock.now
+                defer { timing.callMs = Self.milliseconds(since: asked) }
+                try await t3CodeClient.interruptThread(
+                    threadID: thread.id,
+                    serverURL: serverURL,
+                    bearerToken: bearerToken
+                )
+            }
             return .reply("Interrupted \(thread.title).")
 
         case .openThread(let target):
             guard let thread = snapshot.matchThread(named: target) else {
-                return .reply("Couldn't find a T3 Code thread matching \"\(target)\".")
+                return .notFound("Couldn't find a T3 Code thread matching \"\(target)\".")
             }
             // Fire-and-forget server visit/read-mark so switching to the thread in T3 Code never blocks on network RPC.
             let client = t3CodeClient
@@ -4512,15 +4593,20 @@ final class LiveSessionController: SessionController {
                 preferActive: false
             ) else {
                 if let target, !target.isEmpty {
-                    return .reply("Couldn't find a T3 Code thread matching \"\(target)\".")
+                    return .notFound("Couldn't find a T3 Code thread matching \"\(target)\".")
                 }
-                return .reply("No T3 Code threads found.")
+                return .notFound("No T3 Code threads found.")
             }
-            let reply = try await t3CodeClient.latestReply(
-                threadID: thread.id,
-                serverURL: serverURL,
-                bearerToken: bearerToken
-            )
+            let reply: T3CodeThreadReply?
+            do {
+                let asked = ContinuousClock.now
+                defer { timing.callMs = Self.milliseconds(since: asked) }
+                reply = try await t3CodeClient.latestReply(
+                    threadID: thread.id,
+                    serverURL: serverURL,
+                    bearerToken: bearerToken
+                )
+            }
             return .reply(T3CodeReplyText.status(of: thread, reply: reply))
         }
     }
@@ -4812,7 +4898,7 @@ extension LiveSessionController: SpokenRouterHost {
                 carryOn()
             } else if handleHiddenApps(trimmed, saidAloud: voiceServiceHeard(origin)) {
                 carryOn()
-            } else if let t3Command = T3CodeVoiceCommand.parse(trimmed), runT3CodeAlongside(t3Command) {
+            } else if let t3Command = T3CodeVoiceCommand.parse(trimmed), runT3CodeAlongside(t3Command, origin: origin) {
                 carryOn()
             } else if runMacAlongside(trimmed) {
                 carryOn()
@@ -4829,7 +4915,7 @@ extension LiveSessionController: SpokenRouterHost {
                 handleVoiceReplyCommand(voiceCommand, utterance: trimmed)
             } else if handleHiddenApps(trimmed, saidAloud: voiceServiceHeard(origin)) {
                 break
-            } else if let t3Command = T3CodeVoiceCommand.parse(trimmed), runT3CodeAlongside(t3Command) {
+            } else if let t3Command = T3CodeVoiceCommand.parse(trimmed), runT3CodeAlongside(t3Command, origin: origin) {
                 break
             } else if runMacAlongside(trimmed) {
                 // The user has the Mac: the task stays paused.
